@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Unified OS4.0.5.0-named xring_audio_hw_third.ko combining:
+#   - madera (CS47L92 MFD/pinctrl/irq/gpio/reg/extcon/wm_adsp/codec)
+#   - xring_codec I2C dispatcher
+#   - xring_pa (CS35L41B, CS35L43, CS35L45, CS40L26, FS3001)
+# Non-o2s codecs in stock OS4 xring_audio_hw_third.ko (aw85xxx, aw882xx,
+# tfa98xx, tlv320aic3x, tef668x, tas5411, sia91xx, haptic_hv) are absent
+# from dijun-v-oss and documented honestly in K-5 audit reports.
+
+XRING_TOP ?= $(abspath $(src)/../../../../..)
+
+ccflags-y += \
+	-DXRING_AUDIO_HW_THIRD_UNIFIED=1 \
+	-DCONFIG_XRING_CODEC_MFD_CS47L92=1 \
+	-I$(XRING_TOP)/include \
+	-I$(src)/xring_codec/madera \
+	-I$(src)/xring_pa \
+	-Wno-missing-prototypes \
+	-Wno-unused
+
+CFLAGS_xring_codec/madera/codec-trace.o := -I$(src)/xring_codec/madera
+CFLAGS_xring_pa/pa-trace.o := -I$(src)/xring_pa
+
+THIRD_OBJS := \
+	xring_codec/madera/codec-trace.o \
+	xring_codec/madera/mfd/madera-core.o \
+	xring_codec/madera/mfd/cs47l92-tables.o \
+	xring_codec/madera/mfd/madera-i2c.o \
+	xring_codec/madera/pinctrl/pinctrl-cs47l92.o \
+	xring_codec/madera/pinctrl/pinctrl-madera-core.o \
+	xring_codec/madera/irqchip/irq-madera.o \
+	xring_codec/madera/gpio/gpio-madera.o \
+	xring_codec/madera/regulator/arizona-ldo1.o \
+	xring_codec/madera/regulator/arizona-micsupp.o \
+	xring_codec/madera/soc-codecs/madera.o \
+	xring_codec/madera/soc-codecs/wm_adsp.o \
+	xring_codec/madera/soc-codecs/cs47l92.o \
+	xring_codec/madera/extcon/extcon-madera.o \
+	xring_codec/madera/madera-codec-init.o \
+	xring_codec/xring-codec.o \
+	xring_pa/pa-trace.o \
+	xring_pa/cs35l41b/cs35l41b.o \
+	xring_pa/cs35l41b/cs35l41b-i2c.o \
+	xring_pa/cs35l43/cs_dsp.o \
+	xring_pa/cs35l43/wm_adsp.o \
+	xring_pa/cs35l43/cs35l43-tables.o \
+	xring_pa/cs35l43/cs35l43.o \
+	xring_pa/cs35l43/cs35l43-i2c.o \
+	xring_pa/cs35l45/wm_adsp.o \
+	xring_pa/cs35l45/cs35l45-tables.o \
+	xring_pa/cs35l45/cs35l45.o \
+	xring_pa/cs35l45/cs35l45-i2c.o \
+	xring_pa/cs40l26/firmware/cl_dsp-debugfs.o \
+	xring_pa/cs40l26/firmware/cl_dsp.o \
+	xring_pa/cs40l26/cs40l26-tables.o \
+	xring_pa/cs40l26/cs40l26.o \
+	xring_pa/cs40l26/cs40l26-sysfs.o \
+	xring_pa/cs40l26/cs40l26-debugfs.o \
+	xring_pa/cs40l26/cs40l26-i2c.o \
+	xring_pa/cs40l26/platform/cs40l26.o \
+	xring_pa/fs3001/fshaptic.o \
+	xring_pa/fs3001/fshaptic3001.o \
+	xring_pa/xring-smartpa.o \
+	xring_audio_hw_third_init.o
+
+obj-m += xring_audio_hw_third.o
+xring_audio_hw_third-y := $(THIRD_OBJS)

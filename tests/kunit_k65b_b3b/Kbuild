@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated QEMU-only test modules for K-6.5b-Batch3B live kernel gate
+# (NEVER shipped in production k65b_b3b_kos/).
+
+XRING_TOP ?= $(abspath $(src)/../..)
+
+ccflags-y += \
+	-DCONFIG_MIEV_MODULE=1 \
+	-I$(XRING_TOP)/include \
+	-I$(XRING_TOP)/xring-modules/include \
+	-I$(XRING_TOP)/xring-modules/drivers/ufs/xring-ufs \
+	-I$(XRING_TOP)/xring-modules/drivers/mihw/millet \
+	-I$(XRING_TOP)/xiaomi-modules/mca/include \
+	-I$(XRING_TOP)/sibling-recovered/vili-r-oss/include \
+	-I$(KERNEL_SRC)/drivers/ufs/core
+
+obj-m += xring_k65b_b3b_dep_mock.o
+obj-m += xring_k65b_b3b_kunit_suite.o
+obj-m += xring_k65b_b3b_live_probe.o

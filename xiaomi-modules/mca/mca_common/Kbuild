@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_MCA_COMMON_ONLY))	+= mca_common.o
+mca_common-objs := mca_voter.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_XM_POWER_SUPPLY_KUNIT), $(CONFIG_MCA_SYSFS_ONLY))  += mca_sysfs.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_XM_POWER_SUPPLY_KUNIT), $(CONFIG_MCA_EVENT_ONLY))   += mca_event.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_XM_POWER_SUPPLY_KUNIT), $(CONFIG_MCA_PARSE_DTS_ONLY))   += mca_parse_dts.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_MCA_CHARGE_IF_ONLY))     += mca_charge_interface.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_MCA_LOG_ONLY))     += mca_log.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_MCA_HWID_ONLY))     += mca_hwid.o
+obj-$(CONFIG_MCA_SUPPORT_HBM_MODE)     += mca_xring_panel.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_MCA_CHARGE_MIEVENT_ONLY)) += mca_charge_mievent.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY), $(CONFIG_MCA_WORKQUEUE_ONLY)) += mca_workqueue.o

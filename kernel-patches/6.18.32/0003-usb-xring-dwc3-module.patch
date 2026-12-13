@@ -1,0 +1,70 @@
+From: XRING O1 Clean-Room Maintainers <maintainers@example.invalid>
+Subject: [PATCH] usb: dwc3: build isolated xring-dwc3.ko matching xring,snps,dwc3
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Matches OS4.0.5.0 xring-dwc3.ko behavior on Linux 6.18.32-4k while avoiding
+symbol and trace-system collisions with built-in CONFIG_USB_DWC3=y:
+  1. Add OF match "xring,snps,dwc3" and rename platform_driver to "xring-dwc3"
+  2. Set driver_override = "xring-xhci-hcd" on the spawned xHCI child device
+  3. Isolate TRACE_SYSTEM to "xring_dwc3" so ftrace registration coexists
+     cleanly with built-in "dwc3"
+  4. Build with -D__DISABLE_EXPORTS so zero duplicate ksymtab entries are
+     emitted against built-in vmlinux dwc3_* symbols.
+
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2811,6 +2811,9 @@
+ #ifdef CONFIG_OF
+ static const struct of_device_id of_dwc3_match[] = {
+ 	{
++		.compatible = "xring,snps,dwc3"
++	},
++	{
+ 		.compatible = "snps,dwc3"
+ 	},
+ 	{
+@@ -2837,7 +2840,7 @@
+ 	.probe		= dwc3_probe,
+ 	.remove		= dwc3_remove,
+ 	.driver		= {
+-		.name	= "dwc3",
++		.name	= "xring-dwc3",
+ 		.of_match_table	= of_match_ptr(of_dwc3_match),
+ 		.acpi_match_table = ACPI_PTR(dwc3_acpi_match),
+ 		.pm	= &dwc3_dev_pm_ops,
+@@ -2852,7 +2855,7 @@
+ const struct dwc3 *const ANDROID_GKI_struct_dwc3;
+ EXPORT_SYMBOL_GPL(ANDROID_GKI_struct_dwc3);
+ 
+-MODULE_ALIAS("platform:dwc3");
++MODULE_ALIAS("platform:xring-dwc3");
+ MODULE_AUTHOR("Felipe Balbi <balbi@ti.com>");
+ MODULE_LICENSE("GPL v2");
+ MODULE_DESCRIPTION("DesignWare USB3 DRD Controller Driver");
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -152,6 +152,12 @@
+ 
+ 	xhci->dev.parent	= dwc->dev;
+ 
++	ret = device_set_driver_override(&xhci->dev, "xring-xhci-hcd");
++	if (ret) {
++		dev_err(dwc->dev, "couldn't set xhci driver_override\n");
++		goto err;
++	}
++
+ 	dwc->xhci = xhci;
+ 
+ 	ret = platform_device_add_resources(xhci, dwc->xhci_resources,
+--- a/drivers/usb/dwc3/trace.h
++++ b/drivers/usb/dwc3/trace.h
+@@ -8,7 +8,7 @@
+  */
+ 
+ #undef TRACE_SYSTEM
+-#define TRACE_SYSTEM dwc3
++#define TRACE_SYSTEM xring_dwc3
+ 
+ #if !defined(__DWC3_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
+ #define __DWC3_TRACE_H

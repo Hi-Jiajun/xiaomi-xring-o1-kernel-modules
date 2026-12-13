@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Unified OS4-compatible xr_mem_s1.ko (heaps + mem_adapter + 64B u64 sfd UAPI).
+# Note: closed-source android_debug_symbols and Xiaomi mi_smart_refill sources
+# are absent from the public OS2 tree; debug symbol pointers stay NULL-guarded
+# fail-closed inside xr_mem_s1_main.c.
+
+obj-m += xr_mem_s1.o
+
+xr_mem_s1-objs := \
+	xr_mem_s1_main.o \
+	../heaps/cma_heap.o \
+	../heaps/carveout_heap.o \
+	../heaps/system_heap.o \
+	../heaps/page_pool.o \
+	../heaps/xring_heaps.o \
+	../heaps/sga_heap.o \
+	../heaps/cga_heap.o \
+	../heaps/cpa_heap.o \
+	../heaps/xr_heap_tee_ops.o \
+	../heaps/xr_dmabuf_helper.o \
+	../heaps/xr_dmabuf_pagepool.o \
+	../heaps/xring_meminfo/xring_meminfo_dev.o \
+	../heaps/xring_meminfo/xring_meminfo_func.o \
+	../heaps/xring_meminfo/lowmem_shrinker.o \
+	../mem_adapter/xring_meminfo.o \
+	../mem_adapter/xring_dmabuf.o \
+	../mem_adapter/xring_killer.o \
+	../mem_adapter/xring_meminfo_notify_lmkd.o \
+	../mem_adapter/xring_meminfo_process_val.o \
+	../mem_adapter/mm_event/mm_event.o
+
+ccflags-y += -DCONFIG_XRING_MEM_S1_COMBINED=1
+ccflags-y += -DCONFIG_XRING_SECURE_HEAP=1
+ccflags-y += -I$(src)/../heaps
+ccflags-y += -I$(src)/../mem_adapter
+ccflags-y += -I$(src)/../tee/mitee/mitee/tee
+ccflags-y += -I$(src)/../../include
+ccflags-y += -I$(src)/../../../include
+ccflags-y += -I$(srctree)/drivers/dma-buf/heaps

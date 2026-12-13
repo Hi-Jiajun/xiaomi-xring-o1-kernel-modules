@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+
+ccflags-y += -I$(srctree)/drivers/misc/hwid
+
+obj-$(or $(CONFIG_XM_POWER_SUPPLY),$(CONFIG_MCA_HW_MON_EARLY_ONLY))	+= mca_connector_antiburn.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY),$(CONFIG_MCA_HW_MON_LATE_ONLY))	+= mca_bmd.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY),$(CONFIG_MCA_HW_MON_LATE_ONLY))	+= mca_path_control.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY),$(CONFIG_MCA_HW_MON_EARLY_ONLY))	+= mca_lpd_detect.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY),$(CONFIG_MCA_HW_MON_EARLY_ONLY))	+= mca_vbat_ovp_monitor.o
+obj-$(or $(CONFIG_XM_POWER_SUPPLY),$(CONFIG_MCA_HW_MON_EARLY_ONLY))	+= mca_ibat_ocp_monitor.o

@@ -1,0 +1,8 @@
+shub_boot-objs := shub_boot_drv.o shub_time_sync.o
+obj-$(CONFIG_XRING_SH_BOOT) := shub_boot.o
+
+ifdef TOP
+ccflags-y += -I$(TOP)/xring-modules/drivers/sensorhub/dfx
+else
+ccflags-y += -I$(abspath $(src)/../dfx)
+endif

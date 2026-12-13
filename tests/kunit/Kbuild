@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(abspath $(src))/../../include -Wall -Werror -Wno-unused-parameter -fno-ident
+obj-m += xring_o1_kunit_selftest.o
+obj-$(CONFIG_KUNIT) += xring_o1_kunit_suite.o

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+obj-m += mitee_dynamic_secmem.o
+
+ccflags-y += -I$(src)/../mitee/mitee/tee
+ccflags-y += -I$(src)/../../../include
+ccflags-y += -I$(src)/../../../../include

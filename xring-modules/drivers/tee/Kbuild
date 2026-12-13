@@ -1,0 +1,2 @@
+obj-$(CONFIG_XRING_TEE) += mitee/
+obj-$(CONFIG_XRING_MITEE_DYNAMIC_SECMEM) += mitee_dynamic_secmem/

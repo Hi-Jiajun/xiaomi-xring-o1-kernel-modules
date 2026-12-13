@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# CPU Idle Configuration
+menu "xring cpuidle"
+
+config XRING_CPUIDLE
+	tristate "xring cpu idle governor"
+	depends on CPU_IDLE
+	default m
+	help
+	  XRing O1 CPU idle driver with custom sysfs/BL31 retention control,
+	  TEO governor with sched-walt next-arrival truncation (eliminating
+	  mape_hrtimer wakeup interrupts), and cluster domain_idle_gov.
+
+config XRING_CPUIDLE_TEO_GOVERNOR
+	bool "XRing TEO + walt truncation governor (default)"
+	depends on XRING_CPUIDLE
+	default y
+	help
+	  Replaces legacy menu/mape hrtimer predictor with timer-events-oriented
+	  (TEO) bin selection plus sched-walt arrival truncation.
+
+config XRING_CPUIDLE_LEGACY_MENU
+	bool "legacy XRing menu governor (optional)"
+	depends on XRING_CPUIDLE
+	default n
+	help
+	  Optional legacy XRing MENU governor (disabled by default in K-3).
+
+endmenu

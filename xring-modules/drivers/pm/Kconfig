@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config XRING_SYS_PM
+	tristate "XRing O1 system suspend / 5-coprocessor DFX PM driver"
+	depends on PM_SLEEP && OF
+	default m
+	help
+	  Clean-room Linux 6.18.32-4k implementation of xring_sys_pm.ko derived
+	  from MiCode violin-v-oss x_sys_pm.c with complete 10-segment shared
+	  memory parser (0x43651800), SCTRL tickmark (0xE0009000), PL031 LMS
+	  RTC alarm (0xE0008000), and real active_wakeup_sources enumeration.

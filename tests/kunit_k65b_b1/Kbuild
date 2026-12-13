@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated QEMU-only test modules for K-6.5b-Batch1 live kernel gate
+# (NEVER shipped in production k65b_b1_kos/).
+
+XRING_TOP ?= $(abspath $(src)/../..)
+
+ccflags-y += \
+	-DCONFIG_XRING_SMMU_DOMAIN_SHARE=1 \
+	-DCONFIG_XRING_DOZE_MODULE=1 \
+	-DCONFIG_XRING_PERF_ACTUATOR_MODULE=1 \
+	-I$(XRING_TOP)/include \
+	-I$(XRING_TOP)/xring-uapi \
+	-I$(XRING_TOP)/xring-modules/include \
+	-I$(XRING_TOP)/platform/O1/common/mdr/include \
+	-I$(XRING_TOP)/xring-modules/drivers/tee/mitee/mitee/tee \
+	-I$(XRING_TOP)/xring-modules/drivers/connectivity/connfem/include \
+	-I$(XRING_TOP)/xring-modules/drivers/connectivity/conninfra/include \
+	-I$(XRING_TOP)/xring-modules/drivers/camera/cam_sky \
+	-I$(XRING_TOP)/xring-modules/drivers/camera/camera_edr/include \
+	$(call cc-disable-warning, missing-prototypes)
+
+obj-m += xring_k65b_b1_kunit_suite.o
+obj-m += xring_k65b_b1_dep_mock.o
+obj-m += xring_k65b_b1_edr_stub.o
+obj-m += xring_k65b_b1_live_probe.o

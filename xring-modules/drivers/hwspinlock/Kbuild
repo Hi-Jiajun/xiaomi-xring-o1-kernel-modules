@@ -1,0 +1,3 @@
+obj-$(CONFIG_XRING_HWLOCK) := xr_hwspinlock.o
+xr_hwspinlock-y := xring_hwspinlock.o
+ccflags-y += -I$(KERNEL_SRC)/drivers/hwspinlock -DCONFIG_XRING_HWLOCK_MODULE=1

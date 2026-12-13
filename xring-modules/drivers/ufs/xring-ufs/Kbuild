@@ -1,0 +1,40 @@
+ifeq ($(VERSION), 5)
+	ccflags-y += -I$(KERNEL_SRC)/drivers/scsi
+	ccflags-y += -I$(KERNEL_SRC)/../../platform/O1
+	ccflags-y += -I$(srctree)/../xring-modules/include
+	ccflags-y += -I$(KERNEL_SRC)/../xring-modules/drivers/ufs/common/include
+	ccflags-y += -I$(KERNEL_SRC)/../xring-modules/drivers/ufs/common/host
+
+	obj-$(CONFIG_XRING_UFS) += xr_ufs.o
+	xr_ufs-objs += ufs-xring.o ufs-xring-fpga.o ufs-xring-fpga-mphy.o ufs-xring-mcq.o \
+	../common/host/ufshcd-pltfrm.o ../common/core/ufshcd.o \
+	../common/core/ufs-sysfs.o     ../common/core/ufshcd-crypto.o \
+	../common/core/ufs_bsg.o       ../common/core/ufs-debugfs.o \
+	../common/core/ufs-mcq.o
+	xr_ufs-$(CONFIG_XRING_UFS_CRYPTO) += ufs-xring-crypto.o
+else ifeq ($(VERSION), 6)
+	ccflags-y += -I$(src)/../../../../platform/O1
+	ccflags-y += -I$(src)/../../../../include
+	ccflags-y += -I$(srctree)/include/ufs
+	ccflags-y += -I$(srctree)/drivers/ufs/host
+	ccflags-y += -I$(srctree)/drivers/ufs/core
+	obj-$(CONFIG_XRING_UFS) += xr_ufs.o
+	xr_ufs-objs += ufs-xring.o ufs-xring-fpga.o ufs-xring-fpga-mphy.o
+	xr_ufs-objs += ufs-xring-fbo.o ufs-xring-fastdiscard.o
+	xr_ufs-$(CONFIG_XRING_UFS_CRYPTO) += ufs-xring-crypto.o
+	xr_ufs-$(CONFIG_XRING_DEBUG) += ufs-xring-debug.o
+	ifeq ($(CONFIG_XRING_UFS_CRYPTO),y)
+	ccflags-y += -DCONFIG_XRING_UFS_CRYPTO=1
+	endif
+	ifeq ($(CONFIG_XRING_UFS_RPMB),y)
+	ccflags-y += -DCONFIG_XRING_UFS_RPMB=1
+	endif
+	ifdef CONFIG_XRING_UFS_EMBED_CORE
+	ccflags-y += -DCONFIG_XRING_UFS_EMBED_CORE=1
+	xr_ufs-objs += ufs_core/ufshcd.o ufs_core/ufs-sysfs.o ufs_core/ufs-mcq.o \
+		ufs_core/ufs-txeq.o ufs_core/ufs-debugfs.o ufs_core/ufs_bsg.o \
+		ufs_core/ufshcd-crypto.o ufs_core/ufshcd-pltfrm.o
+	endif
+endif
+
+xr_ufs-$(CONFIG_XRING_UFS_RPMB) += ufs-xring-rpmb.o

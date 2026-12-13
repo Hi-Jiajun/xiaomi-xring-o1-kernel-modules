@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0
+
+obj-$(CONFIG_MCA_O1_SYSFS)   += mca_o1_sysfs.o
+obj-$(CONFIG_MCA_XRING_O1_SYSFS)   += mca_xring_o1_sysfs.o
+mca_xring_o1_sysfs-objs := mca_o1_sysfs.o
+obj-$(CONFIG_MCA_SUBPMIC_SYSFS)   += mca_subpmic_sysfs.o

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated QEMU-only test modules for K-6.5b-Batch3A live kernel gate
+# (NEVER shipped in production k65b_b3a_kos/).
+
+XRING_TOP ?= $(abspath $(src)/../..)
+
+ccflags-y += \
+	-DCONFIG_XRING_SH_IPC_MODULE=1 \
+	-DCONFIG_AUDIO_SWITCH_FSA4480=1 \
+	-I$(XRING_TOP)/include \
+	-I$(XRING_TOP)/xring-uapi \
+	-I$(XRING_TOP)/xring-modules/include \
+	-I$(XRING_TOP)/platform/O1 \
+	-I$(XRING_TOP)/platform/O1/common/mdr/include \
+	-I$(XRING_TOP)/xiaomi-modules/mca/include \
+	-I$(XRING_TOP)/xiaomi-modules/touch_driver/xiaomi \
+	-I$(XRING_TOP)/xring-modules/drivers/xr_arm_ffa \
+	-I$(XRING_TOP)/xring-modules/drivers/tee/mitee/mitee \
+	-I$(XRING_TOP)/xring-modules/drivers/tee/mitee/mitee/tee \
+	-I$(XRING_TOP)/xring-modules/drivers/tee/mitee/tui \
+	-I$(XRING_TOP)/xring-modules/drivers/hpc/hrp \
+	$(call cc-disable-warning, missing-prototypes)
+
+obj-m += xring_k65b_b3a_kunit_suite.o
+obj-m += xring_k65b_b3a_dep_mock.o
+obj-m += xring_k65b_b3a_ffa_stub.o
+obj-m += xring_k65b_b3a_live_probe.o

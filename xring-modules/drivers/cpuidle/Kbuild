@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(abspath $(src))
+ccflags-y += -I$(abspath $(src))/../../../include
+ccflags-y += -I$(KERNEL_SRC)/kernel/sched
+
+# XRing CPU Idle Governor (TEO + walt truncation + domain_idle_gov, zero mape_hrtimer)
+obj-$(CONFIG_XRING_CPUIDLE) := xr_cpuidle.o
+
+xr_cpuidle-objs := custom.o teo_xr.o domain_idle_gov.o
+xr_cpuidle-$(CONFIG_XRING_CPUIDLE_LEGACY_MENU) += menu.o

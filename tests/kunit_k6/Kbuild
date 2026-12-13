@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated QEMU-only test modules for K-6 live kernel gate (NEVER shipped in k6_kos/).
+
+XRING_TOP ?= $(abspath $(src)/../..)
+
+ccflags-y += \
+	-DCONFIG_XRING_DOZE=1 \
+	-DCONFIG_XRING_SYS_FLOWCTRL=1 \
+	-DCONFIG_XRING_CLK_MEDIADVFS=1 \
+	-DCONFIG_SWITCH_FSA4480=1 \
+	-DCONFIG_USB_REDRIVER_MODULE=1 \
+	-DCONFIG_XRING_USB_REPEATER_MODULE=1 \
+	-I$(XRING_TOP)/include \
+	-I$(XRING_TOP)/xring-uapi \
+	-I$(XRING_TOP)/xring-modules/include \
+	-I$(XRING_TOP)/xiaomi-modules/mca/include \
+	-I$(XRING_TOP)/xiaomi-modules/mca/mca_hardware_ic/redriver/ps5169 \
+	-I$(XRING_TOP)/platform/O1/common/mdr/include \
+	-I$(XRING_TOP)/xring-modules/drivers/tee/mitee/mitee/tee \
+	-I$(XRING_TOP)/xring-modules/drivers/sensorhub/firq \
+	-I$(XRING_TOP)/xring-modules/drivers/usb \
+	-I$(XRING_TOP)/xring-modules/drivers/hpc/hrp
+
+obj-m += xring_k6_kunit_suite.o
+obj-m += xring_k6_dep_mock.o
+obj-m += xring_k6_live_probe.o

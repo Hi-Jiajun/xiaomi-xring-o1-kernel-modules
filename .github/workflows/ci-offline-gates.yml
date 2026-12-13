@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Offline Hygiene, Unit & ABI Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  hygiene-and-l1-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify zero broken symlinks and tool self-tests
+        run: |
+          python3 -B scripts/fix_oss_symlinks.py --self-test
+          python3 -B scripts/fix_oss_symlinks.py --check --root .
+
+      - name: Verify repository hygiene, SPDX, and DCO 1.1
+        run: |
+          python3 -B scripts/check_hygiene.py
+          python3 -B scripts/check_repo_hygiene.py --root . --check-dco
+
+      - name: Run L1 host tri-mode unit tests and compile-time ABI assertions
+        run: |
+          python3 -B scripts/run_l1_l2_l3_gates.py --l1-only --out-dir .build_tmp/ci-out
+
+      - name: Verify Linux 7.x K7 readiness self-test and zero raw vendor hooks
+        run: |
+          python3 -B scripts/audit_k7_readiness.py --self-test
+          python3 -B scripts/audit_k7_readiness.py --root .

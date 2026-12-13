@@ -1,0 +1,7 @@
+xr_ip_reset-objs := xr_reset.o xr_o1_reset.o
+obj-$(CONFIG_XRING_RESET_O1) := xr_ip_reset.o
+ifdef TOP
+ccflags-y += -I$(TOP)/xring-modules/drivers/xsp
+else
+ccflags-y += -I$(abspath $(src)/../xsp)
+endif

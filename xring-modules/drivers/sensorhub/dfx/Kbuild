@@ -1,0 +1,12 @@
+shub_dfx-objs := shub_reset.o shub_mdr.o shub_log.o shub_dmd.o
+obj-$(CONFIG_XRING_SH_RESET_DRV):= shub_dfx.o
+
+ifdef TOP
+ccflags-y += -I$(TOP)/xring-modules/drivers/sensorhub
+ccflags-y += -I$(TOP)/xring-modules/drivers/sensorhub/dfx
+ccflags-y += -I$(TOP)/xring-modules/drivers/sensorhub/firq
+else
+ccflags-y += -I$(abspath $(src)/..)
+ccflags-y += -I$(abspath $(src))
+ccflags-y += -I$(abspath $(src)/../firq)
+endif

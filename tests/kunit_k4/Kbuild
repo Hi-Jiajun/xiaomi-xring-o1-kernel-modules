@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated QEMU-only test modules for K-4 live kernel gate (NEVER shipped in k4_kos/).
+
+ccflags-y += -I$(src)/../../include
+ccflags-y += -I$(src)/../../xring-modules/include
+ccflags-y += -I$(src)/../../xring-modules/drivers/tee/mitee/mitee/tee
+ccflags-y += -I$(src)/../../xring-modules/drivers/ufs/xring-ufs
+
+obj-m += xring_k4_kunit_suite.o
+obj-m += xring_k4_dep_mock.o
+obj-m += xring_k4_live_probe.o

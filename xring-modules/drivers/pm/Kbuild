@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(abspath $(src))/../../../include
+ccflags-y += -I$(KERNEL_SRC)/include/dt-bindings/xring/common/pm/include
+ccflags-y += -I$(KERNEL_SRC)/include/dt-bindings/xring/platform-specific
+ccflags-y += -I$(KERNEL_SRC)/../xring-modules/include
+ccflags-y += -I$(KERNEL_SRC)/../xring-modules/include/soc
+
+obj-$(CONFIG_XRING_SYS_PM) := xring_sys_pm.o
+xring_sys_pm-y := x_sys_pm.o

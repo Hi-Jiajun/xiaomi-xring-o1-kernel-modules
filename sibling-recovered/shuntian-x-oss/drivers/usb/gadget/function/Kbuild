@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_USB_CONFIGFS_F_XM) += xm_usb_pri_interface.o

@@ -1,0 +1,7 @@
+XRING_TOP ?= $(abspath $(src)/../../../..)
+
+ccflags-y += -I$(XRING_TOP)/xring-modules/drivers/video/include
+
+xring_vpu_memmap-objs += memmap.o
+
+obj-m += xring_vpu_memmap.o

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+XRING_TOP ?= $(srctree)/..
+
+ccflags-y += \
+	-I$(XRING_TOP)/xring-uapi \
+	-I$(XRING_TOP)/xring-modules/include \
+	-I$(XRING_TOP)/xring-modules/drivers/camera/cam_log \
+	-I$(XRING_TOP)/xring-modules/drivers/camera/camera_edr/include
+
+xring-ade-y += xplayer/xring_xplayer_drv.o \
+	xplayer/xring_xplayer_utils.o \
+	xring_ade_register.o
+
+obj-$(CONFIG_XRING_ADE) += xring-ade.o

@@ -1,0 +1,13 @@
+WL28681C_TOP := $(abspath $(src))
+XRING_MOD_ROOT := $(abspath $(WL28681C_TOP)/../../../..)
+
+ccflags-y += \
+	-I$(WL28681C_TOP)/../.. \
+	-I$(WL28681C_TOP)/../../include \
+	-I$(XRING_MOD_ROOT)/include \
+	-DDEBUG
+
+subdir-ccflags-y += $(ccflags-y)
+
+obj-$(CONFIG_XRING_WL28681C_LDO) += xrisp_wl28681c.o
+

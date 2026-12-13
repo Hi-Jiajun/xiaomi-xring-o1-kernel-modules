@@ -1,0 +1,2 @@
+obj-$(CONFIG_XRING_FIRQ) += xr_firq.o
+xr_firq-y := firq.o

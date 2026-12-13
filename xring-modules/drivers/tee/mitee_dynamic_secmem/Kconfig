@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config XRING_MITEE_DYNAMIC_SECMEM
+	tristate "Xiaomi XRING O1 MITEE dynamic secure memory allocator"
+	depends on XRING_TEE && DMABUF_HEAPS
+	help
+	  Clean-room implementation of dynamic secure memory allocation and
+	  reclaim notifier bridged between MITEE TEE (FF-A memory_lend) and
+	  X-Ring DMA-BUF heaps (xring_tui_display_tee / system).

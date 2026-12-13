@@ -1,0 +1,376 @@
+From 042311eb5a31acb8f29e2ba4003346f8a660e796 Mon Sep 17 00:00:00 2001
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:27:13 +0800
+Subject: [PATCH] gen4m: clear XONV/NVRAM callbacks and harden module unload
+ cleanup
+
+In exitWlan(), atomically reject concurrent /dev/wmtWifi file buffer writes, unregister buf_handler[ENUM_BUF_TYPE_XONV] and buf_handler[ENUM_BUF_TYPE_NVRAM] before unregistering plat_connsys_cbs, drain active file-buf handlers, guard g_IsPlatCbsRegistered with g_PlatCbsMutex while dropping the mutex before calling unregister_plat_connsys_cbs() to avoid ABBA deadlock with pwr_on_notify_work, guard p2p handler clearing and wiphy/prGlueInfo dereferences, and roll back file-buf handlers on initWlan() failure.
+
+In glResetUninit(), cancel rst_work/rst_trigger_work, use uninterruptible wait_for_completion for wlan_reset_thread before freeing pending_req, and unlock/destroy g_IntrWakeLock. Also cancel pwr_on_notify_work in unregister_connv3_cbs() and getFwVerQ in fw_log_wifi_inf_deinit().
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ .../gen4m/chips/common/cmm_asic_connac3x.c    |   6 +
+ .../wlan/core/gen4m/os/linux/gl_fw_log.c      |   1 +
+ .../wlan/core/gen4m/os/linux/gl_init.c        | 135 +++++++++++++++---
+ .../wlan/core/gen4m/os/linux/gl_rst.c         |  23 ++-
+ 4 files changed, 139 insertions(+), 26 deletions(-)
+
+diff --git a/xring-modules/drivers/connectivity/wlan/core/gen4m/chips/common/cmm_asic_connac3x.c b/xring-modules/drivers/connectivity/wlan/core/gen4m/chips/common/cmm_asic_connac3x.c
+index a569bc5..49a002f 100644
+--- a/xring-modules/drivers/connectivity/wlan/core/gen4m/chips/common/cmm_asic_connac3x.c
++++ b/xring-modules/drivers/connectivity/wlan/core/gen4m/chips/common/cmm_asic_connac3x.c
+@@ -2960,6 +2960,7 @@ exit:
+ }
+ 
+ static struct work_struct pwr_on_notify_work;
++static bool fgPwrOnNotifyWorkInited;
+ static u_int8_t fgInPwrOnNotifyCb;
+ static void __wlan_pwr_on_notify(struct work_struct *work)
+ {
+@@ -3071,6 +3072,10 @@ static void unregister_connv3_cbs(void)
+ #endif
+ 
+ 	connv3_sub_drv_ops_unregister(CONNV3_DRV_TYPE_WIFI);
++	if (fgPwrOnNotifyWorkInited) {
++		cancel_work_sync(&pwr_on_notify_work);
++		fgPwrOnNotifyWorkInited = false;
++	}
+ }
+ 
+ static void register_connv3_cbs(void)
+@@ -3093,6 +3098,7 @@ static void register_connv3_cbs(void)
+ 	cb.pwr_on_cb.chip_power_down_notify = wlan_chip_power_down_notify;
+ 
+ 	INIT_WORK(&pwr_on_notify_work, __wlan_pwr_on_notify);
++	fgPwrOnNotifyWorkInited = true;
+ 
+ #if (CFG_SUPPORT_PRE_ON_PHY_ACTION == 1)
+ 	cb.pre_cal_cb.pre_on_cb = wlan_pre_pwr_on;
+diff --git a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_fw_log.c b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_fw_log.c
+index 1541d2e..01caa22 100644
+--- a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_fw_log.c
++++ b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_fw_log.c
+@@ -313,6 +313,7 @@ void fw_log_wifi_inf_deinit(void)
+ 	device_destroy(prInf->driver_class, prInf->devno);
+ 	class_destroy(prInf->driver_class);
+ 	cdev_del(&prInf->cdev);
++	cancel_work_sync(&prInf->getFwVerQ);
+ 	unregister_chrdev_region(prInf->devno, 1);
+ 
+ #if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
+diff --git a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_init.c b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+index 9d91ca0..8e2a19a 100644
+--- a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_init.c
++++ b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+@@ -101,6 +101,8 @@ int g_u4HaltFlag;
+ int g_u4WlanInitFlag;
+ atomic_t g_wlanProbing;
+ atomic_t g_wlanRemoving;
++static atomic_t g_wlanExiting = ATOMIC_INIT(0);
++static atomic_t g_wlanFileBufActive = ATOMIC_INIT(0);
+ enum ENUM_NVRAM_STATE g_NvramFsm = NVRAM_STATE_INIT;
+ 
+ uint8_t g_aucNvram[MAX_CFG_FILE_WIFI_REC_SIZE];
+@@ -111,6 +113,7 @@ struct XO_CFG_PARAM_STRUCT g_rXonvCfg;
+ struct wireless_dev *gprWdev[KAL_AIS_NUM];
+ #if CFG_MTK_ANDROID_WMT
+ u_int8_t g_IsPlatCbsRegistered = FALSE;
++static DEFINE_MUTEX(g_PlatCbsMutex);
+ #endif
+ #if CFG_MTK_WIFI_DFD_DUMP_SUPPORT
+ bool fgIsPreOnProcessing = FALSE;
+@@ -2546,10 +2549,13 @@ static void glLoadNvram(struct GLUE_INFO *prGlueInfo,
+ 				DBGLOG(INIT, INFO, "Set NVRAM state[%d]\n",
+ 					g_NvramFsm);
+ #if CFG_MTK_ANDROID_WMT
+-				if (!g_IsPlatCbsRegistered) {
++				mutex_lock(&g_PlatCbsMutex);
++				if (!g_IsPlatCbsRegistered &&
++				    !atomic_read(&g_wlanExiting)) {
+ 					register_plat_connsys_cbs();
+ 					g_IsPlatCbsRegistered = TRUE;
+ 				}
++				mutex_unlock(&g_PlatCbsMutex);
+ #endif
+ 			}
+ 			release_firmware(fw);
+@@ -4667,14 +4673,27 @@ static uint8_t wlanNvramBufHandler(void *ctx,
+ 			const char *buf,
+ 			uint16_t length)
+ {
++	int ret = 0;
++
++	atomic_inc(&g_wlanFileBufActive);
++	smp_mb();
++	if (atomic_read(&g_wlanExiting)) {
++		DBGLOG(INIT, WARN, "ignore NVRAM write during unload\n");
++		ret = -ENODEV;
++		goto out;
++	}
++
+ 	DBGLOG(INIT, INFO, "buf = %p, length = %u\n", buf, length);
+-	if (buf == NULL || length <= 0)
+-		return -EFAULT;
++	if (buf == NULL || length <= 0) {
++		ret = -EFAULT;
++		goto out;
++	}
+ 
+ 	if (length > sizeof(g_aucNvram)) {
+ 		DBGLOG(INIT, ERROR, "is over nvrm size %zu\n",
+ 			sizeof(g_aucNvram));
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	kalMemZero(&g_aucNvram, sizeof(g_aucNvram));
+@@ -4682,54 +4701,104 @@ static uint8_t wlanNvramBufHandler(void *ctx,
+ 	if (copy_from_user(g_aucNvram, buf, length)) {
+ 		DBGLOG(INIT, ERROR, "copy nvram fail\n");
+ 		g_NvramFsm = NVRAM_STATE_INIT;
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	g_NvramFsm = NVRAM_STATE_READY;
+ 	DBGLOG(INIT, INFO, "Set NVRAM state[%d]\n", g_NvramFsm);
+ #if CFG_MTK_ANDROID_WMT
+-	if (!g_IsPlatCbsRegistered) {
++	mutex_lock(&g_PlatCbsMutex);
++	if (!g_IsPlatCbsRegistered && !atomic_read(&g_wlanExiting)) {
+ 		register_plat_connsys_cbs();
+ 		g_IsPlatCbsRegistered = TRUE;
+ 	}
++	mutex_unlock(&g_PlatCbsMutex);
+ #endif
+ 
+ 
+ 	/*do nvram update on test mode then driver sent new NVRAM to FW*/
+ 	wlanNvramUpdateOnTestMode();
+ 
+-	return 0;
++out:
++	atomic_dec(&g_wlanFileBufActive);
++	return (uint8_t)ret;
+ }
+ 
+ static uint8_t wlanXonvBufHandler(void *ctx,
+ 			const char *buf,
+ 			uint16_t length)
+ {
++	int ret = 0;
++
++	atomic_inc(&g_wlanFileBufActive);
++	smp_mb();
++	if (atomic_read(&g_wlanExiting)) {
++		DBGLOG(INIT, WARN, "ignore XONV write during unload\n");
++		ret = -ENODEV;
++		goto out;
++	}
++
+ #if CFG_SUPPORT_XONVRAM
+ 	DBGLOG(INIT, INFO, "buf = %p, length = %u\n", buf, length);
+-	if (buf == NULL || length <= 0)
+-		return -EFAULT;
++	if (buf == NULL || length <= 0) {
++		ret = -EFAULT;
++		goto out;
++	}
+ 
+ 	if (length > sizeof(g_rXonvCfg.aucData)) {
+ 		DBGLOG(INIT, ERROR, "is over nvrm size %zu\n",
+ 			sizeof(g_rXonvCfg.aucData));
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	kalMemZero(&g_rXonvCfg.aucData, sizeof(g_rXonvCfg.aucData));
+ 	if (copy_from_user(g_rXonvCfg.aucData, buf, length)) {
+ 		DBGLOG(INIT, ERROR, "copy xo nvram fail\n");
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 	g_rXonvCfg.u2DataLen = length;
+ 
+ 	DBGLOG(INIT, INFO, "Copy %d bytes from xo nvram\n", length);
+ #endif
+-	return 0;
++out:
++	atomic_dec(&g_wlanFileBufActive);
++	return (uint8_t)ret;
+ }
+ 
+ #endif
+ 
++static inline void wlanUnregisterFileBufHandlers(void)
++{
++	atomic_set(&g_wlanExiting, 1);
++	smp_mb();
++
++#if CFG_WLAN_ASSISTANT_NVRAM
++	register_file_buf_handler(NULL, NULL, ENUM_BUF_TYPE_XONV);
++	register_file_buf_handler(NULL, NULL, ENUM_BUF_TYPE_NVRAM);
++#endif
++#if ((CFG_MTK_ANDROID_WMT) && (CFG_TESTMODE_WMT_WIFI_ON_SUPPORT))
++	register_is_wifi_in_test_mode_handler(NULL);
++#endif
++#if CFG_WLAN_ASSISTANT_NVRAM
++	{
++		uint32_t u4WaitCnt = 0;
++
++		while (atomic_read(&g_wlanFileBufActive) > 0 &&
++		       u4WaitCnt < 500) {
++			kalMsleep(10);
++			u4WaitCnt++;
++		}
++		if (atomic_read(&g_wlanFileBufActive) > 0)
++			DBGLOG(INIT, WARN,
++				"file buf handler still active (%d) during unload\n",
++				atomic_read(&g_wlanFileBufActive));
++	}
++#endif
++}
++
+ #if (CFG_SUPPORT_CONNFEM == 1 && CFG_CONNFEM_DEFAULT == 1)
+ uint32_t wlanConnFemGetId(void)
+ {
+@@ -4971,6 +5040,10 @@ static void wlanCreateWirelessDevice(void)
+ 	prWdev[u4Idx]->wiphy = prWiphy;
+ 	gprWdev[u4Idx] = prWdev[u4Idx];
+ 
++	atomic_set(&g_wlanExiting, 0);
++	atomic_set(&g_wlanFileBufActive, 0);
++	smp_mb();
++
+ #if CFG_WLAN_ASSISTANT_NVRAM
+ 	register_file_buf_handler(wlanXonvBufHandler, (void *)NULL,
+ 			ENUM_BUF_TYPE_XONV);
+@@ -9517,6 +9590,8 @@ static int initWlan(void)
+ 
+ 	DBGLOG(INIT, INFO, "initWlan::End\n");
+ INIT_WLAN_RETURN:
++	if (ret)
++		wlanUnregisterFileBufHandlers();
+ #if CFG_CHIP_RESET_SUPPORT
+ #if CFG_CHIP_RESET_KO_SUPPORT
+ 	if (ret)
+@@ -9549,6 +9624,8 @@ static void exitWlan(void)
+ 
+ 	DBGLOG(INIT, INFO, "exitWlan::Start\n");
+ 
++	wlanUnregisterFileBufHandlers();
++
+ #if CFG_AP_80211KVR_INTERFACE
+ 	if (nl_sk != NULL)
+ 		netlink_kernel_release(nl_sk);
+@@ -9561,6 +9638,23 @@ static void exitWlan(void)
+ 	kalBatNotifierUnReg();
+ #endif
+ 
++#if CFG_MTK_ANDROID_WMT
++	{
++		u_int8_t fgNeedUnregPlatCbs = FALSE;
++
++		mutex_lock(&g_PlatCbsMutex);
++		if (g_IsPlatCbsRegistered) {
++			g_IsPlatCbsRegistered = FALSE;
++			fgNeedUnregPlatCbs = TRUE;
++		}
++		mutex_unlock(&g_PlatCbsMutex);
++		if (fgNeedUnregPlatCbs)
++			unregister_plat_connsys_cbs();
++	}
++#else
++	glBusFuncOff();
++#endif /* CFG_MTK_ANDROID_WMT */
++
+ #if CFG_CHIP_RESET_SUPPORT
+ #if CFG_CHIP_RESET_KO_SUPPORT
+ 	resetko_unregister_module(RESET_MODULE_TYPE_WIFI);
+@@ -9578,15 +9672,12 @@ static void exitWlan(void)
+ 		wlanPowerOffWifi(prGlueInfo->prAdapter);
+ #endif
+ 
+-#if CFG_MTK_ANDROID_WMT
+-	unregister_plat_connsys_cbs();
+-	g_IsPlatCbsRegistered = FALSE;
+-#else
+-	glBusFuncOff();
+-#endif /* CFG_MTK_ANDROID_WMT */
+-
+ 	glUnregisterBus(wlanRemove);
+ 
++#if (CFG_ENABLE_WIFI_DIRECT && CFG_MTK_ANDROID_WMT)
++	register_set_p2p_mode_handler(NULL);
++#endif
++
+ #ifdef CFG_MTK_CONNSYS_DEDICATED_LOG_PATH
+ 	fw_log_wifi_inf_deinit();
+ #if WLAN_INCLUDE_SYS
+@@ -9597,7 +9688,8 @@ static void exitWlan(void)
+ #if CFG_SUPPORT_PERSIST_NETDEV
+ 
+ 	wiphy = wlanGetWiphy();
+-	WIPHY_PRIV(wiphy, prGlueInfo);
++	if (wiphy)
++		WIPHY_PRIV(wiphy, prGlueInfo);
+ 
+ 
+ 	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+@@ -9612,7 +9704,8 @@ static void exitWlan(void)
+ 		}
+ 	}
+ 
+-	prGlueInfo->fgIsRegistered = FALSE;
++	if (prGlueInfo)
++		prGlueInfo->fgIsRegistered = FALSE;
+ 
+ 	DBGLOG(INIT, INFO, "Free wlan device..\n");
+ 	wlanFreeNetDev();
+diff --git a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_rst.c b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_rst.c
+index c39b6c4..5510c1f 100644
+--- a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_rst.c
++++ b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_rst.c
+@@ -402,16 +402,29 @@ void glResetUninit(void)
+ #ifdef CONFIG_PM
+ 	unregister_pm_notifier(&wifi_rst.pm_nb);
+ #endif
++#if CFG_SUPPORT_CONNAC1X
++	mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_WIFI);
++	cancel_work_sync(&rst->rst_trigger_work);
++#endif
++#endif
++	cancel_work_sync(&wifi_rst.rst_work);
++
++#if CFG_WMT_RESET_API_SUPPORT
++	if (!IS_ERR_OR_NULL(wlan_reset_thread)) {
++		set_bit(GLUE_FLAG_HALT_BIT, &rst->ulFlag);
++		wake_up_interruptible(&g_waitq_rst);
++		wait_for_completion(&rst->halt_comp);
++		wlan_reset_thread = NULL;
++	}
+ 	if (rst->pending_req) {
+ 		kalMemFree(rst->pending_req, VIR_MEM_TYPE,
+ 			sizeof(*rst->pending_req));
+ 		rst->pending_req = NULL;
+ 	}
+-	set_bit(GLUE_FLAG_HALT_BIT, &rst->ulFlag);
+-	wake_up_interruptible(&g_waitq_rst);
+-	wait_for_completion_interruptible(&rst->halt_comp);
+-#if CFG_SUPPORT_CONNAC1X
+-	mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_WIFI);
++#if CFG_ENABLE_WAKE_LOCK
++	if (KAL_WAKE_LOCK_ACTIVE(NULL, g_IntrWakeLock))
++		KAL_WAKE_UNLOCK(NULL, g_IntrWakeLock);
++	KAL_WAKE_LOCK_DESTROY(NULL, g_IntrWakeLock);
+ #endif
+ #endif
+ }
+-- 
+2.56.1
+

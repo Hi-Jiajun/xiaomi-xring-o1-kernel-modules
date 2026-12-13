@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Include kernel/sched/sched.h so gendwarfksyms sees the same complete
+# scheduler DWARF type graph as OS4.0.5.0 os_cpu_plat_common.ko & os_cpu_vip_sched.ko.
+ccflags-y += -I$(srctree) -I$(src)
+CFLAGS_os_cpu_vip_sched.o += -DCONFIG_XRING_PERF_ACTUATOR_MODULE=1
+obj-$(CONFIG_XRING_OS_CPU_PLAT_COMMON) += os_cpu_plat_common.o
+obj-$(CONFIG_XRING_OS_CPU_VIP_SCHED) += os_cpu_vip_sched.o

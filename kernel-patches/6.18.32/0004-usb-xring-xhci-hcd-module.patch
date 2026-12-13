@@ -1,0 +1,174 @@
+From: XRING O1 Clean-Room Maintainers <maintainers@example.invalid>
+Subject: [PATCH] usb: host: build isolated xring-xhci-hcd.ko for XRING O1
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Matches OS4.0.5.0 xring-xhci-hcd.ko behavior on Linux 6.18.32-4k while
+coexisting cleanly with built-in CONFIG_USB_XHCI_HCD=y in vmlinux:
+  1. Combine xhci-hcd core + xhci-plat into a single module "xring-xhci-hcd"
+     by exposing xhci_hcd_init/xhci_hcd_fini to xhci_plat_init/xhci_plat_exit
+  2. Guard PCI-only quirks (asmedia/spurious_reboot) out of platform-only module
+  3. Rename platform_driver to "xring-xhci-hcd" (matching xring-dwc3's
+     driver_override) and debugfs root directory to "xring-xhci"
+  4. Isolate TRACE_SYSTEM to "xring_xhci_hcd" so ftrace registration coexists
+     cleanly with built-in "xhci-hcd"
+  5. Build with -D__DISABLE_EXPORTS so zero duplicate ksymtab entries are
+     emitted against built-in vmlinux xhci_* symbols.
+
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1899,6 +1899,8 @@
+ int xhci_gen_setup(struct usb_hcd *hcd, xhci_get_quirks_t get_quirks);
+ void xhci_shutdown(struct usb_hcd *hcd);
+ void xhci_stop(struct usb_hcd *hcd);
++int __init xhci_hcd_init(void);
++void xhci_hcd_fini(void);
+ void xhci_init_driver(struct hc_driver *drv,
+ 		      const struct xhci_driver_overrides *over);
+ int xhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -221,8 +221,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++#if !defined(MODULE)
+ 	if (xhci->quirks & XHCI_ASMEDIA_MODIFY_FLOWCONTROL)
+ 		usb_asmedia_modifyflowcontrol(to_pci_dev(xhci_to_hcd(xhci)->self.controller));
++#endif
+ 
+ 	xhci_dbg_trace(xhci, trace_xhci_dbg_init,
+ 			 "Wait for controller to be ready for doorbell rings");
+@@ -771,8 +773,10 @@
+ {
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 
++#if !defined(MODULE)
+ 	if (xhci->quirks & XHCI_SPURIOUS_REBOOT)
+ 		usb_disable_xhci_ports(to_pci_dev(hcd->self.sysdev));
++#endif
+ 
+ 	/* Don't poll the roothubs after shutdown. */
+ 	xhci_dbg(xhci, "%s: stopping usb%d port polling.\n",
+@@ -1283,8 +1287,10 @@
+ 	if ((xhci->quirks & XHCI_COMP_MODE_QUIRK) && !comp_timer_running)
+ 		compliance_mode_recovery_timer_init(xhci);
+ 
++#if !defined(MODULE)
+ 	if (xhci->quirks & XHCI_ASMEDIA_MODIFY_FLOWCONTROL)
+ 		usb_asmedia_modifyflowcontrol(to_pci_dev(hcd->self.controller));
++#endif
+ 
+ 	/* Re-enable port polling. */
+ 	xhci_dbg(xhci, "%s: starting usb%d port polling.\n",
+@@ -5670,7 +5676,7 @@
+ MODULE_AUTHOR(DRIVER_AUTHOR);
+ MODULE_LICENSE("GPL");
+ 
+-static int __init xhci_hcd_init(void)
++int __init xhci_hcd_init(void)
+ {
+ 	/*
+ 	 * Check the compiler generated sizes of structures that must be laid
+@@ -5703,11 +5709,8 @@
+  * If an init function is provided, an exit function must also be provided
+  * to allow module unload.
+  */
+-static void __exit xhci_hcd_fini(void)
++void xhci_hcd_fini(void)
+ {
+ 	xhci_debugfs_remove_root();
+ 	xhci_dbc_exit();
+ }
+-
+-module_init(xhci_hcd_init);
+-module_exit(xhci_hcd_fini);
+--- a/drivers/usb/host/xhci-debugfs.c
++++ b/drivers/usb/host/xhci-debugfs.c
+@@ -805,10 +805,10 @@
+ 
+ void __init xhci_debugfs_create_root(void)
+ {
+-	xhci_debugfs_root = debugfs_create_dir("xhci", usb_debug_root);
+-}
+-
+-void __exit xhci_debugfs_remove_root(void)
++	xhci_debugfs_root = debugfs_create_dir("xring-xhci", usb_debug_root);
++}
++
++void xhci_debugfs_remove_root(void)
+ {
+ 	debugfs_remove_recursive(xhci_debugfs_root);
+ 	xhci_debugfs_root = NULL;
+--- a/drivers/usb/host/xhci-debugfs.h
++++ b/drivers/usb/host/xhci-debugfs.h
+@@ -107,7 +107,7 @@
+ void xhci_debugfs_init(struct xhci_hcd *xhci);
+ void xhci_debugfs_exit(struct xhci_hcd *xhci);
+ void __init xhci_debugfs_create_root(void);
+-void __exit xhci_debugfs_remove_root(void);
++void xhci_debugfs_remove_root(void);
+ void xhci_debugfs_create_slot(struct xhci_hcd *xhci, int slot_id);
+ void xhci_debugfs_remove_slot(struct xhci_hcd *xhci, int slot_id);
+ void xhci_debugfs_create_endpoint(struct xhci_hcd *xhci,
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -633,24 +633,36 @@
+ 	.remove = xhci_plat_remove,
+ 	.shutdown = usb_hcd_platform_shutdown,
+ 	.driver	= {
+-		.name = "xhci-hcd",
++		.name = "xring-xhci-hcd",
+ 		.pm = &xhci_plat_pm_ops,
+ 		.of_match_table = of_match_ptr(usb_xhci_of_match),
+ 		.acpi_match_table = ACPI_PTR(usb_xhci_acpi_match),
+ 	},
+ };
+-MODULE_ALIAS("platform:xhci-hcd");
++MODULE_ALIAS("platform:xring-xhci-hcd");
+ 
+ static int __init xhci_plat_init(void)
+ {
++	int ret;
++
++	ret = xhci_hcd_init();
++	if (ret)
++		return ret;
++
+ 	xhci_init_driver(&xhci_plat_hc_driver, &xhci_plat_overrides);
+-	return platform_driver_register(&usb_generic_xhci_driver);
++	ret = platform_driver_register(&usb_generic_xhci_driver);
++	if (ret) {
++		xhci_hcd_fini();
++		return ret;
++	}
++	return 0;
+ }
+ module_init(xhci_plat_init);
+ 
+ static void __exit xhci_plat_exit(void)
+ {
+ 	platform_driver_unregister(&usb_generic_xhci_driver);
++	xhci_hcd_fini();
+ }
+ module_exit(xhci_plat_exit);
+ 
+--- a/drivers/usb/host/xhci-trace.h
++++ b/drivers/usb/host/xhci-trace.h
+@@ -9,14 +9,14 @@
+  */
+ 
+ #undef TRACE_SYSTEM
+-#define TRACE_SYSTEM xhci-hcd
++#define TRACE_SYSTEM xring_xhci_hcd
+ 
+ /*
+  * The TRACE_SYSTEM_VAR defaults to TRACE_SYSTEM, but must be a
+  * legitimate C variable. It is not exported to user space.
+  */
+ #undef TRACE_SYSTEM_VAR
+-#define TRACE_SYSTEM_VAR xhci_hcd
++#define TRACE_SYSTEM_VAR xring_xhci_hcd
+ 
+ #if !defined(__XHCI_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
+ #define __XHCI_TRACE_H

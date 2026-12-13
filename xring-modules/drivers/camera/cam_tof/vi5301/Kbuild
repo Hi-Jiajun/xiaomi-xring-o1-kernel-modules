@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Standalone VI5301 ToF driver matching OS4.0.5.0 vi5301.ko module topology
+
+VI5301_TOP := $(abspath $(src))
+CAM_TOP := $(abspath $(VI5301_TOP)/../..)
+XRING_MOD_ROOT := $(abspath $(CAM_TOP)/../..)
+
+ccflags-y += \
+	-I$(VI5301_TOP) \
+	-I$(CAM_TOP) \
+	-I$(CAM_TOP)/include \
+	-I$(CAM_TOP)/cam_log \
+	-I$(XRING_MOD_ROOT)/include \
+	-DXRISP_TOF_STANDALONE=1 \
+	$(call cc-disable-warning, missing-prototypes)
+
+obj-m += vi5301.o
+vi5301-y := xrisp_tof.o xrisp_tof_api.o xrisp_tof_utils.o

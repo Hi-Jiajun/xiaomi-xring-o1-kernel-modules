@@ -1,0 +1,27 @@
+From 3624ee21e6985db4914e328a29bb4555789b17c7 Mon Sep 17 00:00:00 2001
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:14:07 +0800
+Subject: [PATCH] gen4m: enable AP+STA+P2P concurrent iface limit
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ .../drivers/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c     | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c
+index 47da57c..17d0ae6 100644
+--- a/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c
++++ b/xring-modules/drivers/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c
+@@ -171,7 +171,8 @@ static const struct ieee80211_iface_limit mtk_p2p_sta_go_limits[] = {
+ 
+ 	{
+ 		.max = 3,
+-		.types = BIT(NL80211_IFTYPE_P2P_GO)
++		.types = BIT(NL80211_IFTYPE_AP)
++				| BIT(NL80211_IFTYPE_P2P_GO)
+ 				| BIT(NL80211_IFTYPE_P2P_CLIENT),
+ 	},
+ };
+-- 
+2.56.1
+

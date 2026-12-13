@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Build artifacts and temporary directories
+*.o
+*.ko
+*.a
+*.so
+*.cmd
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+*.order
+*.dwo
+*.bc
+*.ll
+*.tmp
+.tmp_versions/
+.build_tmp/
+__pycache__/
+*.pyc
+/out/
+/dist/
+/build/
+.cache/
+.DS_Store

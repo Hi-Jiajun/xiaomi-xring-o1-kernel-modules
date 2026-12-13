@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+CFLAGS_trace.o				:= -I$(src)
+
+obj-$(CONFIG_XRING_USB_ADSP) := xring_usb_adsp.o
+xring_usb_adsp-y := core.o switch.o hcd.o ipc.o xhci-helper.o
+
+obj-$(CONFIG_XRING_USB_ADSP_V1_ONLY) += xring_usb_adsp_v1.o
+xring_usb_adsp_v1-y := core.o switch.o hcd.o ipc.o xhci-helper.o
+
+ifneq ($(CONFIG_TRACING),)
+	xring_usb_adsp-y		+= trace.o
+	xring_usb_adsp_v1-y		+= trace.o
+endif
+
+obj-$(CONFIG_XRING_USB_ADSP_STUB) += xring_usb_adsp_stub.o
+obj-$(CONFIG_XRING_USB_ADSP) += xring_usb_adsp_stub.o
+xring_usb_adsp_stub-y := recovery_stub.o
+
+ccflags-y += -I$(KERNEL_SRC)/drivers/usb
+ccflags-y += -I$(abspath $(src)/../../audio)
+ifneq ($(CONFIG_XRING_USB_ADSP_V1_ONLY),)
+ccflags-y += -DCONFIG_XRING_USB_ADSP_V1_ONLY_MODULE=1
+endif

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated QEMU-only test modules for K-5 live kernel gate (NEVER shipped in k5_kos/).
+
+XRING_TOP ?= $(abspath $(src)/../..)
+
+ccflags-y += \
+	-DCONFIG_XRING_SMMU_DOMAIN_SHARE=1 \
+	-I$(XRING_TOP)/include \
+	-I$(XRING_TOP)/xring-modules/include \
+	-I$(XRING_TOP)/platform/O1/common/mdr/include \
+	-I$(XRING_TOP)/xring-modules/drivers/camera/camera_edr/include \
+	-I$(XRING_TOP)/xring-modules/drivers/camera/cam_log \
+	-I$(XRING_TOP)/xring-modules/drivers/video/xring_vpu_memmap \
+	-I$(XRING_TOP)/xring-modules/drivers/video/include \
+	-I$(XRING_TOP)/xring-modules/drivers/audio \
+	-I$(XRING_TOP)/xring-modules/drivers/audio/adsp \
+	-I$(XRING_TOP)/xring-modules/drivers/audio/common \
+	-I$(XRING_TOP)/xring-modules/drivers/audio/asoc/codec/xring_codec/madera/mfd
+
+obj-m += xring_k5_kunit_suite.o
+obj-m += xring_k5_dep_mock.o
+obj-m += xring_k5_live_probe.o

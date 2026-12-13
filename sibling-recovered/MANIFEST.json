@@ -1,0 +1,649 @@
+{
+  "upstream_repo": "MiCode/Xiaomi_Kernel_OpenSource",
+  "license": "GPL-2.0-only",
+  "recovered_module_count": 16,
+  "bucket_b_count": 15,
+  "bucket_c_core_count": 1,
+  "total_files": 80,
+  "total_bytes": 865836,
+  "excluded_blobs": [
+    {
+      "branch": "erhu-w-oss",
+      "upstream_path": "drivers/scsi/mi_ufs/mi_ffu/HG_HBL190_1001.h",
+      "size": 4153520,
+      "reason": "excluded proprietary UFS firmware hex-array blob header"
+    },
+    {
+      "branch": "erhu-w-oss",
+      "upstream_path": "drivers/scsi/mi_ufs/mi_ffu/XBSTOR_UFS2_2_0316.h",
+      "size": 4153524,
+      "reason": "excluded proprietary UFS firmware hex-array blob header"
+    }
+  ],
+  "modules": [
+    {
+      "module": "hwid",
+      "branch": "vili-r-oss",
+      "commit_sha": "b35c72560413287b0d8457838c55e2742267520a",
+      "notes": "Bucket B #1: hwid.ko core GPL-2.0 reference",
+      "file_count": 2,
+      "files": [
+        {
+          "local_path": "vili-r-oss/drivers/misc/hwid.c",
+          "upstream_path": "drivers/misc/hwid.c",
+          "bytes": 5129,
+          "sha256": "3da784a354cad942ee16dae5d899ead0f9d74b2431b944f774406e4875372961"
+        },
+        {
+          "local_path": "vili-r-oss/include/linux/hwid.h",
+          "upstream_path": "include/linux/hwid.h",
+          "bytes": 2738,
+          "sha256": "e4e981a3e59a148cc9880eb99204ce1aa692202031de5e4b23663bbf8ac33ae2"
+        }
+      ]
+    },
+    {
+      "module": "xring_sys_pm",
+      "branch": "violin-v-oss",
+      "commit_sha": "99a9aff00a2856f065954672660bd0fe0ad0a064",
+      "notes": "Bucket C #1 (same XRING O1 SoC): core suspend/resume driver x_sys_pm.c",
+      "file_count": 2,
+      "files": [
+        {
+          "local_path": "violin-v-oss/xring-modules/drivers/pm/Kbuild",
+          "upstream_path": "xring-modules/drivers/pm/Kbuild",
+          "bytes": 301,
+          "sha256": "6f343911c07897045b2bcafae09b7f1fcf359d9091b8fb1bb8efe654fa584a7c"
+        },
+        {
+          "local_path": "violin-v-oss/xring-modules/drivers/pm/x_sys_pm.c",
+          "upstream_path": "xring-modules/drivers/pm/x_sys_pm.c",
+          "bytes": 8992,
+          "sha256": "abb700994022778deadec464c095c761213a1085f7a371d67edc17399fa05149"
+        }
+      ]
+    },
+    {
+      "module": "sc96231_comp",
+      "branch": "violin-v-oss",
+      "commit_sha": "99a9aff00a2856f065954672660bd0fe0ad0a064",
+      "notes": "Bucket B #2: sc96231 wireless TX/RX driver (same XRING O1 family)",
+      "file_count": 7,
+      "files": [
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/Kbuild",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/Kbuild",
+          "bytes": 156,
+          "sha256": "1d139e3e40ef903cd583f1c2c0efb89089916b94a7e0a8c50b1e1305af8997d5"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_fw.h",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_fw.h",
+          "bytes": 229701,
+          "sha256": "d59c557364e95970681aff2302755e441c0dc04aafb9efc23120592cf476feb7"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_mtp_program.h",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_mtp_program.h",
+          "bytes": 2929,
+          "sha256": "f3be355b03427680c8339ae8eee18a7685184eef46193fb226f81eeca051857a"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_pgm.h",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_pgm.h",
+          "bytes": 10080,
+          "sha256": "948327fa840e4aea3eb9e3fd4c5caf1e7dec934e5c68584b5f5e208f63d44812"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_reg.h",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/inc/sc96231_reg.h",
+          "bytes": 19950,
+          "sha256": "6083f227de1145264d6f7c0c0ac2d3aab10ef8e3fa683b664db7e37c679a3d28"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/sc96231_mtp_program.c",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/sc96231_mtp_program.c",
+          "bytes": 23998,
+          "sha256": "6984289855a0087777a0454a1328c2fc6d0f93c5a168e7c9f079a568d149388e"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/sc96231_tx.c",
+          "upstream_path": "xiaomi-modules/mca/mca_hardware_ic/wireless_ic/sc96231_tx/sc96231_tx.c",
+          "bytes": 45199,
+          "sha256": "8309950995840fcb2374b1260fd5f44e6e17ec14ad755f9281e1a895b808aa5c"
+        }
+      ]
+    },
+    {
+      "module": "xm_charger",
+      "branch": "violin-v-oss",
+      "commit_sha": "99a9aff00a2856f065954672660bd0fe0ad0a064",
+      "notes": "Bucket B #3: xm_charger.ko sources from violin-v-oss",
+      "file_count": 8,
+      "files": [
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/Kbuild",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/Kbuild",
+          "bytes": 327,
+          "sha256": "00b1b685fe9360124b2ba1c99b2dd87c4bda7d7467a22833f9382f2505c1ec96"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/main_charge.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/main_charge.c",
+          "bytes": 27504,
+          "sha256": "9a9d20c1bce75fcc1a28e770042e9df76a13123e39819efc2562d47fddd46320"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/step-chg-jeita.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/step-chg-jeita.c",
+          "bytes": 14178,
+          "sha256": "e14e0fda213d5ed7c642c649adadc3fb762beb183ba23fe99bd71c6b9c8f4e6b"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_core.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_core.c",
+          "bytes": 9958,
+          "sha256": "a2e4e32d27b653c88f9dedd5e6f81bb05458c6b2e0fac180f87ec68b7f43e83b"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_feature.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_feature.c",
+          "bytes": 9186,
+          "sha256": "375846c9f60201a902c8a4c4df85d518932425f90e8480a85a11f5d6c94886fc"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_ffc.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_ffc.c",
+          "bytes": 4978,
+          "sha256": "36432aa8f9d1158afff433df860bf43bf28848bca7051d86613a0b30298a50b8"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_thermal.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_thermal.c",
+          "bytes": 5140,
+          "sha256": "490cbe22c29e7043cce2095627c211487c73effaba0e50f103e341f8881d1ff0"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_votable.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/battmngr/xm_charger_votable.c",
+          "bytes": 5311,
+          "sha256": "e2de00781937fd6d5782a56d2f5d2378316362084bfaa1f45ab83c42cc96d260"
+        }
+      ]
+    },
+    {
+      "module": "nanosic_platform",
+      "branch": "violin-v-oss",
+      "commit_sha": "99a9aff00a2856f065954672660bd0fe0ad0a064",
+      "notes": "Bucket B #4: nanosic_platform.ko sources from violin-v-oss",
+      "file_count": 5,
+      "files": [
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/extSOC/Kbuild",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/extSOC/Kbuild",
+          "bytes": 132,
+          "sha256": "7012d695977a5f52fb8079612e9f9a1446344518972c33e027b6883a3d96b5ac"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/extSOC/inc/nano_macro.h",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/extSOC/inc/nano_macro.h",
+          "bytes": 7784,
+          "sha256": "fc8af7dac04ec9b22a99f566672883021b6fdde4f5c762f29994e270136f260f"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/extSOC/inc/virtual_fg.h",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/extSOC/inc/virtual_fg.h",
+          "bytes": 8889,
+          "sha256": "5f7f6058f44ffcb2af61087c059e7f9b3bbe88cfc7d83004665327148a330b9e"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/extSOC/nanosic_platform.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/extSOC/nanosic_platform.c",
+          "bytes": 42542,
+          "sha256": "e90534be57b039746a92dbc0fb4b8a8d64f0603c17ae43ad6a86fb85ab6312db"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/extSOC/virtual_fg.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/extSOC/virtual_fg.c",
+          "bytes": 54928,
+          "sha256": "f2848bc13f0f1494c11d31515ff9f03a98850c4fcd056d4167733cf53252660d"
+        }
+      ]
+    },
+    {
+      "module": "xm_battmngr_init",
+      "branch": "violin-v-oss",
+      "commit_sha": "99a9aff00a2856f065954672660bd0fe0ad0a064",
+      "notes": "Bucket B #5: xm_battmngr_init.ko sources from violin-v-oss",
+      "file_count": 3,
+      "files": [
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/init/Kbuild",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/init/Kbuild",
+          "bytes": 87,
+          "sha256": "6c44656875ca3ad466eb9af5cf4db496abba71845a3041412c07bf1127524e3d"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/init/inc/xm_battmngr_init.h",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/init/inc/xm_battmngr_init.h",
+          "bytes": 1449,
+          "sha256": "35b0efcc3b46575edd74f1e01843c4f730713141979aded879d90387deb8180c"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/init/xm_battmngr_init.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/init/xm_battmngr_init.c",
+          "bytes": 4313,
+          "sha256": "8d2ceefeba391d00083d81d21dbd3f8e111570c15845eda155e288a0db04fa48"
+        }
+      ]
+    },
+    {
+      "module": "xm_utils",
+      "branch": "violin-v-oss",
+      "commit_sha": "99a9aff00a2856f065954672660bd0fe0ad0a064",
+      "notes": "Bucket B #6: xm_utils.ko sources from violin-v-oss",
+      "file_count": 4,
+      "files": [
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/utils/Kbuild",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/utils/Kbuild",
+          "bytes": 150,
+          "sha256": "2d4467be8c0be95188508ed381234622d21f6cc177e47045969a33309b05c7d1"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/utils/battmngr_notifier.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/utils/battmngr_notifier.c",
+          "bytes": 1493,
+          "sha256": "6ac5d0dfe6af01e209e55a879e03151252648b35e3473ad1bd88e83a529f8fd7"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/utils/battmngr_voter.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/utils/battmngr_voter.c",
+          "bytes": 21286,
+          "sha256": "89dc4c1ce7b9a20c8cf0c4c97a09ccc5431870568db8ae39fc0a4b809ebd57b3"
+        },
+        {
+          "local_path": "violin-v-oss/xiaomi-modules/mca/mca_pogo/utils/platform_class.c",
+          "upstream_path": "xiaomi-modules/mca/mca_pogo/utils/platform_class.c",
+          "bytes": 19763,
+          "sha256": "19a09977120ee4a7cd797be74e5c90d58abf2cb5923d53fee10f700962d3c40e"
+        }
+      ]
+    },
+    {
+      "module": "miev",
+      "branch": "yupei-w-oss",
+      "commit_sha": "370782f6fadd2e9cd25d23dc96a325bcb98470a7",
+      "notes": "Bucket B #7: miev.ko exception event driver",
+      "file_count": 8,
+      "files": [
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/Kconfig",
+          "upstream_path": "drivers/staging/miev/Kconfig",
+          "bytes": 55,
+          "sha256": "1985cae916bd4a1f4483e8a765b44308b0c14bb02c9207d6beaae617ee1b29a6"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/Makefile",
+          "upstream_path": "drivers/staging/miev/Makefile",
+          "bytes": 152,
+          "sha256": "1ba533488ecfa0b5d8786a0a7cb8dddd3f74403bf86a4fa7df1ab94798b26762"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/OWNERS",
+          "upstream_path": "drivers/staging/miev/OWNERS",
+          "bytes": 87,
+          "sha256": "b0f7a96ec999cc31414e821e2f4627e0cf31ae4efac2c278cc2986240c268594"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/common.h",
+          "upstream_path": "drivers/staging/miev/common.h",
+          "bytes": 317,
+          "sha256": "d8dcd7296da033401d0564f144faa281cc3da139990046fb854ff08eb4d5def7"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/midevice.c",
+          "upstream_path": "drivers/staging/miev/midevice.c",
+          "bytes": 11328,
+          "sha256": "0472d391a97cd5378a21a2b2a6f94233c47da8f3533d7cdc3ff3dfe66a913f3e"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/midevice.h",
+          "upstream_path": "drivers/staging/miev/midevice.h",
+          "bytes": 1023,
+          "sha256": "5de713c16da2f0d1b92e61d69d0ef55db98074f71b9c9f208d67b649ebe78b41"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/mievent.c",
+          "upstream_path": "drivers/staging/miev/mievent.c",
+          "bytes": 4406,
+          "sha256": "e46bd732ea48dc90a40bfd082994c2ba9f9b772682efdd4e493b9005ad767da1"
+        },
+        {
+          "local_path": "yupei-w-oss/drivers/staging/miev/mievent.h",
+          "upstream_path": "drivers/staging/miev/mievent.h",
+          "bytes": 190,
+          "sha256": "188b056035bb29063bd07b1dae945969c212402f1bb320c639da25a23b5f22c7"
+        }
+      ]
+    },
+    {
+      "module": "cpq",
+      "branch": "yupei-w-oss",
+      "commit_sha": "370782f6fadd2e9cd25d23dc96a325bcb98470a7",
+      "notes": "Bucket B #8: cpq.ko block I/O scheduler",
+      "file_count": 3,
+      "files": [
+        {
+          "local_path": "yupei-w-oss/block/cpq/Kconfig",
+          "upstream_path": "block/cpq/Kconfig",
+          "bytes": 54,
+          "sha256": "960c22da8964edbe548b421e2a49748cfac805bb67d87947f6cc2ed241aafa76"
+        },
+        {
+          "local_path": "yupei-w-oss/block/cpq/Makefile",
+          "upstream_path": "block/cpq/Makefile",
+          "bytes": 35,
+          "sha256": "e8cd5fecdcf7fad8a18c609def0854b20a75a7f121b6b6f69f93653c1d6578d2"
+        },
+        {
+          "local_path": "yupei-w-oss/block/cpq/cpq.c",
+          "upstream_path": "block/cpq/cpq.c",
+          "bytes": 37080,
+          "sha256": "d4e763254fd0ff52b6a0e5b771b125bf68796b08f59626eb75278a2728c99d44"
+        }
+      ]
+    },
+    {
+      "module": "xm_usb_pri_interface",
+      "branch": "shuntian-x-oss",
+      "commit_sha": "9e766bdbc268e14a80c875f3c492632e19ec395b",
+      "notes": "Bucket B #9: xm_usb_pri_interface.ko USB gadget function",
+      "file_count": 1,
+      "files": [
+        {
+          "local_path": "shuntian-x-oss/drivers/usb/gadget/function/xm_usb_pri_interface.c",
+          "upstream_path": "drivers/usb/gadget/function/xm_usb_pri_interface.c",
+          "bytes": 27239,
+          "sha256": "1a23f2f93e90f8cc0125c5623871a53243702787bad2b1bc56f3599ba8ec8dc3"
+        }
+      ]
+    },
+    {
+      "module": "mi_mempool",
+      "branch": "sheng-u-oss",
+      "commit_sha": "29db5d592c5b577aa9d9611da988a5e071d100dd",
+      "notes": "Bucket B #10: mi_mempool.ko memory pool",
+      "file_count": 4,
+      "files": [
+        {
+          "local_path": "sheng-u-oss/drivers/staging/mi-perf/mi_mempool/Kconfig",
+          "upstream_path": "drivers/staging/mi-perf/mi_mempool/Kconfig",
+          "bytes": 158,
+          "sha256": "11bdf536a98df69b4a2eb383049f7103e958ab7ef33e09bac684e1d729f25014"
+        },
+        {
+          "local_path": "sheng-u-oss/drivers/staging/mi-perf/mi_mempool/Makefile",
+          "upstream_path": "drivers/staging/mi-perf/mi_mempool/Makefile",
+          "bytes": 41,
+          "sha256": "f52d18d632c9d9fd5bca37033bff61f5c0ed68e371a946cfaef5ec59d70da146"
+        },
+        {
+          "local_path": "sheng-u-oss/drivers/staging/mi-perf/mi_mempool/mi_mempool.c",
+          "upstream_path": "drivers/staging/mi-perf/mi_mempool/mi_mempool.c",
+          "bytes": 29961,
+          "sha256": "9985f63b7ff23d190f7953b42ed54848ec7bcf4f4bad00eabbe32cb778cac7c0"
+        },
+        {
+          "local_path": "sheng-u-oss/drivers/staging/mi-perf/mi_mempool/mi_mempool.h",
+          "upstream_path": "drivers/staging/mi-perf/mi_mempool/mi_mempool.h",
+          "bytes": 4355,
+          "sha256": "4fbd159e44bcf8b28fed1639bba011221b8b8985710a9a4668a40c460d5bb0bd"
+        }
+      ]
+    },
+    {
+      "module": "xm_power",
+      "branch": "shennong-u-oss",
+      "commit_sha": "317e609aa4fb956c3aff565b62215e5a8041ca0c",
+      "notes": "Bucket B #11: xm_power.ko power interface",
+      "file_count": 4,
+      "files": [
+        {
+          "local_path": "shennong-u-oss/drivers/power/xm_power/Kconfig",
+          "upstream_path": "drivers/power/xm_power/Kconfig",
+          "bytes": 89,
+          "sha256": "f885dfbe357bf2acce5b1b9b494ba17c253205a00437432aefc5fcdb3f6605fd"
+        },
+        {
+          "local_path": "shennong-u-oss/drivers/power/xm_power/Makefile",
+          "upstream_path": "drivers/power/xm_power/Makefile",
+          "bytes": 72,
+          "sha256": "6a93c0d462734e6fefad46f9263a9d7ab8d807dd3e6ec3d1d489f2b74f5f29df"
+        },
+        {
+          "local_path": "shennong-u-oss/drivers/power/xm_power/xm_power.c",
+          "upstream_path": "drivers/power/xm_power/xm_power.c",
+          "bytes": 11846,
+          "sha256": "6b10e96af94e2422085ee6dd1c4539257a037f8e81abfe7101832f21a75fb91d"
+        },
+        {
+          "local_path": "shennong-u-oss/drivers/power/xm_power/xm_power.h",
+          "upstream_path": "drivers/power/xm_power/xm_power.h",
+          "bytes": 2318,
+          "sha256": "e3ff5ea99a4b06de071e0cf0a4ce4aa6a2278fd664003a9e5e187db3e785ea58"
+        }
+      ]
+    },
+    {
+      "module": "mi_thermal_interface",
+      "branch": "zeus-s-oss",
+      "commit_sha": "7d10d738b2c4299f3b8549c61a01ece39f19c788",
+      "notes": "Bucket B #12: mi_thermal_interface.ko clean-room baseline",
+      "file_count": 1,
+      "files": [
+        {
+          "local_path": "zeus-s-oss/drivers/thermal/mi_thermal_interface.c",
+          "upstream_path": "drivers/thermal/mi_thermal_interface.c",
+          "bytes": 21193,
+          "sha256": "875f0c7a7581f28495d617bba9b353fd3500f2c25ff1b38ae2031b689722553a"
+        }
+      ]
+    },
+    {
+      "module": "mi_memory",
+      "branch": "zeus-s-oss",
+      "commit_sha": "7d10d738b2c4299f3b8549c61a01ece39f19c788",
+      "notes": "Bucket B #13: mi_memory.ko DRAM/UFS info sysfs",
+      "file_count": 8,
+      "files": [
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/Kconfig",
+          "upstream_path": "drivers/misc/mi-memory/Kconfig",
+          "bytes": 173,
+          "sha256": "3076cc6b19fba76cdde7ad085bd47c60eecb33756bc8f487fc123c51fbd75b14"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/Makefile",
+          "upstream_path": "drivers/misc/mi-memory/Makefile",
+          "bytes": 335,
+          "sha256": "bfa96cfa2692f9683739490cf3f5359d0163872e8781563f23392b5dfb120b77"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/mem_interface.c",
+          "upstream_path": "drivers/misc/mi-memory/mem_interface.c",
+          "bytes": 1437,
+          "sha256": "f1a854fa17454729cd802c8cf1d3acd8890212061d13fa09e702cc752e42f219"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/mem_interface.h",
+          "upstream_path": "drivers/misc/mi-memory/mem_interface.h",
+          "bytes": 587,
+          "sha256": "e0c6c7cae5b7621dfad99840cbaa9fe34fd4793b22fc3d6d58219ab91d4ab90a"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/mi_dram_info.c",
+          "upstream_path": "drivers/misc/mi-memory/mi_dram_info.c",
+          "bytes": 1217,
+          "sha256": "90b6d837433e0b636ff37fdfded20340507f366338585869264e01cfeafd9a20"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/mi_memory_sysfs.c",
+          "upstream_path": "drivers/misc/mi-memory/mi_memory_sysfs.c",
+          "bytes": 2346,
+          "sha256": "9326b8630a5f16fccdfb99ba5595394d0387e01074f55acb8ab583fc353ab82c"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/mi_memory_sysfs.h",
+          "upstream_path": "drivers/misc/mi-memory/mi_memory_sysfs.h",
+          "bytes": 705,
+          "sha256": "97e07b4efce6da7bd4511dfc5064780fcb139960e29b259b5369275a816277b7"
+        },
+        {
+          "local_path": "zeus-s-oss/drivers/misc/mi-memory/mi_ufs_info.c",
+          "upstream_path": "drivers/misc/mi-memory/mi_ufs_info.c",
+          "bytes": 2940,
+          "sha256": "7a52df4ef54d98f94b265c02e2be4d6a3c9ef9e2c98d071df82616c342287457"
+        }
+      ]
+    },
+    {
+      "module": "iorap2",
+      "branch": "yupei-w-oss",
+      "commit_sha": "370782f6fadd2e9cd25d23dc96a325bcb98470a7",
+      "notes": "Bucket B #14: iorap2.ko launch boost prefetcher",
+      "file_count": 17,
+      "files": [
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/Makefile",
+          "upstream_path": "mm/launch_boost/Makefile",
+          "bytes": 301,
+          "sha256": "b268cd0cdbd1c82c6c3d7cd9cf5937c40a9ef987b22dce0690271a8021ab3857"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost.c",
+          "upstream_path": "mm/launch_boost/launch_boost.c",
+          "bytes": 11582,
+          "sha256": "70dc1467f9c8ef26d56fe0a806a4e0240dd2534eea67e7d0faa6d072b1d09bff"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_clear.c",
+          "upstream_path": "mm/launch_boost/launch_boost_clear.c",
+          "bytes": 2058,
+          "sha256": "c3d4f14ce011fceca2361047aad700337af0c76c7431db7a8c7e6794fe33dc3f"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_clear.h",
+          "upstream_path": "mm/launch_boost/launch_boost_clear.h",
+          "bytes": 922,
+          "sha256": "91d1177cb31b903a88bc6c59752180fbd7cfeaf3030c1cfd2dab95038bb7dbb5"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_collect.c",
+          "upstream_path": "mm/launch_boost/launch_boost_collect.c",
+          "bytes": 17951,
+          "sha256": "e87f84ffa3e5118084cf5ab030bf22bcccb077a27468bac960d211d0b9a0e5d8"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_collect.h",
+          "upstream_path": "mm/launch_boost/launch_boost_collect.h",
+          "bytes": 1239,
+          "sha256": "c6228d14e51d28160a3797b3e520a73475eb907b8abd72b419aa19bebcf41bad"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_com.c",
+          "upstream_path": "mm/launch_boost/launch_boost_com.c",
+          "bytes": 2702,
+          "sha256": "4d6f39344c935cc52499c1eb9eae116d354c7b31bec816cdd1a264e4d289e361"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_com.h",
+          "upstream_path": "mm/launch_boost/launch_boost_com.h",
+          "bytes": 1422,
+          "sha256": "261936cd7baed02c4eebcd64f93fea366f08bb5ffa9dbca801c239b1ae0461b7"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_dbg.c",
+          "upstream_path": "mm/launch_boost/launch_boost_dbg.c",
+          "bytes": 9246,
+          "sha256": "055835e4031e76b47a05e2e1adef8e89eb28258260d832d0941dac32f4440a29"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_debug.h",
+          "upstream_path": "mm/launch_boost/launch_boost_debug.h",
+          "bytes": 1049,
+          "sha256": "4de1d435f54efc579bcb2f2eea6ad5e3b4622d732f168b904121a6081894a01d"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_flush.c",
+          "upstream_path": "mm/launch_boost/launch_boost_flush.c",
+          "bytes": 1030,
+          "sha256": "98ec7fc87edbef2994118c3433060560b32e78c8592112d33e885d3dc3ce394f"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_flush.h",
+          "upstream_path": "mm/launch_boost/launch_boost_flush.h",
+          "bytes": 789,
+          "sha256": "cd5e994d8807c369094f2448f0ce82aef73ef628ad7f16bd89a66f975e9032f9"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_preread.c",
+          "upstream_path": "mm/launch_boost/launch_boost_preread.c",
+          "bytes": 7783,
+          "sha256": "f9a39fba410de5f7462f1584b821bc72b666062618da3919c5624910a065e78c"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/launch_boost_preread.h",
+          "upstream_path": "mm/launch_boost/launch_boost_preread.h",
+          "bytes": 1083,
+          "sha256": "113a5d7a6112cabcbb90f24729e7590a34336f11fc8f4791661d542e26b97ccf"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/mi_lb_def.h",
+          "upstream_path": "mm/launch_boost/mi_lb_def.h",
+          "bytes": 5387,
+          "sha256": "a7d9ddf468e82182fcb3a7721f8bb0bccb7f0a1f71580acdeb455b145b003e6d"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/pte_hot_preread.c",
+          "upstream_path": "mm/launch_boost/pte_hot_preread.c",
+          "bytes": 22501,
+          "sha256": "166af924adb01447605db547bc1ba96d268fb65539258849fcc013ae1e0b673b"
+        },
+        {
+          "local_path": "yupei-w-oss/mm/launch_boost/pte_hot_preread.h",
+          "upstream_path": "mm/launch_boost/pte_hot_preread.h",
+          "bytes": 6951,
+          "sha256": "fd52c35959c5204dafbd562a7f48b6a152071f0cb717e91a35c35429a929f8c5"
+        }
+      ]
+    },
+    {
+      "module": "ufs_ffu",
+      "branch": "erhu-w-oss",
+      "commit_sha": "2d19e01a5a6b48d74bff97be72cd43404b2e0f58",
+      "notes": "Bucket B #15: ufs_ffu.ko driver logic only (firmware hex arrays excluded)",
+      "file_count": 3,
+      "files": [
+        {
+          "local_path": "erhu-w-oss/drivers/scsi/mi_ufs/mi_ffu/Kconfig",
+          "upstream_path": "drivers/scsi/mi_ufs/mi_ffu/Kconfig",
+          "bytes": 196,
+          "sha256": "d7eea2f927161ce18a7990e6178ad033db9d8b068725a76f82e75785ce8cffd2"
+        },
+        {
+          "local_path": "erhu-w-oss/drivers/scsi/mi_ufs/mi_ffu/ufs_ffu.c",
+          "upstream_path": "drivers/scsi/mi_ufs/mi_ffu/ufs_ffu.c",
+          "bytes": 19540,
+          "sha256": "edd45371cc0b6d03f96d06b0de0ef91d59f1622457bacb90f566d871cb11febd"
+        },
+        {
+          "local_path": "erhu-w-oss/drivers/scsi/mi_ufs/mi_ffu/ufs_ffu.h",
+          "upstream_path": "drivers/scsi/mi_ufs/mi_ffu/ufs_ffu.h",
+          "bytes": 1794,
+          "sha256": "7bea29738eb9a69f849fab14c76a8045f800e99914b6420f766d553c60d3f90d"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,124 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Clean-room MCA event notifier header reconstructed from
+ * xiaomi-modules/mca/mca_common/mca_event.c and OS4.0.5.0 .ko disassembly
+ * (MCA_EVENT_TYPE_END=10, MCA_EVENT_MAX=75, notify/wr buf 128).
+ */
+#ifndef _MCA_COMMON_MCA_EVENT_H_
+#define _MCA_COMMON_MCA_EVENT_H_
+
+#include <linux/notifier.h>
+#include <linux/types.h>
+
+#define MCA_EVENT_NOTIFY_SIZE	128
+#define MCA_EVENT_WR_BUF_SIZE	128
+#define MCA_EVENT_TYPE_END	10
+
+/* Event notifier types verified against OS4.0.5.0 .ko disassembly */
+#define MCA_EVENT_TYPE_CHARGER_CONNECT		0
+#define MCA_EVENT_TYPE_CHARGE_TYPE		1
+#define MCA_EVENT_TYPE_BATTERY_INFO		2
+#define MCA_EVENT_TYPE_SUBPMIC_INFO		3
+#define MCA_EVENT_TYPE_CP_INFO			4
+#define MCA_EVENT_TYPE_HW_INFO			5
+#define MCA_EVENT_CHARGE_STATUS			6
+#define MCA_EVENT_TYPE_THERMAL_TEMP		7
+#define MCA_EVENT_TYPE_PANEL			8
+#define MCA_EVENT_TYPE_TYPEC_PORT_STATUS	9
+
+/* Event codes verified against OS4.0.5.0 .ko disassembly */
+#define MCA_EVENT_USB_DISCONNECT		0
+#define MCA_EVENT_USB_CONNECT			1
+#define MCA_EVENT_WIRELESS_DISCONNECT		2
+#define MCA_EVENT_WIRELESS_CONNECT		3
+#define MCA_EVENT_WIRELESS_REVCHG		4
+#define MCA_EVENT_OTG_CONNECT			5
+#define MCA_EVENT_OTG_DISCONNECT		6
+#define MCA_EVENT_CID_DISCONNECT		7
+#define MCA_EVENT_CHARGE_TYPE_CHANGE		8
+#define MCA_EVENT_CHARGE_CAP_CHANGE		9
+#define MCA_EVENT_CHARGE_CANCEL_MONITOR_WORK	10
+#define MCA_EVENT_CHARGE_VERIFY_PROCESS_END	11
+#define MCA_EVENT_WIRELESS_INT_CHANGE		12
+#define MCA_EVENT_WIRELESS_SW_SET_QC_ICHG	13
+#define MCA_EVENT_WIRELESS_SW_SET_THERMAL_ICHG	14
+#define MCA_EVENT_WIRELESS_AUDIO_PHONE_STS	15
+#define MCA_EVENT_WIRELESS_EPP_MODE		16
+#define MCA_EVENT_WIRELESS_MAGNETIC_QUIT_QC	17
+#define MCA_EVENT_WIRELESS_WLS_DEBUG		18
+#define MCA_EVENT_WIRELESS_THERMAL_PHONE_FLAG	19
+#define MCA_EVENT_WIRELESS_PEN_HALL_CHANGE	20
+#define MCA_EVENT_WIRELESS_PEN_PPE_HALL_CHANGE	21
+#define MCA_EVENT_BATTERY_STS_CHANGE		23
+#define MCA_EVENT_BATTERY_FAKE_POWER		24
+#define MCA_EVENT_BATTERY_HEALTH_CHANGE		25
+#define MCA_EVENT_CP_VUSB_INSERT		26
+#define MCA_EVENT_CP_VUSB_OUT			27
+#define MCA_EVENT_CP_VUSB_OVP			28
+#define MCA_EVENT_CP_VBAT_OVP			29
+#define MCA_EVENT_CP_VBUS_OVP			30
+#define MCA_EVENT_CP_VWPC_OVP			31
+#define MCA_EVENT_CP_PMID2OUT_OVP		32
+#define MCA_EVENT_CP_PMID2OUT_UVP		33
+#define MCA_EVENT_CP_IBAT_OCP			34
+#define MCA_EVENT_CP_IBUS_OCP			35
+#define MCA_EVENT_CP_IBUS_UCP			36
+#define MCA_EVENT_CP_CBOOT_FAIL			37
+#define MCA_EVENT_CP_VOUT_UVLO			38
+#define MCA_EVENT_CP_POR_FLAG			39
+#define MCA_EVENT_CP_IIC_ERROR			40
+#define MCA_EVENT_CP_TSHUT_FLAG			41
+#define MCA_EVENT_CP_MODE_CHANGE		42
+#define MCA_EVENT_CONN_ANTIBURN_CHANGE		43
+#define MCA_EVENT_BATT_BTB_CHANGE		44
+#define MCA_EVENT_BATT_AUTH_PASS		45
+#define MCA_EVENT_LPD_STATUS_CHANGE		46
+#define MCA_EVENT_PMIC_INIT_DONE		47
+#define MCA_EVENT_CC_SHORT_VBUS			48
+#define MCA_EVENT_CC_TOGGLE_CHANGE		49
+#define MCA_EVENT_OTG_DEVICE_PRESENT		50
+#define MCA_EVENT_VBAT_OVP_CHANGE		51
+#define MCA_EVENT_IBAT_OCP_CHANGE		52
+#define MCA_EVENT_CP_REVERT_CHANGE		53
+#define MCA_EVENT_POGO_IBUS_CHANGE		54
+#define MCA_EVENT_USB_STS_CHANGE		55
+#define MCA_EVENT_CHARGE_ABNORMAL		56
+#define MCA_EVENT_CHARGE_RESTORE		57
+#define MCA_EVENT_SOC_LIMIT			58
+#define MCA_EVENT_BATTERY_DTPT			59
+#define MCA_EVENT_CSD_SEND_PULSE		60
+#define MCA_EVENT_PPS_PTF			62
+#define MCA_EVENT_IS_EU_MODEL			63
+#define MCA_EVENT_PLATE_SHOCK			64
+#define MCA_EVENT_THERMAL_BOARD_TEMP_CHANGE	65
+#define MCA_EVENT_PANEL_SCREEN_STATE_CHANGE	67
+#define MCA_EVENT_PANEL_HBM_STATE_CHANGE	68
+#define MCA_EVENT_BQ_FG_ERROR			70
+#define MCA_EVENT_CHARGE_ACTION			71
+#define MCA_EVENT_SINK_PWR_SUSPEND_CHANGE	72
+#define MCA_EVENT_USB_SUSPEND			73
+#define MCA_EVENT_MAX				75
+
+enum mca_event_notify_list {
+	MCA_EVENT_NOTIFY_NONE = 0,
+	MCA_EVENT_NOTIFY_MAX = MCA_EVENT_MAX,
+};
+
+enum mca_cp_mode_event_val {
+	MCA_EVENT_CP_MODE_DEFAULT = 0,
+	MCA_EVENT_CP_MODE_FORWARD_1 = 1,
+	MCA_EVENT_CP_MODE_FORWARD_2 = 2,
+	MCA_EVENT_CP_MODE_FORWARD_4 = 3,
+};
+
+struct mca_event_notify_data {
+	const char *event;
+	int event_len;
+};
+
+int mca_event_block_notify_register(unsigned int type, struct notifier_block *nb);
+int mca_event_block_notify_unregister(unsigned int type, struct notifier_block *nb);
+void mca_event_block_notify(unsigned int type, unsigned long event, void *data);
+void mca_event_report_uevent(const struct mca_event_notify_data *n_data);
+
+#endif /* _MCA_COMMON_MCA_EVENT_H_ */
