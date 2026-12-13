@@ -22,7 +22,7 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 | `xring-uapi/` | XRING kernel/userspace UAPI headers. |
 | `configs/` | Pure-text module lists and defconfig fragments (zero sepolicy/prebuilt binaries). |
 | `sibling-recovered/` | 15 verified MiCode sibling-branch GPL-2.0 modules plus `violin-v-oss` `x_sys_pm.c` with full SHA-256 provenance (`MANIFEST.json`; vendor UFS firmware hex arrays excluded). |
-| `kernel-patches/` | Zero-KMI-drift Linux `6.18.32-4k` patches (`6.18.32/` BBML2/BBML3 silicon-errata-safe allowlist, `rodata=noalias`, container KABI stack; `mt6639-r2/` coex/netns/unload patches; `step-ka2/` media DVFS backports). |
+| `kernel-patches/` | Zero-KMI-drift Linux `6.18.32-4k` patches (`6.18.32/` BBML2/BBML3 silicon-errata-safe allowlist, `rodata=noalias`, container KABI stack; `mt6639-r2/` coex/netns/unload patches). |
 | `scripts/` | Symlink repair, sibling provenance fetcher, hygiene/DCO gate, isolated `6.18.32-4k` kbuild bootstrap, domain builder, Linux 7.x K7 readiness auditor, and L1-L3 gate runner. |
 | `tests/` | L1 host 4-mode unit tests (`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`) + native Linux KUnit suite (`tests/kunit/xring_o1_kunit_suite.c`) and in-kernel self-test module, L2 compile-time `_Static_assert` ABI layout assertions, and L3 golden protocol vector replay + 4-core SMP QEMU `6.18.32-4k` stress harness. |
 
@@ -32,6 +32,7 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 
 - **Hard Boundaries**: Zero proprietary binaries (`.ko`/`.bin`/`.img`/`.ta`), zero oversized vendor UFS firmware payloads (`>3 MiB`, e.g. `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`), zero device tree duplication (device trees live exclusively in `Hi-Jiajun/xiaomi-dijun-devicetree`), and zero device privacy identifiers.
 - **Symlink & K7 Readiness Integrity**: Verified offline via `scripts/fix_oss_symlinks.py` and `scripts/audit_k7_readiness.py` with zero broken relative symlinks and strict upstream SPDX delta enforcement across vendor subtrees.
+- **Verification Scope (PR CI vs Full Pre-Release Gates)**: Pull Request CI (`.github/workflows/ci-offline-gates.yml`) enforces symlink self-tests, `check_repo_hygiene.py --check-dco`, and the **L1** offline gate scope (`--only l1`). Full **L1-L3**, native Linux KUnit, `_Static_assert` ABI layout checks, and 4-core SMP QEMU stress runs are executed locally as pre-release verification gates.
 
 ---
 
@@ -45,7 +46,10 @@ python3 -B scripts/fix_oss_symlinks.py --check --root .
 # 2. Full repository hygiene, SPDX, and DCO 1.1 gate
 python3 -B scripts/check_repo_hygiene.py --root . --check-dco
 
-# 3. Run L1-L3 offline verification gates
+# 3. PR CI L1 offline gate scope
+python3 -B scripts/run_l1_l2_l3_gates.py --only l1 --out-dir .build_tmp/gate-out
+
+# 4. Full pre-release L1-L3 + KUnit + ABI offline verification gates (local workstation)
 python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 ```
 

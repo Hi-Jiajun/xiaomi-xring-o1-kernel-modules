@@ -22,7 +22,7 @@
 | `xring-uapi/` | 玄戒内核态与用户态共享 UAPI 头文件。 |
 | `configs/` | 纯文本模块编译清单与 defconfig 配置片段（零 sepolicy 与预编译二进制）。 |
 | `sibling-recovered/` | 15 份经核验的 MiCode 同源分支 `GPL-2.0` 找回模块及 `violin-v-oss` `x_sys_pm.c`，附完整 SHA-256 溯源清单（`MANIFEST.json`；已剔除厂商 UFS 固件十六进制数组）。 |
-| `kernel-patches/` | 零 KMI 漂移 Linux `6.18.32-4k` 补丁栈（`6.18.32/` 含 BBML2/BBML3 硅片勘误白名单、`rodata=noalias` 块映射与容器 KABI 栈；`mt6639-r2/` 并发/netns/卸载补丁；`step-ka2/` 媒体 DVFS 补丁）。 |
+| `kernel-patches/` | 零 KMI 漂移 Linux `6.18.32-4k` 补丁栈（`6.18.32/` 含 BBML2/BBML3 硅片勘误白名单、`rodata=noalias` 块映射与容器 KABI 栈；`mt6639-r2/` 并发/netns/卸载补丁）。 |
 | `scripts/` | 软链接校验修复、同源模块溯源拉取、仓库卫生与 DCO 门禁、隔离 `6.18.32-4k` kbuild 引导、Linux 7.x K7 就绪度审计与 L1-L3 离线验证调度器。 |
 | `tests/` | L1 宿主机四模单元测试（`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`）与原生 Linux KUnit 套件（`tests/kunit/xring_o1_kunit_suite.c`）及内核自测模块、L2 编译期 `_Static_assert` ABI 布局断言，以及 L3 黄金协议向量回放与 4 核 SMP QEMU `6.18.32-4k` 压测夹具。 |
 
@@ -32,6 +32,7 @@
 
 - **四大硬性边界**：零闭源二进制（`.ko`/`.bin`/`.img`/`.ta`）、零超大原厂 UFS 固件数组（`>3 MiB`，如 `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`）、零设备树重复（设备树唯一归口 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)），以及零真实设备隐私标识。
 - **软链接与 K7 演进校验**：通过 `scripts/fix_oss_symlinks.py` 与 `scripts/audit_k7_readiness.py` 离线校验零断链，并对厂商子树增量修改强制执行 SPDX 许可证头合规检查。
+- **验证层级分工（PR CI vs 发布前全量门禁）**：PR 必需检查（`.github/workflows/ci-offline-gates.yml`）覆盖软链接自测、`check_repo_hygiene.py --check-dco` 与 **L1** 离线门禁（`--only l1`）；完整 **L1-L3**、原生 KUnit、`_Static_assert` ABI 断言与 4 核 SMP QEMU 压测在发布前于本地开发机全量执行。
 
 ---
 
@@ -45,7 +46,10 @@ python3 -B scripts/fix_oss_symlinks.py --check --root .
 # 2. 全仓卫生、SPDX 许可证与 DCO 1.1 门禁
 python3 -B scripts/check_repo_hygiene.py --root . --check-dco
 
-# 3. 运行 L1-L3 纯离线防回归门禁
+# 3. 运行与 PR CI 对齐的 L1 离线门禁
+python3 -B scripts/run_l1_l2_l3_gates.py --only l1 --out-dir .build_tmp/gate-out
+
+# 4. 运行发布前完整 L1-L3 + KUnit + ABI 离线验证门禁（本地工作站）
 python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 ```
 
