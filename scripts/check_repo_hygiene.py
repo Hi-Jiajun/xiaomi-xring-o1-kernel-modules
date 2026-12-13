@@ -451,7 +451,7 @@ def audit_repo(
 
     if check_dco:
         proc = subprocess.run(
-            ["git", "-C", str(root), "log", "--format=%H%x1f%B%x1e"],
+            ["git", "-C", str(root), "log", "--no-merges", "--format=%H%x1f%B%x1e"],
             capture_output=True,
             text=True,
         )
