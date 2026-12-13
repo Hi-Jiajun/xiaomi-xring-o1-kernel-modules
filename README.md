@@ -32,7 +32,7 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 
 - **Hard Boundaries**: Zero proprietary binaries (`.ko`/`.bin`/`.img`/`.ta`), zero oversized vendor UFS firmware payloads (`>3 MiB`, e.g. `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`), zero device tree duplication (device trees live exclusively in `Hi-Jiajun/xiaomi-dijun-devicetree`), and zero device privacy identifiers.
 - **Symlink & K7 Readiness Integrity**: Verified offline via `scripts/fix_oss_symlinks.py` and `scripts/audit_k7_readiness.py` with zero broken relative symlinks and strict upstream SPDX delta enforcement across vendor subtrees.
-- **Verification Scope (PR CI vs Full Pre-Release Gates)**: Pull Request CI (`.github/workflows/ci-offline-gates.yml`) enforces symlink self-tests, `check_repo_hygiene.py --check-dco`, and the **L1** offline gate scope (`--only l1`). Full **L1-L3**, native Linux KUnit, `_Static_assert` ABI layout checks, and 4-core SMP QEMU stress runs are executed locally as pre-release verification gates.
+- **Verification Scope (PR CI vs Full Pre-Release Gates)**: Pull Request CI (`.github/workflows/ci-offline-gates.yml`) enforces symlink self-tests, `check_repo_hygiene.py --check-dco`, and `scripts/run_l1_l2_l3_gates.py --l1-only` (CI mode running L1 host safety/unit suites + L2 static `_Static_assert`/K7 assertions + L3 offline golden-vector replay without requiring a full kernel source tree). Optional built-`.ko` KCFI/ABI gates (`--ko-dir` / `--kcfi-gate` / `--abi-gate`), native Linux KUnit, and 4-core SMP QEMU stress runs are executed locally as full pre-release verification gates.
 
 ---
 
@@ -46,10 +46,10 @@ python3 -B scripts/fix_oss_symlinks.py --check --root .
 # 2. Full repository hygiene, SPDX, and DCO 1.1 gate
 python3 -B scripts/check_repo_hygiene.py --root . --check-dco
 
-# 3. PR CI L1 offline gate scope
-python3 -B scripts/run_l1_l2_l3_gates.py --only l1 --out-dir .build_tmp/gate-out
+# 3. PR CI offline mode (L1 host safety/unit tests + L2 static assertions + L3 offline golden replay; no kernel tree required)
+python3 -B scripts/run_l1_l2_l3_gates.py --l1-only --out-dir .build_tmp/gate-out
 
-# 4. Full pre-release L1-L3 + KUnit + ABI offline verification gates (local workstation)
+# 4. Full local pre-release L1-L3 gate runner (optionally add --ko-dir / --kcfi-gate / --abi-gate / --our-symvers when built .ko modules exist)
 python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 ```
 

@@ -32,7 +32,7 @@
 
 - **四大硬性边界**：零闭源二进制（`.ko`/`.bin`/`.img`/`.ta`）、零超大原厂 UFS 固件数组（`>3 MiB`，如 `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`）、零设备树重复（设备树唯一归口 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)），以及零真实设备隐私标识。
 - **软链接与 K7 演进校验**：通过 `scripts/fix_oss_symlinks.py` 与 `scripts/audit_k7_readiness.py` 离线校验零断链，并对厂商子树增量修改强制执行 SPDX 许可证头合规检查。
-- **验证层级分工（PR CI vs 发布前全量门禁）**：PR 必需检查（`.github/workflows/ci-offline-gates.yml`）覆盖软链接自测、`check_repo_hygiene.py --check-dco` 与 **L1** 离线门禁（`--only l1`）；完整 **L1-L3**、原生 KUnit、`_Static_assert` ABI 断言与 4 核 SMP QEMU 压测在发布前于本地开发机全量执行。
+- **验证层级分工（PR CI vs 发布前全量门禁）**：PR 必需检查（`.github/workflows/ci-offline-gates.yml`）覆盖软链接自测、`check_repo_hygiene.py --check-dco` 与 `scripts/run_l1_l2_l3_gates.py --l1-only`（CI 离线模式，涵盖 L1 宿主安全与单元测试 + L2 静态 `_Static_assert`/K7 断言 + L3 离线黄金协议向量回放，无需完整内核源码树）；基于已编译 `.ko` 产物的可选 KCFI/ABI 门禁（`--ko-dir` / `--kcfi-gate` / `--abi-gate`）、原生 Linux KUnit 与 4 核 SMP QEMU 压测在发布前于本地开发机全量执行。
 
 ---
 
@@ -46,10 +46,10 @@ python3 -B scripts/fix_oss_symlinks.py --check --root .
 # 2. 全仓卫生、SPDX 许可证与 DCO 1.1 门禁
 python3 -B scripts/check_repo_hygiene.py --root . --check-dco
 
-# 3. 运行与 PR CI 对齐的 L1 离线门禁
-python3 -B scripts/run_l1_l2_l3_gates.py --only l1 --out-dir .build_tmp/gate-out
+# 3. 运行与 PR CI 对齐的离线模式（L1 宿主安全/单元测试 + L2 静态结构断言 + L3 离线黄金回放，无需完整内核源码树）
+python3 -B scripts/run_l1_l2_l3_gates.py --l1-only --out-dir .build_tmp/gate-out
 
-# 4. 运行发布前完整 L1-L3 + KUnit + ABI 离线验证门禁（本地工作站）
+# 4. 运行发布前完整 L1-L3 离线验证门禁（本地工作站；如有已编 .ko 可附加 --ko-dir / --kcfi-gate / --abi-gate / --our-symvers）
 python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 ```
 
