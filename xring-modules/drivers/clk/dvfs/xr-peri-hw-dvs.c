@@ -89,37 +89,6 @@ static int peri_dvs_wait_completed(struct dvfs_volt_vote *vote_inst)
 	return dvs_wait_ack(&hw);
 }
 
-static unsigned int peri_dvs_get_volt(struct dvfs_volt_vote *vote_inst)
-{
-	struct dvs_hw hw = { 0 };
-	uint8_t dac_code;
-	unsigned int volt;
-	int ret;
-
-	if (unlikely(!vote_inst || !g_dvs_mntn))
-		return -EINVAL;
-
-	if (unlikely(g_dvs_mntn->volt_level_fixed != PERI_FIXED_VOLT_NONE))
-		return g_dvs_mntn->volt_level_fixed - 1;
-
-	if (vote_inst->channel_id >= MAX_CHANNEL_NUM) {
-		clkerr("dvfs vote channel id %u illegal!\n", vote_inst->channel_id);
-		return -EINVAL;
-	}
-
-	hw.base = XR_CLK_DVSPERI;
-	hw.ch = vote_inst->channel_id;
-	ret = dvs_get_cur_volt(&hw, &dac_code);
-	if (ret) {
-		clkerr("peri dvs get volt fail %d!", ret);
-		return 0;
-	}
-
-	volt = dac_code;
-
-	return ((volt * MPMIC_DAC_CODE_VOLT_STEP) + MPMIC_DAC_CODE_VOLT_BASE);
-}
-
 static int dvs_set_volt_hw_cfg(struct dvs_channel *chan,
 			       struct dvfs_volt_vote *vote_inst, unsigned int volt_level)
 {
@@ -230,7 +199,6 @@ static int peri_dvs_set_volt(struct dvfs_volt_vote *vote_inst,
 }
 
 static struct dvfs_vote_ops dvs_ops = {
-	.get_volt = peri_dvs_get_volt,
 	.set_volt = peri_dvs_set_volt,
 	.wait_completed = peri_dvs_wait_completed,
 	.is_low_temperature = peri_dvs_is_low_temperature,
@@ -286,6 +254,10 @@ static int dvfs_vote_node_init(struct device *dev,
 	if (channel_id >= MAX_CHANNEL_NUM) {
 		clkerr("dvfs vote have a invalid channel id %u!\n", channel_id);
 		return -EINVAL;
+	}
+	if (!g_dvs_channels[channel_id]) {
+		clkerr("dvfs vote channel %u not ready, deferring probe\n", channel_id);
+		return -EPROBE_DEFER;
 	}
 	list_add(&vote_inst->chan_node,
 		 &(g_dvs_channels[channel_id]->chan_list));
@@ -396,6 +368,10 @@ static int peri_dvs_irq_register(struct device *dev)
 	int ret;
 
 	g_dvs_cfg->dvs_timeout_irq = irq_of_parse_and_map(np, 0);
+	if (!g_dvs_cfg->dvs_timeout_irq) {
+		clkerr("failed to map peri dvs timeout irq\n");
+		return -EINVAL;
+	}
 
 	ret = devm_request_irq(dev, g_dvs_cfg->dvs_timeout_irq, dvs_timeout_interrupt_handle,
 		IRQF_SHARED, "dvs_peri_intr", (void *)(XR_CLK_DVSPERI));
@@ -438,7 +414,7 @@ static unsigned int peri_dvs_get_fixed_volt(void)
 {
 	unsigned int fix_volt = PERI_FIXED_VOLT_NONE;
 
-	if (!IS_ENABLED(CONFIG_XRING_CLK_DEBUG))
+	if (!IS_ENABLED(CONFIG_XRING_CLK_DEBUG) || !g_dvs_mntn || !g_dvs_mntn->reg_base)
 		return fix_volt;
 
 	fix_volt = readl(g_dvs_mntn->reg_base + g_dvs_mntn->fixed_volt_offset);
@@ -541,9 +517,16 @@ static void peribus_perf_vote_deinit(struct device *dev)
 	g_peribus_desc.g_peribus_vote_mng = NULL;
 }
 
-int peribus_set_rate(unsigned int rate)
+#define PERI_MAINBUS_VOTE_CH_MAX 9
+
+int peribus_set_rate(unsigned int ch, unsigned int rate)
 {
 	int ret;
+
+	if (ch >= PERI_MAINBUS_VOTE_CH_MAX) {
+		clkerr("input ch err, %u\n", ch);
+		return -EINVAL;
+	}
 
 	if (rate >= PERI_MAINBUS_RATE_MAX) {
 		clkerr("input param err, %u\n", rate);
@@ -556,11 +539,11 @@ int peribus_set_rate(unsigned int rate)
 	}
 
 	ret = vote_mng_vote_min(g_peribus_desc.g_peribus_vote_mng,
-				g_peribus_desc.ch, rate);
+				ch, rate);
 	if (ret)
 		clkerr("vote mng vote min peribus %u fail, ret %d\n", rate, ret);
 
-	clkinfo("peribus set rate %u succ, ch %u!\n", rate, g_peribus_desc.ch);
+	clkinfo("peribus set rate %u succ, ch %u!\n", rate, ch);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(peribus_set_rate);
@@ -630,11 +613,13 @@ static void peri_dvs_global_config_show(struct seq_file *s)
 		   g_dvs_cfg->lowtemp_mask, g_dvs_cfg->lowtemp_shift,
 		   g_dvs_cfg->lowtemp_offset);
 	seq_printf(s, "  Low Temp Flag        : %u\n", peri_dvs_is_low_temperature());
-	seq_printf(s, "  Lock Volt Mask       : 0x%x shift: %u offset: 0x%x\n",
-		   g_dvs_mntn->fixed_volt_mask, g_dvs_mntn->fixed_volt_shift,
-		   g_dvs_mntn->fixed_volt_offset);
-	seq_printf(s, "  Fixed Volt Flag      : %u\n",
-		   g_dvs_mntn->volt_level_fixed);
+	if (g_dvs_mntn) {
+		seq_printf(s, "  Lock Volt Mask       : 0x%x shift: %u offset: 0x%x\n",
+			   g_dvs_mntn->fixed_volt_mask, g_dvs_mntn->fixed_volt_shift,
+			   g_dvs_mntn->fixed_volt_offset);
+		seq_printf(s, "  Fixed Volt Flag      : %u\n",
+			   g_dvs_mntn->volt_level_fixed);
+	}
 	seq_puts(s, "<---- Show Global PeriDVS Configure END --->\n");
 }
 
@@ -712,7 +697,7 @@ static ssize_t peri_dvs_summary_write(struct file *filp, const char __user *ubuf
 		clkerr("please input clk rate!\n");
 		return -EINVAL;
 	}
-	ret = peribus_set_rate(val);
+	ret = peribus_set_rate(g_peribus_desc.ch, val);
 	if (ret)
 		clkerr("peribus set rat %d fail, ret %d!\n", val, ret);
 

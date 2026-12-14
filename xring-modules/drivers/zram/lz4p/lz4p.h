@@ -16,6 +16,12 @@
 
 int lz4p_init(void);
 void lz4p_exit(void);
+void *xr_lz4p_alloc_ctx(void);
+void xr_lz4p_free_ctx(void *ctx);
+int xr_lz4p_compress(const void *src, unsigned int slen,
+		     void *dst, unsigned int *dlen, void *ctx);
+int xr_lz4p_decompress(const void *src, unsigned int slen,
+		       void *dst, unsigned int dst_len, void *ctx);
 #endif
 
 #endif /* __LINUX_XRING_LZ4P_H */

@@ -273,6 +273,10 @@ struct strategy_fg {
 	int full_current_count;
 	int sa_status_last;
 	int sa_status;
+	bool batt_temp_valid;
+	bool batt_volt_valid;
+	int batt_temp_err;
+	int batt_volt_err;
 	};
 
 enum fg_auth_attr_list	{

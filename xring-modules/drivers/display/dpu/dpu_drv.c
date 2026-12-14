@@ -966,6 +966,7 @@ static const struct file_operations dpu_drm_fops = {
 	.read                 = drm_read,
 	.llseek               = noop_llseek,
 	.mmap                 = drm_gem_mmap,
+	.fop_flags            = FOP_UNSIGNED_OFFSET,
 };
 
 static struct drm_driver dpu_drm_drv = {

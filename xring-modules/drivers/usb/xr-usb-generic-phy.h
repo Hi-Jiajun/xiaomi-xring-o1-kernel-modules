@@ -7,11 +7,14 @@
 #define _XR_USB_GENERIC_PHY_H
 
 #include <asm-generic/errno-base.h>
+#include <linux/build_bug.h>
 #include <linux/init.h>
+#include <linux/stddef.h>
 #include <linux/types.h>
 #include <linux/phy/phy.h>
 #include <linux/err.h>
 #include <linux/seq_file.h>
+#include <soc/xring/xr_usbdp_event.h>
 
 #define PHY_ORIENT_FLIP		BIT(0)
 #define PHY_FLIP_INVERT		BIT(1)
@@ -48,9 +51,31 @@ struct xr_usb_combophy {
 	int (*toggle_mode)(struct xr_usb_combophy *combophy_data,
 		unsigned int usbdp_mode);
 	int (*lpcheck)(struct xr_usb_combophy *combophy_data);
+	int (*init_for_dp)(struct xr_usb_combophy *combophy_data,
+			   enum dp_orientation orientation);
+	int (*exit_for_dp)(struct xr_usb_combophy *combophy_data);
 	enum phy_mode mode;
 	union phy_submode submode;
 };
+
+#ifdef CONFIG_64BIT
+static_assert(offsetof(struct xr_usb_combophy, phy) == 0x00,
+	      "xr_usb_combophy.phy offset mismatch");
+static_assert(offsetof(struct xr_usb_combophy, toggle_mode) == 0x20,
+	      "xr_usb_combophy.toggle_mode offset mismatch");
+static_assert(offsetof(struct xr_usb_combophy, lpcheck) == 0x28,
+	      "xr_usb_combophy.lpcheck offset mismatch");
+static_assert(offsetof(struct xr_usb_combophy, init_for_dp) == 0x30,
+	      "xr_usb_combophy.init_for_dp offset mismatch");
+static_assert(offsetof(struct xr_usb_combophy, exit_for_dp) == 0x38,
+	      "xr_usb_combophy.exit_for_dp offset mismatch");
+static_assert(offsetof(struct xr_usb_combophy, mode) == 0x40,
+	      "xr_usb_combophy.mode offset mismatch");
+static_assert(offsetof(struct xr_usb_combophy, submode) == 0x44,
+	      "xr_usb_combophy.submode offset mismatch");
+static_assert(sizeof(struct xr_usb_combophy) == 0x48,
+	      "xr_usb_combophy size mismatch");
+#endif
 
 #define PHY_DEVM_GET(type) \
 static inline struct xr_usb_##type *xr_usb_devm_##type##_get(struct device *dev, const char *name) \
@@ -140,7 +165,8 @@ static inline int xr_usb_combophy_mode_toggle(struct xr_usb_combophy *xr_phy,
 	if (xr_phy->toggle_mode)
 		return xr_phy->toggle_mode(xr_phy, usbdp_mode);
 
-	dev_err(&xr_phy->phy->dev, "fail\n");
+	if (xr_phy->phy)
+		dev_err(&xr_phy->phy->dev, "fail\n");
 	return -EINVAL;
 }
 
@@ -152,7 +178,35 @@ static inline int xr_usb_combophy_lpcheck(struct xr_usb_combophy *xr_phy)
 	if (xr_phy->lpcheck)
 		return xr_phy->lpcheck(xr_phy);
 
-	dev_err(&xr_phy->phy->dev, "fail\n");
+	if (xr_phy->phy)
+		dev_err(&xr_phy->phy->dev, "fail\n");
+	return -EINVAL;
+}
+
+static inline int xr_usb_combophy_init_for_dp(struct xr_usb_combophy *xr_phy,
+					      enum dp_orientation orientation)
+{
+	if (!xr_phy)
+		return -EINVAL;
+
+	if (xr_phy->init_for_dp)
+		return xr_phy->init_for_dp(xr_phy, orientation);
+
+	if (xr_phy->phy)
+		dev_err(&xr_phy->phy->dev, "dp init callback not implemented\n");
+	return -EINVAL;
+}
+
+static inline int xr_usb_combophy_exit_for_dp(struct xr_usb_combophy *xr_phy)
+{
+	if (!xr_phy)
+		return -EINVAL;
+
+	if (xr_phy->exit_for_dp)
+		return xr_phy->exit_for_dp(xr_phy);
+
+	if (xr_phy->phy)
+		dev_err(&xr_phy->phy->dev, "dp exit callback not implemented\n");
 	return -EINVAL;
 }
 

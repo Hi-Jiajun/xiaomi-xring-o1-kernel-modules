@@ -15,6 +15,18 @@
 static struct dentry *xr_debugfs_sched;
 static u32 xr_debug_group_id;
 
+is_qi_task_fn is_qi_task_cb;
+
+int register_is_qi_task(is_qi_task_fn fn)
+{
+	if (!fn)
+		return -EINVAL;
+	if (cmpxchg_release(&is_qi_task_cb, NULL, fn) != NULL)
+		return -EBUSY;
+	return 0;
+}
+EXPORT_SYMBOL(register_is_qi_task);
+
 /***********************************************
  * VIP Sched debugfs
  */
@@ -30,7 +42,7 @@ static ssize_t vip_task_write(struct file *filp, const char __user *buf,
 	int prio, ret;
 	struct task_struct *p;
 
-	len = min((int)count, WR_BUF_LEN - 1);
+	len = min_t(size_t, count, WR_BUF_LEN - 1);
 	if (copy_from_user(tmp, buf, len))
 		return -EINVAL;
 
@@ -69,7 +81,7 @@ static int vip_task_show(struct seq_file *filp, void *data)
 
 	for_each_process_thread(q, p) {
 		vip = task_to_vip(p);
-		if (vip->prio)
+		if (vip && vip->prio)
 			seq_printf(filp, "task %d: prio=%d, cpumask=0x%lx\n",
 					p->pid, vip->prio, cpumask_bits(p->cpus_ptr)[0]);
 	}
@@ -85,12 +97,14 @@ static int vip_task_open(struct inode *inode, struct file *filp)
 }
 
 static const struct file_operations vip_task_fops = {
-	.open	= vip_task_open,
-	.read	= seq_read,
-	.write	= vip_task_write,
+	.open		= vip_task_open,
+	.read		= seq_read,
+	.write		= vip_task_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
-void vip_build_debugfs(void)
+static void vip_build_debugfs(void)
 {
 	debugfs_create_file("vip_task", 0660, xr_debugfs_sched,
 			NULL, &vip_task_fops);

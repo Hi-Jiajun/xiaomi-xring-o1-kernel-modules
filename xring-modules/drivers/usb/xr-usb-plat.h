@@ -15,9 +15,13 @@
 
 struct xring_usb;
 
-enum usb_intr_target {
-	USB_INTR_AP = 0,
-	USB_INTR_ADSP,
+enum usb_intr_mode {
+	USB_INTR_MASK_ALL = 0,
+	USB_INTR_AP_ONLY = 1,
+	USB_INTR_ADSP_CLOSE = 2,
+	USB_INTR_ADSP_OPEN = 3,
+	USB_INTR_ADSP_SUSPEND = 4,
+	USB_INTR_ADSP_RESUME = 5,
 };
 
 struct xring_usb_plat {
@@ -27,7 +31,7 @@ struct xring_usb_plat {
 	void (*set_quirks)(struct xring_usb *xr_usb);
 	int (*sys_init)(struct xring_usb *xr_usb);
 	void (*sys_exit)(struct xring_usb *xr_usb);
-	void (*mask_irq)(struct xring_usb *xr_usb, enum usb_intr_target tgt, bool on);
+	void (*mask_irq)(struct xring_usb *xr_usb, enum usb_intr_mode mode);
 	int (*exit_bus_idle)(struct xring_usb *xr_usb, bool set);
 	int (*powerup)(struct xring_usb *xr_usb);
 	void (*powerdown)(struct xring_usb *xr_usb);
@@ -37,8 +41,11 @@ struct xring_usb_plat {
 	int (*exit_standby)(struct xring_usb *xr_usb);
 	void (*usb3_enter_standby)(struct xring_usb *xr_usb);
 	void (*usb3_exit_standby)(struct xring_usb *xr_usb);
-	int (*clk_enable_deassert)(struct xring_usb *xr_usb);
+	bool (*adsp_close_restart)(void);
 	void (*flowctrl_qos_cfg)(bool enable);
+	int (*enter_mem_sdds)(struct xring_usb *xr_usb, bool exit);
+	int (*clk_enable_deassert)(struct xring_usb *xr_usb);
+	int (*clk_disable_assert)(struct xring_usb *xr_usb);
 };
 
 static inline int xr_usb_plat_probe(const struct xring_usb_plat *plat,
@@ -98,15 +105,12 @@ static inline void xr_usb_plat_sys_exit(const struct xring_usb_plat *plat,
 
 static inline void xr_usb_plat_mask_irq(const struct xring_usb_plat *plat,
 					struct xring_usb *xr_usb,
-					enum usb_intr_target tgt,
-					bool on)
+					enum usb_intr_mode mode)
 {
-	if (!plat)
-		return;
-	if (!plat->mask_irq)
+	if (!plat || !plat->mask_irq)
 		return;
 
-	plat->mask_irq(xr_usb, tgt, on);
+	plat->mask_irq(xr_usb, mode);
 }
 
 static inline int xr_usb_plat_exit_bus_idle(const struct xring_usb_plat *plat,
@@ -222,6 +226,32 @@ static inline void xr_usb_plat_flowctrl_qos_cfg(const struct xring_usb_plat *pla
 {
 	if (plat && plat->flowctrl_qos_cfg)
 		plat->flowctrl_qos_cfg(enable);
+}
+
+static inline bool xr_usb_plat_adsp_close_restart(const struct xring_usb_plat *plat)
+{
+	if (!plat || !plat->adsp_close_restart)
+		return false;
+
+	return plat->adsp_close_restart();
+}
+
+static inline int xr_usb_plat_enter_mem_sdds(const struct xring_usb_plat *plat,
+					     struct xring_usb *xr_usb, bool exit)
+{
+	if (!plat || !plat->enter_mem_sdds)
+		return 0;
+
+	return plat->enter_mem_sdds(xr_usb, exit);
+}
+
+static inline int xr_usb_plat_clk_disable_assert(const struct xring_usb_plat *plat,
+						 struct xring_usb *xr_usb)
+{
+	if (!plat || !plat->clk_disable_assert)
+		return -EINVAL;
+
+	return plat->clk_disable_assert(xr_usb);
 }
 
 #if IS_ENABLED(CONFIG_XRING_USB_O1)

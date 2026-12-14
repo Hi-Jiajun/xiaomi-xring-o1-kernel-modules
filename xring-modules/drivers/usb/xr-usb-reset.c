@@ -24,6 +24,15 @@
 
 #define XR_USB_RESET_MAX_REG_NUM 2
 
+static_assert(USB_RESET_IDX_USBSYS_APB == 1, "OS4 usbsys_apb_reset index must be 1");
+static_assert(USB_IDX_VBUS_VALID == 2, "OS4 usb_vbus_valid index must be 2");
+static_assert(USB_RESET_IDX_USB_CONTROLLER == 3, "OS4 usb_controller_reset index must be 3");
+static_assert(USB_RESET_IDX_MAX == 5, "OS4 USB reset controller must expose 5 slots");
+#if IS_ENABLED(CONFIG_XRING_USB_O1)
+static_assert(sizeof(xr_usb_reset_o1_plat) == 0x7c,
+	      "xr_usb_reset_o1_plat must match OS4 5-slot 0x7c layout");
+#endif
+
 struct xr_usb_reset {
 	struct reset_controller_dev rcdev;
 	void __iomem *regs[XR_USB_RESET_MAX_REG_NUM];
@@ -80,6 +89,28 @@ static void xr_usb_reset_config_reg_bmrw(void __iomem *addr, unsigned int mask, 
 	writel(reg, addr);
 }
 
+static bool xr_usb_reset_id_valid(unsigned long id)
+{
+	return id == USB_RESET_IDX_USBSYS_APB ||
+	       id == USB_IDX_VBUS_VALID ||
+	       id == USB_RESET_IDX_USB_CONTROLLER;
+}
+
+static int xr_usb_reset_of_xlate(struct reset_controller_dev *rcdev,
+				 const struct of_phandle_args *reset_spec)
+{
+	unsigned int id;
+
+	if (!rcdev || !reset_spec || reset_spec->args_count != 1)
+		return -EINVAL;
+
+	id = reset_spec->args[0];
+	if (id >= rcdev->nr_resets || !xr_usb_reset_id_valid(id))
+		return -EINVAL;
+
+	return (int)id;
+}
+
 static void __iomem *xr_usb_reset_get_reg_base(struct xr_usb_reset *data,
 					       unsigned long id)
 {
@@ -87,8 +118,8 @@ static void __iomem *xr_usb_reset_get_reg_base(struct xr_usb_reset *data,
 	const struct xring_usb_reset_plat *plat_data = data->plat_data;
 	const struct xring_usb_reset_data *reset_data = NULL;
 
-	if (id >= USB_RESET_IDX_MAX) {
-		dev_err(dev, "id %lu exceeds max\n", id);
+	if (id >= USB_RESET_IDX_MAX || !xr_usb_reset_id_valid(id)) {
+		dev_err(dev, "id %lu is invalid or reserved\n", id);
 		return NULL;
 	}
 
@@ -263,6 +294,8 @@ static int xr_usb_reset_probe(struct platform_device *pdev)
 	data->rcdev.owner = THIS_MODULE;
 	data->rcdev.ops = &xr_usb_reset_ops;
 	data->rcdev.of_node = dev->of_node;
+	data->rcdev.of_reset_n_cells = 1;
+	data->rcdev.of_xlate = xr_usb_reset_of_xlate;
 	data->rcdev.nr_resets = USB_RESET_IDX_MAX;
 	data->rcdev.dev = dev;
 

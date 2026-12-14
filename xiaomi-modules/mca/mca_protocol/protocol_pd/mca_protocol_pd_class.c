@@ -158,7 +158,8 @@ int protocol_class_pd_get_pps_status(unsigned int port_num, int *volt, int *curr
 	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_status))
 		return -1;
 
-	return temp_data->ops->protocol_pd_get_pps_status(volt, curr, temp_data->data);
+	return temp_data->ops->protocol_pd_get_pps_status((unsigned int *)volt,
+		(unsigned int *)curr, temp_data->data);
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_status);
 

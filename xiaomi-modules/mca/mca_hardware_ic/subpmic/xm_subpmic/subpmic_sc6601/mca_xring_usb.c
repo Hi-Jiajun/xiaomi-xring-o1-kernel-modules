@@ -87,7 +87,10 @@ static void xr_usb_dwork_handler(struct work_struct *work)
 
 int mca_xring_usb_host_on(enum dr dr)
 {
-	struct mca_xring_usb *ppm = ppm_global;
+	struct mca_xring_usb *ppm = READ_ONCE(ppm_global);
+
+	if (!ppm || !ppm->xr_usb)
+		return -ENODEV;
 
 	ppm->usb_dr = dr;
 
@@ -100,7 +103,10 @@ EXPORT_SYMBOL_GPL(mca_xring_usb_host_on);
 
 int mca_xring_usb_host_off(enum dr dr)
 {
-	struct mca_xring_usb *ppm = ppm_global;
+	struct mca_xring_usb *ppm = READ_ONCE(ppm_global);
+
+	if (!ppm || !ppm->xr_usb)
+		return -ENODEV;
 
 	ppm->usb_dr = dr;
 
@@ -114,7 +120,10 @@ EXPORT_SYMBOL_GPL(mca_xring_usb_host_off);
 
 int mca_xr_usb_queue_host_on(uint8_t polarity, unsigned int dp_mode, enum dp_hpd_event hpd_event)
 {
-	struct mca_xring_usb *ppm = ppm_global;
+	struct mca_xring_usb *ppm = READ_ONCE(ppm_global);
+
+	if (!ppm || !ppm->xr_usb)
+		return -ENODEV;
 
 	cancel_delayed_work_sync(&ppm->xr_usb_dwork);
 
@@ -131,7 +140,10 @@ EXPORT_SYMBOL_GPL(mca_xr_usb_queue_host_on);
 
 int mca_xr_usb_queue_dp_hpd(enum dp_hpd_event hpd_event)
 {
-	struct mca_xring_usb *ppm = ppm_global;
+	struct mca_xring_usb *ppm = READ_ONCE(ppm_global);
+
+	if (!ppm || !ppm->xr_usb)
+		return -ENODEV;
 
 	if (xr_usb_queue_dp_hpd(ppm->xr_usb, hpd_event)) {
 		mca_log_err("%s failed to queue hpd\n", __func__);
@@ -143,7 +155,10 @@ EXPORT_SYMBOL_GPL(mca_xr_usb_queue_dp_hpd);
 
 int mca_xr_usb_data_role_to_device(void)
 {
-	struct mca_xring_usb *ppm = ppm_global;
+	struct mca_xring_usb *ppm = READ_ONCE(ppm_global);
+
+	if (!ppm || !ppm->xr_usb)
+		return -ENODEV;
 
 	cancel_delayed_work_sync(&ppm->xr_usb_dwork);
 	if (xr_usb_queue_off(ppm->xr_usb))
@@ -158,7 +173,10 @@ EXPORT_SYMBOL_GPL(mca_xr_usb_data_role_to_device);
 
 int mca_xr_usb_data_role_to_host(void)
 {
-	struct mca_xring_usb *ppm = ppm_global;
+	struct mca_xring_usb *ppm = READ_ONCE(ppm_global);
+
+	if (!ppm || !ppm->xr_usb)
+		return -ENODEV;
 
 	cancel_delayed_work_sync(&ppm->xr_usb_dwork);
 	if (xr_usb_queue_off(ppm->xr_usb))
@@ -198,7 +216,7 @@ static int mca_xring_usb_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, ppm);
 
-	ppm_global = ppm;
+	WRITE_ONCE(ppm_global, ppm);
 
 	mca_log_err("%s %s!!\n", __func__, ret == -EPROBE_DEFER ?
 			    "Over probe cnt max" : "OK");
@@ -212,8 +230,8 @@ static void mca_xring_usb_remove(struct platform_device *pdev)
 	if (!ppm)
 		return;
 
-	if (ppm_global == ppm)
-		ppm_global = NULL;
+	if (READ_ONCE(ppm_global) == ppm)
+		WRITE_ONCE(ppm_global, NULL);
 	cancel_delayed_work_sync(&ppm->xr_usb_dwork);
 	if (ppm->xr_usb) {
 		xr_usb_port_of_put(ppm->xr_usb);

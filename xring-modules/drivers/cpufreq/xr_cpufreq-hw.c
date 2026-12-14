@@ -272,6 +272,35 @@ static void xr_cpufreq_exit(struct cpufreq_policy *policy)
 {
 }
 
+bool xr_cpufreq_get_vote_maxfreq(unsigned int cpu, uint32_t *max_freq)
+{
+	struct cpufreq_policy *policy;
+	struct private_data *priv;
+	struct vote_mng_mode2_result vote_result = { 0 };
+	int ret;
+
+	if (!max_freq)
+		return false;
+
+	policy = cpufreq_cpu_get_raw(cpu);
+	if (!policy || !policy->driver_data)
+		return false;
+
+	priv = policy->driver_data;
+	if (!vote_mng_status || !priv->mng)
+		return false;
+
+	ret = vote_mng_mode2_result_dump(priv->mng, &vote_result);
+	if (ret) {
+		WARN_ON_ONCE(1);
+		return false;
+	}
+
+	*max_freq = vote_result.max;
+	return true;
+}
+EXPORT_SYMBOL_GPL(xr_cpufreq_get_vote_maxfreq);
+
 static unsigned int xr_cpufreq_get(unsigned int cpu)
 {
 	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);

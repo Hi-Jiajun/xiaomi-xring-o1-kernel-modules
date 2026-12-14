@@ -292,6 +292,7 @@ static int subpmic_sc6601a_probe(struct i2c_client *client)
 	struct device_node *node = dev->of_node;
 
 	int i = 0, ret = 0;
+	int gpio;
 	struct subpmic_device *sc;
 	u8 evt = 0;
 
@@ -303,16 +304,25 @@ static int subpmic_sc6601a_probe(struct i2c_client *client)
     mutex_init(&sc->irq_lock);
     atomic_set(&sc->in_sleep, 0);
 
-	client->irq = of_get_named_gpio(node, "sc6601-gpio", 0);
-
-	ret = gpio_direction_input(client->irq);
-	gpio_set_value(client->irq, 0);
-
-	mca_log_err("get sc6601 irq: %d\n", client->irq);
-	if (!client->irq) {
-		mca_log_err("get sc6601 irq: failed %d\n", client->irq);
-		return 0;
+	gpio = of_get_named_gpio(node, "sc6601-gpio", 0);
+	if (gpio < 0) {
+		mca_log_err("get sc6601-gpio failed: %d\n", gpio);
+		ret = gpio;
+		goto err;
 	}
+	if (!gpio_is_valid(gpio)) {
+		mca_log_err("invalid sc6601-gpio: %d\n", gpio);
+		ret = -EINVAL;
+		goto err;
+	}
+
+	ret = gpio_direction_input(gpio);
+	if (ret < 0) {
+		mca_log_err("set sc6601-gpio %d direction input failed: %d\n", gpio, ret);
+		goto err;
+	}
+	client->irq = gpio;
+	mca_log_info("get sc6601-gpio: %d\n", client->irq);
 
     for (i = 0; i < SUBPMIC_SLAVE_MAX; i++) {
         if (i == SUBPMIC_SLAVE_CHG) {
@@ -320,11 +330,13 @@ static int subpmic_sc6601a_probe(struct i2c_client *client)
             continue;
         }
         // kernel version different, need to check
-        sc->i2c[i] = i2c_new_dummy_device(client->adapter, subpmic_slave_addr[i]);
+        sc->i2c[i] = devm_i2c_new_dummy_device(sc->dev, client->adapter,
+                                               subpmic_slave_addr[i]);
         if (IS_ERR(sc->i2c[i])) {
             mca_log_err("failed to create new i2c[0x%02x] dev\n",
                                         subpmic_slave_addr[i]);
             ret = PTR_ERR(sc->i2c[i]);
+            sc->i2c[i] = NULL;
             goto err;
         }
     }
@@ -342,9 +354,17 @@ static int subpmic_sc6601a_probe(struct i2c_client *client)
 		mca_log_err("failed to check device id\n");
 		goto err;
 	}
-	gpio_set_value(client->irq, 1);
 	ret = gpio_direction_input(client->irq);
+	if (ret < 0) {
+		mca_log_err("re-confirm sc6601-gpio %d input failed: %d\n", client->irq, ret);
+		goto err;
+	}
 	sc->irqn = gpio_to_irq(client->irq);
+	if (sc->irqn < 0) {
+		mca_log_err("gpio_to_irq(%d) failed: %d\n", client->irq, sc->irqn);
+		ret = sc->irqn;
+		goto err;
+	}
     // clear flag
     ret = regmap_bulk_read(sc->rmap, SUBPMIC_REG_HK_IRQ, &evt, 1);
     // add irq

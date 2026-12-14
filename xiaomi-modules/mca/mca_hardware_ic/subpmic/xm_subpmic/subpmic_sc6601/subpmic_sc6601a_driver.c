@@ -276,6 +276,9 @@ struct subpmic_chg_device {
 	int otg_boost_src;
 	int otg_boost_en;
 	int otg_en;
+	bool switch_vbus_gpio_requested;
+	bool otg_boost_en_requested;
+	bool otg_en_requested;
 	unsigned int status;
 	struct delayed_work dump_work;
 	struct work_struct qc_detect_work;
@@ -289,6 +292,7 @@ struct subpmic_chg_device {
 	int iindpm_val;
 
 	struct xring_usb *xr_usb;
+	bool type_c_ready;
 	/* quirk for udp */
 	bool xr_quirk_otg_boost;
 	bool xr_quirk_dis_vac_detect;
@@ -596,11 +600,15 @@ static int subpmic_chg_set_dm_drive(struct subpmic_chg_device *sc, enum DPDM_DRI
 static int set_otg_en(struct subpmic_chg_device *sc, bool en)
 {
 	if (en) {
-		gpio_set_value(sc->otg_boost_en, 1);
-		gpio_set_value(sc->otg_en, 1);
+		if (sc->otg_boost_en_requested && gpio_is_valid(sc->otg_boost_en))
+			gpio_set_value(sc->otg_boost_en, 1);
+		if (sc->otg_en_requested && gpio_is_valid(sc->otg_en))
+			gpio_set_value(sc->otg_en, 1);
 	} else {
-		gpio_set_value(sc->otg_boost_en, 0);
-		gpio_set_value(sc->otg_en, 0);
+		if (sc->otg_boost_en_requested && gpio_is_valid(sc->otg_boost_en))
+			gpio_set_value(sc->otg_boost_en, 0);
+		if (sc->otg_en_requested && gpio_is_valid(sc->otg_en))
+			gpio_set_value(sc->otg_en, 0);
 	}
 
 	return 0;
@@ -771,48 +779,97 @@ static int subpmic_chg_set_adc_func(struct subpmic_chg_device *sc, int adc_chann
 }
 
 __maybe_unused
-static int subpmic_chg_get_adc(struct subpmic_chg_device *sc,
-	enum ADC_MODULE id)
+static int subpmic_chg_get_adc_val(struct subpmic_chg_device *sc,
+	enum ADC_MODULE id, int *val_out)
 {
 	u32 reg = SUBPMIC_REG_HK_IBUS_ADC + id * 2;
 	u8 val[2] = {0};
 	int ret = 0;
+	int unfreeze_ret = 0;
+	bool frozen = false;
+	int raw;
+	int pct;
+	int adc_val = 0;
+
+	if (!sc || !val_out)
+		return -EINVAL;
 
 	ret = subpmic_chg_field_read(sc, F_ADC_EN);
-	if (ret <= 0)
+	if (ret < 0)
 		return ret;
+	if (ret == 0)
+		return -ENODATA;
 	if (id == ADC_BATID) {
-		subpmic_chg_field_write(sc, F_BATID_ADC_EN, true);
+		ret = subpmic_chg_field_write(sc, F_BATID_ADC_EN, true);
+		if (ret < 0)
+			return ret;
 		mdelay(100);
 	}
 
 	mutex_lock(&sc->adc_read_lock);
-	subpmic_chg_field_write(sc, F_ADC_FREEZE, true);
-	ret = subpmic_chg_bulk_read(sc, reg, val, sizeof(val));
+	ret = subpmic_chg_field_write(sc, F_ADC_FREEZE, true);
 	if (ret < 0) {
+		mca_log_err("failed to freeze adc(%d): %d\n", id, ret);
 		goto OUT;
 	}
+	frozen = true;
+	ret = subpmic_chg_bulk_read(sc, reg, val, sizeof(val));
+	if (ret < 0)
+		goto OUT;
 
-	ret = val[1] + (val[0] << 8);
+	raw = val[1] + (val[0] << 8);
 	if (id == ADC_TDIE) {
-		ret = (440 - ret) / 2;
+		adc_val = (440 - raw) / 2;
 	} else if (id == ADC_BATID) {
-		ret = 16233 * ret / 100000;
+		adc_val = 16233 * raw / 100000;
 	} else if (id == ADC_TSBUS) {
-		// get percentage
-		ret = ret * adc_step[id] / 200000;
-		ret = 100 * ret / (100 - ret) * 1000;
+		/* get percentage */
+		pct = raw * adc_step[id] / 200000;
+		if (pct < 0 || pct >= 100) {
+			ret = -ERANGE;
+			goto OUT;
+		}
+		adc_val = 100 * pct / (100 - pct) * 1000;
 	} else if (id == ADC_TSBAT) {
-		ret = ret * adc_step[id] / 100000;
-		ret = 100 * ret / (100 - ret) * 1000;
+		pct = raw * adc_step[id] / 100000;
+		if (pct < 0 || pct >= 100) {
+			ret = -ERANGE;
+			goto OUT;
+		}
+		adc_val = 100 * pct / (100 - pct) * 1000;
 	} else {
-		ret *= adc_step[id];
+		adc_val = raw * adc_step[id];
 	}
 
+	ret = 0;
+
 OUT:
-	subpmic_chg_field_write(sc, F_ADC_FREEZE, false);
+	if (frozen) {
+		unfreeze_ret = subpmic_chg_field_write(sc, F_ADC_FREEZE, false);
+		if (unfreeze_ret < 0) {
+			mca_log_err("failed to unfreeze adc(%d): %d\n", id, unfreeze_ret);
+			if (ret == 0)
+				ret = unfreeze_ret;
+		}
+	}
 	mutex_unlock(&sc->adc_read_lock);
+	if (ret == 0)
+		*val_out = adc_val;
 	return ret;
+}
+
+__maybe_unused
+static int subpmic_chg_get_adc(struct subpmic_chg_device *sc,
+	enum ADC_MODULE id)
+{
+	int val = 0;
+	int ret;
+
+	ret = subpmic_chg_get_adc_val(sc, id, &val);
+	if (ret < 0)
+		return ret;
+
+	return val;
 }
 
 __maybe_unused
@@ -1053,10 +1110,31 @@ static void usb_queue_device_on(struct subpmic_chg_device *sc)
 {
 	int ret = 0;
 	int cc_orientation = 0;
+	int retry;
 	bool if_support = false;
 
-	protocol_class_pd_get_usb_communication_support(TYPEC_PORT_0, &if_support);
+	if (!sc || !sc->xr_usb) {
+		mca_log_err("xr_usb is null, skip queue device on\n");
+		return;
+	}
+
+	ret = protocol_class_pd_get_usb_communication_support(TYPEC_PORT_0, &if_support);
+	if (ret)
+		mca_log_err("get usb communication support ret=%d\n", ret);
+
 	if (if_support || sc->vbus_type == XM_CHARGER_TYPE_SDP || sc->vbus_type == XM_CHARGER_TYPE_CDP) {
+		/*
+		 * Match stock OS4 subpmic_sc6601a_driver.ko: wait up to 10 x 300ms
+		 * for protocol_pd_manager to confirm Type-C CC orientation ready.
+		 */
+		mca_log_err("wait sc6601_type_c_ready\n");
+		for (retry = 0; retry < 10 && !READ_ONCE(sc->type_c_ready); retry++)
+			msleep(300);
+		if (READ_ONCE(sc->type_c_ready))
+			mca_log_err("sc6601_type_c_ready ready (retry=%d)\n", retry);
+		else
+			mca_log_err("sc6601_type_c_ready timeout after %d retries (ready=0)\n", retry);
+
 		ret = protocol_class_pd_get_typec_cc_orientation(TYPEC_PORT_0, &cc_orientation);
 		if (ret)
 			mca_log_err("failed to get cc orientation\n");
@@ -1162,30 +1240,55 @@ static int sc6601_ctrl_vbus_path(struct subpmic_chg_device *sc, bool plug)
 __maybe_unused
 static int subpmic_chg_get_online(struct subpmic_chg_device *sc, int *en)
 {
-	bool usb_present;
+	bool usb_present = false;
 	int en_temp = 0;
 	int wls_online = 0, wls_otg_boost_en = 0;
 	int pd_active = 0;
+	int cp_ret, wls_ret, pd_ret, otg_ret;
 
-	(void)platform_class_cp_get_int_stat(CP_ROLE_MASTER, VUSB_PRESENT_STAT, &usb_present);
-	platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, &wls_online);
-	protocol_class_pd_get_pd_active(TYPEC_PORT_0, &pd_active);
-	sc6601_get_otg_en_status(sc, &wls_otg_boost_en);
-	if (wls_otg_boost_en)
+	if (!sc || !en)
+		return -EINVAL;
+
+	*en = 0;
+
+	cp_ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, VUSB_PRESENT_STAT, &usb_present);
+	if (cp_ret < 0) {
+		usb_present = false;
+		mca_log_info("cp get vusb_present failed (%d), fallback buck online\n", cp_ret);
+	}
+	wls_ret = platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, &wls_online);
+	if (wls_ret < 0) {
+		wls_online = 0;
+		mca_log_info("wireless is_present failed (%d)\n", wls_ret);
+	}
+	pd_ret = protocol_class_pd_get_pd_active(TYPEC_PORT_0, &pd_active);
+	if (pd_ret < 0) {
+		pd_active = 0;
+		mca_log_info("pd get_pd_active failed (%d)\n", pd_ret);
+	}
+	otg_ret = sc6601_get_otg_en_status(sc, &wls_otg_boost_en);
+	if (otg_ret < 0) {
+		wls_otg_boost_en = 0;
+		mca_log_err("get otg_en_status failed (%d)\n", otg_ret);
+	}
+	if (wls_otg_boost_en) {
+		*en = 0;
 		return 0;
+	}
 
-	en_temp = sc->state.online | usb_present;
+	en_temp = (sc->state.online || usb_present) ? 1 : 0;
 
-	/* if buck vbus offline when we havn't cutoff buck vbus by pullup ovp mos gpio*/
-	if(RESUME_BUCK_VBUS_GPIO_VAL == sc6601_get_vbus_mos_gpio(sc) && !sc->state.online && usb_present && !pd_active) {
+	/* if buck vbus offline when we havn't cutoff buck vbus by pullup ovp mos gpio */
+	if (RESUME_BUCK_VBUS_GPIO_VAL == sc6601_get_vbus_mos_gpio(sc) &&
+	    !sc->state.online && usb_present && !pd_active) {
 		en_temp = 0;
 	}
 
 	*en = en_temp;
-	if (!(sc->state.online | usb_present | wls_online))
+	if (!(sc->state.online || usb_present || wls_online))
 		sc6601_ctrl_vbus_path(sc, RESUME_BUCK_VBUS_GPIO_VAL);
-	mca_log_err("buck vbus online = %d, cp vbus online = %d, vbus online = %d, wls online = %d, pd_active = %d\n",
-				sc->state.online, usb_present, *en, wls_online, pd_active);
+	mca_log_err("buck vbus online = %d, cp vbus online = %d (ret=%d), vbus online = %d, wls online = %d (ret=%d), pd_active = %d (ret=%d)\n",
+		    sc->state.online, usb_present, cp_ret, *en, wls_online, wls_ret, pd_active, pd_ret);
 	return 0;
 }
 
@@ -2326,53 +2429,86 @@ static int sc_chg_get_chg_en(void *data, bool *en)
 	return ret;
 }
 
-static int sc6601_get_adc(struct subpmic_chg_device *sc, enum ADC_MODULE id)
+static int sc6601_get_adc_val(struct subpmic_chg_device *sc,
+	enum ADC_MODULE id, int *val_out)
 {
-	int ret = 0;
+	int val = 0;
+	int ret;
+
+	if (!sc || !val_out)
+		return -EINVAL;
 
 	switch (id) {
 	case ADC_VBUS:
-		ret = subpmic_chg_get_adc(sc, ADC_VBUS);
-		mca_log_info("vbus = %d\n", ret);
+		ret = subpmic_chg_get_adc_val(sc, ADC_VBUS, &val);
+		if (ret == 0)
+			mca_log_info("vbus = %d\n", val);
 		break;
 	case ADC_VSYS:
-		ret = subpmic_chg_get_adc(sc, ADC_VSYS) / 1000;
+		ret = subpmic_chg_get_adc_val(sc, ADC_VSYS, &val);
+		if (ret == 0)
+			val /= 1000;
 		break;
 	case ADC_VBAT:
-		ret = subpmic_chg_get_adc(sc, ADC_VBAT);
-		mca_log_info("vbat = %d\n", ret);
+		ret = subpmic_chg_get_adc_val(sc, ADC_VBAT, &val);
+		if (ret == 0)
+			mca_log_info("vbat = %d\n", val);
 		break;
 	case ADC_VAC:
-		ret = subpmic_chg_get_adc(sc, ADC_VAC) / 1000;
-		mca_log_info("vac = %d\n", ret);
+		ret = subpmic_chg_get_adc_val(sc, ADC_VAC, &val);
+		if (ret == 0) {
+			val /= 1000;
+			mca_log_info("vac = %d\n", val);
+		}
 		break;
 	case ADC_IBUS:
-		ret = subpmic_chg_get_adc(sc, ADC_IBUS);
-		mca_log_info("ibus = %d\n", ret);
+		ret = subpmic_chg_get_adc_val(sc, ADC_IBUS, &val);
+		if (ret == 0)
+			mca_log_info("ibus = %d\n", val);
 		break;
 	case ADC_IBAT:
-		ret = subpmic_chg_get_adc(sc, ADC_IBAT);
-		mca_log_info("ibat = %d\n", ret);
+		ret = subpmic_chg_get_adc_val(sc, ADC_IBAT, &val);
+		if (ret == 0)
+			mca_log_info("ibat = %d\n", val);
 		break;
 	case ADC_TSBUS:
-		ret = subpmic_chg_get_adc(sc, ADC_TSBUS);
+		ret = subpmic_chg_get_adc_val(sc, ADC_TSBUS, &val);
 		break;
 	case ADC_TSBAT:
-		ret = subpmic_chg_get_adc(sc, ADC_TSBAT);
+		ret = subpmic_chg_get_adc_val(sc, ADC_TSBAT, &val);
 		break;
 	case ADC_TDIE:
-		ret = subpmic_chg_get_adc(sc, ADC_TDIE);
+		ret = subpmic_chg_get_adc_val(sc, ADC_TDIE, &val);
+		break;
+	case ADC_BATID:
+		ret = subpmic_chg_get_adc_val(sc, ADC_BATID, &val);
+		break;
+	case ADC_VBATSNS:
+		ret = subpmic_chg_get_adc_val(sc, ADC_VBATSNS, &val);
 		break;
 	default:
-		ret = -1;
+		ret = -EINVAL;
 		break;
 	}
 	if (ret < 0) {
-		mca_log_err("get adc data failed\n");
+		mca_log_err("get adc(%d) data failed: %d\n", id, ret);
 		return ret;
 	}
 
-	return ret;
+	*val_out = val;
+	return 0;
+}
+
+static int sc6601_get_adc(struct subpmic_chg_device *sc, enum ADC_MODULE id)
+{
+	int val = 0;
+	int ret;
+
+	ret = sc6601_get_adc_val(sc, id, &val);
+	if (ret < 0)
+		return ret;
+
+	return val;
 }
 
 static int sc6601_subpmic_bc12_det_en(int en, void *data)
@@ -2465,53 +2601,77 @@ static int sc6601_get_batt_id(void *data, int *id)
 static int sc6601_get_die_temp(void *data, int *temp)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*temp = sc6601_get_adc(sc, ADC_TDIE);
-	return sc6601_get_adc(sc, ADC_TDIE);
+	if (!sc || !temp)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_TDIE, &val);
+	if (ret < 0)
+		return ret;
+
+	*temp = val;
+	return 0;
+}
+
+static int sc6601_convert_ntc_resistance_to_temp(int raw_ohm, int *temp_out)
+{
+	u32 ohm;
+	int i;
+	int temp = 0;
+
+	if (raw_ohm < 0 || !temp_out)
+		return -ERANGE;
+
+	ohm = (u32)raw_ohm;
+	if (ohm >= temp_var[0]) {
+		temp = -10;
+	} else if (ohm < temp_var[ARRAY_SIZE(temp_var) - 1]) {
+		temp = (int)ARRAY_SIZE(temp_var) - 2 - 10;
+	} else {
+		for (i = 0; i < (int)ARRAY_SIZE(temp_var) - 1; i++) {
+			if ((ohm < temp_var[i]) && (ohm >= temp_var[i + 1])) {
+				temp = i - 10;
+				break;
+			}
+		}
+	}
+
+	*temp_out = temp;
+	return 0;
 }
 
 static int sc6601_get_batt_tsns(void *data, int *tsns)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
-	u32 tsbat = 0;
-	int i, tsbat_tem = 0;
+	int raw_tsbat = 0;
+	int ret;
 
-	tsbat = sc6601_get_adc(sc, ADC_TSBAT);
-	for (i = 0; i < ARRAY_SIZE(temp_var) - 1; i++) {
-		if ((tsbat < temp_var[i]) && (tsbat >= temp_var[i+1])) {
-			tsbat_tem = i - 10;
-			break;
-		}
-	}
+	if (!sc || !tsns)
+		return -EINVAL;
 
-	*tsns = tsbat_tem;
+	ret = sc6601_get_adc_val(sc, ADC_TSBAT, &raw_tsbat);
+	if (ret < 0)
+		return ret;
 
-	return tsbat_tem;
+	return sc6601_convert_ntc_resistance_to_temp(raw_tsbat, tsns);
 }
 
 static int sc6601_get_bus_tsns(void *data, int *tsns)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
-	u32 tsbus = 0;
-	int i, tsbus_tem = 0;
+	int raw_tsbus = 0;
+	int ret;
 
-	tsbus = sc6601_get_adc(sc, ADC_TSBUS);
-	for (i = 0; i < ARRAY_SIZE(temp_var) - 1; i++) {
-		if ((tsbus < temp_var[i]) && (tsbus >= temp_var[i+1])) {
-			tsbus_tem = i - 10;
-			break;
-		}
-	}
+	if (!sc || !tsns)
+		return -EINVAL;
 
-	if (tsbus >= temp_var[0]) {
-		tsbus_tem = -10;
-	} else if (tsbus < temp_var[ARRAY_SIZE(temp_var) - 1]) {
-		tsbus_tem = ARRAY_SIZE(temp_var) - 2 - 10;
-	}
+	ret = sc6601_get_adc_val(sc, ADC_TSBUS, &raw_tsbus);
+	if (ret < 0)
+		return ret;
 
-	*tsns = tsbus_tem;
-
-	return tsbus_tem;
+	return sc6601_convert_ntc_resistance_to_temp(raw_tsbus, tsns);
 }
 
 static int sc6601_get_sys_volt(void *data, int *vsys_min)
@@ -2873,6 +3033,9 @@ static int sc6601_get_otg_gate_enable_status(void *data, int *gate_status)
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
 	int ret = 0;
 
+	if (!sc->otg_en_requested || !gpio_is_valid(sc->otg_en))
+		return -EINVAL;
+
 	ret = gpio_get_value(sc->otg_en);
 	mca_log_info("sc->otg_en: %d\n", ret);
 	if (ret < 0)
@@ -2954,9 +3117,9 @@ static void subpmic_power_irq_workfunc(struct work_struct *work)
 	static int last_vbus_type = XM_CHARGER_TYPE_UNKNOW;
 	static int last_plug_in;
 	int ret = 0;
-	int pd_active;
-	int online;
-	int vbus_type;
+	int pd_active = 0;
+	int online = 0;
+	int vbus_type = XM_CHARGER_TYPE_UNKNOW;
 
 	//sc6601_request_dpdm(sc, true);
 
@@ -3090,9 +3253,12 @@ static void subpmic_power_adapter_out_workfunc(struct work_struct *work)
 
 	sc->bc12_retry_cnt = 3;
 	sc->bc12_retry_type_last = -1;
+	WRITE_ONCE(sc->type_c_ready, false);
 
-	ret = xr_usb_queue_off(sc->xr_usb);
-	mca_log_err("queue off ret %d\n", ret);
+	if (sc->xr_usb) {
+		ret = xr_usb_queue_off(sc->xr_usb);
+		mca_log_err("queue off ret %d\n", ret);
+	}
 
 	platform_class_buckchg_ops_set_vac_pd(MAIN_BUCK_CHARGER, true);
 
@@ -3495,6 +3661,21 @@ static struct platform_bc12_class_ops bc12_ops = {
 	.bc12_det_done = sc6601_is_bc12_detect_done,
 };
 
+/*
+ * Invoked under mca_platform_buckchg_class g_typec_ready_lock spinlock:
+ * must remain strictly non-sleeping and lock-free.
+ */
+static int sc6601_buckchg_set_typec_orientation_ready(void *data, bool ready)
+{
+	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+
+	if (!sc)
+		return -EINVAL;
+
+	WRITE_ONCE(sc->type_c_ready, ready);
+	return 0;
+}
+
 static struct platform_class_buckchg_ops sc6601a_ops = {
 	.get_online = sc6601_get_online,
 	.is_charge_done = sc6601_is_charge_done,
@@ -3547,6 +3728,7 @@ static struct platform_class_buckchg_ops sc6601a_ops = {
 	.get_ship_mode = sc6601_get_ship_mode,
 	.set_vac_pd = sc6601_set_vac_pd,
 	.set_otg_en = sc6601_buckchg_set_otg_en,
+	.set_typec_orientation_ready = sc6601_buckchg_set_typec_orientation_ready,
 	.get_otg_boost_enable_status = sc6601_get_otg_en_status,
 	.get_otg_gate_enable_status = sc6601_get_otg_gate_enable_status,
 	.get_bcl_match_max_powercap = get_batt_max_powercap,
@@ -3920,6 +4102,30 @@ out:
 
 }
 
+static void subpmic_chg_free_gpios(struct subpmic_chg_device *sc)
+{
+	if (sc->otg_en_requested && gpio_is_valid(sc->otg_en)) {
+		gpio_free(sc->otg_en);
+		sc->otg_en_requested = false;
+		sc->otg_en = -EINVAL;
+		mca_log_info("remove otg_en gpio success\n");
+	}
+
+	if (sc->otg_boost_en_requested && gpio_is_valid(sc->otg_boost_en)) {
+		gpio_free(sc->otg_boost_en);
+		sc->otg_boost_en_requested = false;
+		sc->otg_boost_en = -EINVAL;
+		mca_log_info("remove otg_boost_en gpio success\n");
+	}
+
+	if (sc->switch_vbus_gpio_requested && gpio_is_valid(sc->switch_vbus_gpio)) {
+		gpio_free(sc->switch_vbus_gpio);
+		sc->switch_vbus_gpio_requested = false;
+		sc->switch_vbus_gpio = -EINVAL;
+		mca_log_info("remove switch_vbus_gpio\n");
+	}
+}
+
 static int switch_vbus_path_gpio_init(struct subpmic_chg_device *sc)
 {
 	int ret = 0;
@@ -3927,18 +4133,25 @@ static int switch_vbus_path_gpio_init(struct subpmic_chg_device *sc)
 	sc->switch_vbus_gpio = of_get_named_gpio(sc->dev->of_node, "vbusp-gpio", 0);
 	if (!gpio_is_valid(sc->switch_vbus_gpio)) {
 		mca_log_err("failed to parse vbusp-gpio\n");
+		sc->switch_vbus_gpio = -EINVAL;
 		return -EINVAL;
 	}
 
 	ret = gpio_request(sc->switch_vbus_gpio, "vbusp-gpio");
 	if (ret) {
 		mca_log_err("unable to request vbusp-gpio ret is %d\n", ret);
+		sc->switch_vbus_gpio = -EINVAL;
 		return ret;
 	}
+	sc->switch_vbus_gpio_requested = true;
 
 	ret = gpio_direction_output(sc->switch_vbus_gpio, 0);
-	if (ret)
+	if (ret) {
 		mca_log_err("unable to set direction for vbusp-gpio\n");
+		gpio_free(sc->switch_vbus_gpio);
+		sc->switch_vbus_gpio_requested = false;
+		sc->switch_vbus_gpio = -EINVAL;
+	}
 
 	return ret;
 }
@@ -4172,6 +4385,9 @@ static int subpmic_sc6601a_drv_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 	sc->dev = dev;
+	sc->switch_vbus_gpio = -EINVAL;
+	sc->otg_boost_en = -EINVAL;
+	sc->otg_en = -EINVAL;
 	platform_set_drvdata(pdev, sc);
 	sc->adp = i2c->adapter;
 
@@ -4223,28 +4439,37 @@ static int subpmic_sc6601a_drv_probe(struct platform_device *pdev)
 
 	if (sc->otg_boost_src == 1) {	// otg boost src is gpio
 		sc->otg_boost_en = of_get_named_gpio(sc->dev->of_node, "otg_boost_en", 0);
-		if (!gpio_is_valid(sc->otg_boost_en))
+		if (!gpio_is_valid(sc->otg_boost_en)) {
 			mca_log_err("failed to parse otg_boost_en gpio\n");
-		ret = gpio_request(sc->otg_boost_en, "otg_boost_en");
-		if (ret)
-			mca_log_err("unable to request otg_boost_en gpio ret is %d\n", ret);
-		else {
-			ret = gpio_direction_output(sc->otg_boost_en, 0);
-			if (ret)
-				mca_log_err("unable to set direction for otg_boost_en gpio\n");
+			sc->otg_boost_en = -EINVAL;
+		} else {
+			ret = gpio_request(sc->otg_boost_en, "otg_boost_en");
+			if (ret) {
+				mca_log_err("unable to request otg_boost_en gpio ret is %d\n", ret);
+				sc->otg_boost_en = -EINVAL;
+			} else {
+				sc->otg_boost_en_requested = true;
+				ret = gpio_direction_output(sc->otg_boost_en, 0);
+				if (ret)
+					mca_log_err("unable to set direction for otg_boost_en gpio\n");
+			}
 		}
 
 		sc->otg_en = of_get_named_gpio(sc->dev->of_node, "otg_en", 0);
-		if (!gpio_is_valid(sc->otg_en))
+		if (!gpio_is_valid(sc->otg_en)) {
 			mca_log_err("failed to parse otg_en gpio\n");
-		ret = gpio_request(sc->otg_en, "otg_en");
-
-		if (ret)
-			mca_log_err("unable to request otg_en gpio ret is %d\n", ret);
-		else {
-			ret = gpio_direction_output(sc->otg_en, 0);
-			if (ret)
-				mca_log_err("unable to set direction for otg_en gpio\n");
+			sc->otg_en = -EINVAL;
+		} else {
+			ret = gpio_request(sc->otg_en, "otg_en");
+			if (ret) {
+				mca_log_err("unable to request otg_en gpio ret is %d\n", ret);
+				sc->otg_en = -EINVAL;
+			} else {
+				sc->otg_en_requested = true;
+				ret = gpio_direction_output(sc->otg_en, 0);
+				if (ret)
+					mca_log_err("unable to set direction for otg_en gpio\n");
+			}
 		}
 	}
 
@@ -4279,13 +4504,15 @@ static int subpmic_sc6601a_drv_probe(struct platform_device *pdev)
 	if (ret < 0) {
 		mca_log_err("register subpmic notifier fail\n");
 		ret = -EINVAL;
-		goto err_1;
+		goto err_clear_qc;
 	}
 	sc->cp_mode_change_nb.notifier_call = subpmic_cp_mode_change_cb;
 	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_CP_INFO,
 		&sc->cp_mode_change_nb);
-	if (ret)
-		mca_log_err("register cp info failed\n");
+	if (ret) {
+		mca_log_err("register cp info failed (%d)\n", ret);
+		sc->cp_mode_change_nb.notifier_call = NULL;
+	}
 
 	sc->bc12_retry_type_last = -1;
 	sc->bc12_retry_cnt = 3;
@@ -4296,26 +4523,49 @@ static int subpmic_sc6601a_drv_probe(struct platform_device *pdev)
 #ifdef CONFIG_ENABLE_SYSFS_DEBUG
 	subpmic_chg_sysfs_file_init(sc->dev);
 #endif /* CONFIG_ENABLE_SYSFS_DEBUG */
+	ret = platform_bc12_class_ops_register(BC12_MAIN_ROLE, &bc12_ops, sc);
+	if (ret < 0) {
+		mca_log_err("register bc12 ops failed (%d)\n", ret);
+		goto err_unreg_notifiers;
+	}
+
+	ret = platform_class_buckchg_ops_register(MAIN_BUCK_CHARGER, sc, &sc6601a_ops);
+	if (ret < 0) {
+		mca_log_err("register buckchg ops failed (%d)\n", ret);
+		goto err_unreg_bc12;
+	}
+
 	//schedule_delayed_work(&sc->dump_work, msecs_to_jiffies(10000));
 	mca_queue_delayed_work(&sc->usb_type_work, msecs_to_jiffies(0));
 
 	cancel_delayed_work_sync(&sc->irq_work);
 	mca_queue_delayed_work(&sc->irq_work, msecs_to_jiffies(5000));
 
-	ret = platform_bc12_class_ops_register(BC12_MAIN_ROLE, &bc12_ops, sc);
-
-	ret = platform_class_buckchg_ops_register(MAIN_BUCK_CHARGER, sc, &sc6601a_ops);
 	subpmic_chg_hk_alert_handler(0, sc);
 	subpmic_chg_buck_alert_handler(0, sc);
 
 	mca_log_info("probe success\n");
 	return 0;
+err_unreg_bc12:
+	(void)platform_bc12_class_ops_register(BC12_MAIN_ROLE, NULL, NULL);
+err_unreg_notifiers:
+	if (sc->cp_mode_change_nb.notifier_call) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CP_INFO,
+			&sc->cp_mode_change_nb);
+		sc->cp_mode_change_nb.notifier_call = NULL;
+	}
+	unregister_subpmic_device_notifier(&sc->subpmic_nb);
+	sc->subpmic_nb.notifier_call = NULL;
+err_clear_qc:
+	qc_device = NULL;
 err:
 err_1:
+	subpmic_chg_free_gpios(sc);
 	if (sc->xr_usb) {
 		xr_usb_port_of_put(sc->xr_usb);
 		sc->xr_usb = NULL;
 	}
+	platform_set_drvdata(pdev, NULL);
 
 	mca_log_info("probe failed\n");
 	return ret;
@@ -4331,9 +4581,13 @@ static void subpmic_chg_remove(struct platform_device *pdev)
 
 	platform_class_buckchg_ops_register(MAIN_BUCK_CHARGER, NULL, NULL);
 	(void)platform_bc12_class_ops_register(BC12_MAIN_ROLE, NULL, NULL);
-	mca_event_block_notify_unregister(MCA_EVENT_TYPE_CP_INFO,
-		&sc->cp_mode_change_nb);
+	if (sc->cp_mode_change_nb.notifier_call) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CP_INFO,
+			&sc->cp_mode_change_nb);
+		sc->cp_mode_change_nb.notifier_call = NULL;
+	}
 	unregister_subpmic_device_notifier(&sc->subpmic_nb);
+	sc->subpmic_nb.notifier_call = NULL;
 
 	for (i = 0; i < IRQ_MAX; i++) {
 		if (sc->irq[i] > 0)
@@ -4361,20 +4615,7 @@ static void subpmic_chg_remove(struct platform_device *pdev)
 	mutex_destroy(&sc->adc_read_lock);
 	mutex_destroy(&sc->led_lock);
 
-	if (gpio_is_valid(sc->switch_vbus_gpio)) {
-		gpio_free(sc->switch_vbus_gpio);
-		mca_log_info("remove switch_vbus_gpio");
-	}
-
-	if (gpio_is_valid(sc->otg_boost_en)) {
-		gpio_free(sc->otg_boost_en);
-		mca_log_info("remove otg_boost_en gpio success");
-	}
-
-	if (gpio_is_valid(sc->otg_en)) {
-		gpio_free(sc->otg_en);
-		mca_log_info("remove otg_en gpio success");
-	}
+	subpmic_chg_free_gpios(sc);
 }
 
 static void subpmic_chg_shutdown(struct platform_device *pdev)

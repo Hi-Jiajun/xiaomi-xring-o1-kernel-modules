@@ -26,10 +26,10 @@ enum pause_type {
 
 /* if a cpu is halting */
 struct cpumask __cpu_halt_mask;
-EXPORT_SYMBOL_GPL(__cpu_halt_mask);
+EXPORT_SYMBOL(__cpu_halt_mask);
 
 struct cpumask __cpu_partial_halt_mask;
-EXPORT_SYMBOL_GPL(__cpu_partial_halt_mask);
+EXPORT_SYMBOL(__cpu_partial_halt_mask);
 
 /* spin lock to allow calling from non-preemptible context */
 static DEFINE_RAW_SPINLOCK(halt_lock);
@@ -51,7 +51,7 @@ static DEFINE_RAW_SPINLOCK(walt_drain_pending_lock);
  * should prevent migrations for the detached task and disallow further
  * changes to tsk_cpus_allowed.
  */
-void
+static void
 detach_one_task_core(struct task_struct *p, struct rq *rq,
 		     struct list_head *tasks)
 {
@@ -62,7 +62,7 @@ detach_one_task_core(struct task_struct *p, struct rq *rq,
 	list_add(&p->se.group_node, tasks);
 }
 
-void attach_tasks_core(struct list_head *tasks, struct rq *rq)
+static void attach_tasks_core(struct list_head *tasks, struct rq *rq)
 {
 	struct task_struct *p;
 
@@ -94,6 +94,7 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
 	struct task_struct *next, *stop = rq->stop;
 	LIST_HEAD(percpu_kthreads);
 	unsigned int num_pinned_kthreads = 1;
+	unsigned int retry_cnt = 0;
 	struct rq_flags orf = *rf;
 	int dest_cpu;
 
@@ -128,7 +129,15 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
 		if (rq->nr_running == 1)
 			break;
 
-		next = pick_migrate_task(rq);
+		next = pick_task(rq, rf);
+		if (unlikely(next == RETRY_TASK)) {
+			if (++retry_cnt > 1024)
+				break;
+			continue;
+		}
+		retry_cnt = 0;
+		if (!next || is_idle_task(next) || next == stop)
+			break;
 
 		/*
 		 * Argh ... no iterator for tasks, we need to remove the
@@ -270,7 +279,7 @@ static int __ref __maybe_unused try_drain_rqs(void *data)
 	return 0;
 }
 
-void restrict_cpus_and_freq(struct cpumask *cpus)
+static void restrict_cpus_and_freq(struct cpumask *cpus)
 {
 #if IS_ENABLED(CONFIG_XRING_CORECTL)
 	int i = 0;
@@ -620,7 +629,7 @@ static void __maybe_unused android_rvh_set_cpus_allowed_by_task(void *unused,
 						 unsigned int *dest_cpu)
 {
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *)(p->android_vendor_data1);
+		(struct walt_task_struct *)xr_task_vendor_data(p);
 	const struct cpumask *prior_mask = new_mask;
 
 	if (unlikely(walt_disabled))
@@ -723,6 +732,29 @@ static void __maybe_unused android_rvh_is_cpu_allowed(void *unused,
 	}
 }
 
+static void android_rvh_find_new_ilb(void *unused,
+				     struct cpumask *nohz_idle_cpus_mask,
+				     int *new_ilb)
+{
+	const struct cpumask *hk_mask;
+	int ilb;
+
+	if (!nohz_idle_cpus_mask || !new_ilb)
+		return;
+	hk_mask = housekeeping_cpumask(HK_TYPE_MISC);
+	*new_ilb = -1;
+	for_each_cpu_and(ilb, nohz_idle_cpus_mask, hk_mask) {
+		if (ilb == smp_processor_id())
+			continue;
+		if (cpu_halted(ilb))
+			continue;
+		if (available_idle_cpu(ilb)) {
+			*new_ilb = ilb;
+			return;
+		}
+	}
+}
+
 void walt_halt_init(void)
 {
 	struct sched_param param = { .sched_priority = MAX_RT_PRIO-1 };
@@ -740,6 +772,7 @@ void walt_halt_init(void)
 						android_rvh_set_cpus_allowed_by_task, NULL);
 	XRING_VH_REGISTER(android_rvh_rto_next_cpu, android_rvh_rto_next_cpu, NULL);
 	XRING_VH_REGISTER(android_rvh_is_cpu_allowed, android_rvh_is_cpu_allowed, NULL);
+	XRING_VH_REGISTER(android_rvh_find_new_ilb, android_rvh_find_new_ilb, NULL);
 }
 
 #endif /* CONFIG_HOTPLUG_CPU */

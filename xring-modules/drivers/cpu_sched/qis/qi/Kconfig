@@ -1,26 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# QoS Inheritance
+# QoS Inheritance (os_cpu_qi)
 #
 
 config XRING_QOS_INHERIT
-	tristate "Support for XRing QoS Inherit Driver"
+	tristate "Support for XRing QoS Inherit Driver (os_cpu_qi)"
 	depends on XRING_PERF_ACTUATOR
 	default n
 	help
-	  Enable qos inheritance(QI).
-	  With this feature enabled, if the task is
-	  blocked by binder request, mutex, rwsem,
-	  or futex, and its QOS is critical level, then
-	  its QOS will be inherited by binder server or
-	  lock owner task.
+	  Enable qos inheritance (os_cpu_qi.ko).
+	  With this feature enabled, when a critical-QoS task blocks on
+	  binder, mutex, rwsem, percpu-rwsem, futex, FUSE, or RCU boost,
+	  its QoS level and priority are recursively inherited by the
+	  lock owner or server task.
 
 config XRING_QI_DEBUG
 	bool "Support for XRing QoS Inherit Debug"
-	depends on XRING_PERF_ACTUATOR
+	depends on XRING_QOS_INHERIT
 	default n
 	help
-	  Enable qos inherit debug.
-	  With the config enabled, the QI sub features,
-	  like binder, mutex, rwsem or futex can be enabled
-	  or disabled alone.
+	  Enable qos inherit per-feature debug gating via inherit_enable
+	  bitmask.

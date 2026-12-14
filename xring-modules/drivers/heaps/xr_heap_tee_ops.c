@@ -12,6 +12,8 @@
 #include <linux/module.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
+#include <linux/gfp.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
@@ -55,7 +57,12 @@ static int secmem_tee_exec_cmd(struct tee_context *context, u32 session,
 	struct tee_ioctl_invoke_arg inv_arg;
 	struct tee_shm *xr_shm = NULL;
 	struct tee_param param[4];
+	void *shm_bounce = NULL;
+	size_t aligned_size = 0;
 	int ret;
+
+	if (!mcl)
+		return -EINVAL;
 
 	memset(&inv_arg, 0, sizeof(inv_arg));
 	memset(&param, 0, sizeof(param));
@@ -69,15 +76,41 @@ static int secmem_tee_exec_cmd(struct tee_context *context, u32 session,
 	case XRING_SEC_CMD_ALLOC_TEE:
 	case XRING_SEC_CMD_TABLE_SET:
 	case XRING_SEC_CMD_SEND_HEAPINFO:
+		/*
+		 * mitee shm_get_kernel_pages() rejects non-page-aligned lengths
+		 * and slab folios (VM_WARN_ON_FOLIO(folio_test_slab(folio))).
+		 * Copy into an exact page-backed bounce buffer for TEE registration
+		 * while preserving the exact logical payload length in memref.size.
+		 */
+		if (!mcl->phys_addr || !mcl->size) {
+			xrheap_err("invalid secmem shm payload: addr=%pK size=0x%x\n",
+				   mcl->phys_addr, mcl->size);
+			ret = -EINVAL;
+			goto fail;
+		}
+		aligned_size = PAGE_ALIGN((size_t)mcl->size);
+		if (aligned_size < (size_t)mcl->size) {
+			xrheap_err("secmem shm size overflow: 0x%x\n", mcl->size);
+			ret = -EOVERFLOW;
+			goto fail;
+		}
+		shm_bounce = alloc_pages_exact(aligned_size, GFP_KERNEL | __GFP_ZERO);
+		if (!shm_bounce) {
+			xrheap_err("alloc_pages_exact(0x%zx) failed\n", aligned_size);
+			ret = -ENOMEM;
+			goto fail;
+		}
+		memcpy(shm_bounce, mcl->phys_addr, mcl->size);
 		/* register share memory for ree and tee */
-		xrheap_debug("size: 0x%x\n", mcl->size);
-		xr_shm = tee_shm_register(context, (unsigned long)mcl->phys_addr, mcl->size,
+		xrheap_debug("size: 0x%x aligned: 0x%zx\n", mcl->size, aligned_size);
+		xr_shm = tee_shm_register(context, (unsigned long)shm_bounce, aligned_size,
 							TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
 		if (IS_ERR(xr_shm)) {
 			xrheap_err("xr_shm: 0x%lx, tee_shm_register failed\n",
 				(unsigned long)xr_shm);
+			xr_shm = NULL;
 			ret = -ENOMEM;
-			goto fail;
+			goto free_shm;
 		}
 
 		param[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
@@ -131,6 +164,8 @@ static int secmem_tee_exec_cmd(struct tee_context *context, u32 session,
 free_shm:
 	if (xr_shm != NULL)
 		tee_shm_free(xr_shm);
+	if (shm_bounce != NULL)
+		free_pages_exact(shm_bounce, aligned_size);
 fail:
 	return ret;
 }

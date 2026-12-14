@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Bootstrap an isolated Linux 6.18.32-4k modules_prepare tree on NVMe.
+"""Bootstrap an isolated Linux 6.18 modules_prepare tree on NVMe.
 
 Reuses the verified GKI hidden vendor_dlkm Kconfig alignment recipe
 (CONFIG_CFG80211=m with NL80211_TESTMODE, CERTIFICATION_ONUS, REG_CELLULAR_HINTS,
@@ -11,6 +11,7 @@ workspace layout expected by xring-modules/xiaomi-modules Kbuild files.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -90,18 +91,207 @@ def setup_workspace_symlinks(ws_dir: Path, ksrc: Path, repo_root: Path) -> Path:
     return ws_dir / "common"
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Bootstrap isolated 6.18.32-4k modules_prepare tree.")
-    ap.add_argument("--repo-root", default=".", help="Path to xiaomi-xring-o1-kernel-modules root.")
-    ap.add_argument("--ksrc", required=True, help="Read-only Linux 6.18.32 kernel source tree.")
-    ap.add_argument("--clang-bin", required=True, help="Android Clang 22.0.1 bin directory.")
-    ap.add_argument("--base-config", required=True, help="Base kernel .config (e.g. dijun-os4.0.5.0.config).")
-    ap.add_argument("--ksym-whitelist", required=True, help="KMI unused ksyms whitelist path.")
-    ap.add_argument("--vmlinux-symvers", required=True, help="vmlinux Module.symvers path.")
-    ap.add_argument("--work-dir", required=True, help="NVMe working directory (never /tmp or /dev/shm).")
+BASELINE_PRESETS: dict[str, dict[str, str]] = {
+    "6.18.32-4k": {
+        "kernel_version": "6.18.32",
+        "kmi_generation": "0",
+        "localversion": "-4k",
+        "krelease": "6.18.32-4k",
+        "clang_tag": "llvm",
+    },
+    "6.18-lts": {
+        "kernel_version": "6.18.67",
+        "kmi_generation": "6",
+        "localversion": "-4k",
+        "krelease": "6.18.67-4k",
+        "clang_tag": "llvm",
+    },
+}
+
+# Invariant wireless Kconfig lock: altering CFG80211 or NL80211_TESTMODE shifts
+# cfg80211_ops / wiphy ABI offsets by 0x10 B on out-of-tree MT6639 builds.
+REQUIRED_WIRELESS_KCONFIG: dict[str, str] = {
+    "CONFIG_CFG80211": "m",
+    "CONFIG_NL80211_TESTMODE": "y",
+    "CONFIG_CFG80211_CERTIFICATION_ONUS": "y",
+    "CONFIG_CFG80211_REQUIRE_SIGNED_REGDB": "y",
+    "CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS": "y",
+    "CONFIG_CFG80211_REG_CELLULAR_HINTS": "y",
+    "CONFIG_CFG80211_DEFAULT_PS": "y",
+    "CONFIG_CFG80211_CRDA_SUPPORT": "y",
+}
+
+DISABLED_WIRELESS_KCONFIG: tuple[str, ...] = (
+    "CONFIG_CFG80211_DEBUGFS",
+    "CONFIG_CFG80211_WEXT",
+    "CONFIG_CFG80211_KUNIT_TEST",
+    "CONFIG_MAC80211",
+)
+
+
+def resolve_clang_bin_path(raw: str) -> Path:
+    p = Path(raw).expanduser().resolve()
+    if p.name == "bin":
+        return p
+    if (p / "bin").is_dir():
+        return p / "bin"
+    return p
+
+
+def parse_kconfig_values(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw_ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("# ") and ln.endswith(" is not set"):
+            sym = ln[2:-len(" is not set")].strip()
+            values[sym] = "n"
+            continue
+        if ln.startswith("#") or "=" not in ln:
+            continue
+        sym, val = ln.split("=", 1)
+        sym = sym.strip()
+        val = val.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = val[1:-1]
+        values[sym] = val
+    return values
+
+
+def verify_wireless_kconfig(
+    config_path: Path,
+    auto_conf_path: Path | None = None,
+) -> dict[str, str]:
+    if not config_path.is_file():
+        raise ValueError(f"Missing kernel .config for wireless Kconfig guard: {config_path}")
+    cfg = parse_kconfig_values(config_path)
+    errors: list[str] = []
+    verified: dict[str, str] = {}
+    for sym, expected in REQUIRED_WIRELESS_KCONFIG.items():
+        actual = cfg.get(sym, "<missing>")
+        if actual != expected:
+            errors.append(f"{sym}={actual} (expected {expected})")
+        verified[sym] = actual
+    for sym in DISABLED_WIRELESS_KCONFIG:
+        actual = cfg.get(sym, "n")
+        if actual != "n":
+            errors.append(f"{sym}={actual} (must be disabled)")
+        verified[sym] = actual
+
+    if auto_conf_path is not None and auto_conf_path.is_file():
+        ac = parse_kconfig_values(auto_conf_path)
+        for sym in ("CONFIG_CFG80211", "CONFIG_NL80211_TESTMODE"):
+            expected = REQUIRED_WIRELESS_KCONFIG[sym]
+            actual = ac.get(sym, "<missing>")
+            if actual != expected:
+                errors.append(f"auto.conf:{sym}={actual} (expected {expected})")
+        for sym in DISABLED_WIRELESS_KCONFIG:
+            actual = ac.get(sym, "n")
+            if actual != "n":
+                errors.append(f"auto.conf:{sym}={actual} (must be disabled)")
+
+    if errors:
+        raise ValueError("Wireless Kconfig guard failed: " + "; ".join(errors))
+    return verified
+
+
+def _wireless_scripts_config_args() -> list[str]:
+    out: list[str] = []
+    for sym, val in REQUIRED_WIRELESS_KCONFIG.items():
+        short = sym[len("CONFIG_"):] if sym.startswith("CONFIG_") else sym
+        if val == "m":
+            out.extend(["--module", short])
+        elif val == "y":
+            out.extend(["--enable", short])
+    for sym in DISABLED_WIRELESS_KCONFIG:
+        short = sym[len("CONFIG_"):] if sym.startswith("CONFIG_") else sym
+        out.extend(["--disable", short])
+    return out
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Bootstrap isolated Linux 6.18 modules_prepare tree.")
+    ap.add_argument("--repo-root", default=".", help="Path to kernel-modules repository root.")
+    ap.add_argument("--baseline", choices=sorted(BASELINE_PRESETS.keys()), default="6.18.32-4k",
+                    help="Target kernel/KMI baseline preset (default: 6.18.32-4k).")
+    ap.add_argument("--ksrc", "--kernel-src", dest="ksrc", default=None,
+                    help="Read-only Linux 6.18 kernel source tree.")
+    ap.add_argument("--clang-bin", "--clang-dir", dest="clang_bin", default=None,
+                    help="Android Clang bin directory (or toolchain root containing bin/).")
+    ap.add_argument("--base-config", default=None, help="Base kernel .config.")
+    ap.add_argument("--ksym-whitelist", default=None, help="KMI unused ksyms whitelist path.")
+    ap.add_argument("--vmlinux-symvers", default=None, help="vmlinux Module.symvers path.")
+    ap.add_argument("--work-dir", default=None, help="NVMe working directory (never /tmp or /dev/shm).")
+    ap.add_argument("--localversion", default=None, help="Override CONFIG_LOCALVERSION (default preset -4k).")
+    ap.add_argument("--krelease", default=None, help="Expected UTS_RELEASE (e.g. 6.18.32-4k or 6.18.67-4k).")
+    ap.add_argument("--allow-krelease-mismatch", action="store_true",
+                    help="Allow utsrelease mismatch against --krelease.")
     ap.add_argument("--fresh", action="store_true", help="Rebuild kbuild_o from scratch.")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8, help="Parallel make jobs.")
-    args = ap.parse_args()
+    ap.add_argument("--print-config", action="store_true", help="Print resolved JSON config and exit.")
+    return ap.parse_args(argv)
+
+
+def resolve_bootstrap_config(args: argparse.Namespace) -> dict[str, object]:
+    preset = BASELINE_PRESETS[args.baseline]
+    localversion = args.localversion if args.localversion is not None else preset["localversion"]
+    if args.krelease is not None:
+        krelease = args.krelease
+    elif args.localversion is not None:
+        krelease = f"{preset['kernel_version']}{localversion}"
+    else:
+        krelease = preset["krelease"]
+
+    if args.work_dir:
+        work_str = str(Path(args.work_dir).expanduser().resolve())
+        if work_str.startswith(("/tmp/", "/dev/shm/")) or work_str in ("/tmp", "/dev/shm"):
+            raise SystemExit("Refusing to use RAM disk (/tmp or /dev/shm) for kernel build cache.")
+
+    return {
+        "baseline": args.baseline,
+        "kernel_version": preset["kernel_version"],
+        "kmi_generation": int(preset["kmi_generation"]),
+        "clang_tag_expected": preset["clang_tag"],
+        "localversion": localversion,
+        "krelease": krelease,
+        "ksrc": str(Path(args.ksrc).expanduser().resolve()) if args.ksrc else "",
+        "clang_bin": str(resolve_clang_bin_path(args.clang_bin)) if args.clang_bin else "",
+        "base_config": str(Path(args.base_config).expanduser().resolve()) if args.base_config else "",
+        "ksym_whitelist": str(Path(args.ksym_whitelist).expanduser().resolve()) if args.ksym_whitelist else "",
+        "vmlinux_symvers": str(Path(args.vmlinux_symvers).expanduser().resolve()) if args.vmlinux_symvers else "",
+        "work_dir": str(Path(args.work_dir).expanduser().resolve()) if args.work_dir else "",
+        "required_wireless_kconfig": dict(REQUIRED_WIRELESS_KCONFIG),
+        "disabled_wireless_kconfig": list(DISABLED_WIRELESS_KCONFIG),
+        "jobs": int(args.jobs),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = resolve_bootstrap_config(args)
+    if args.print_config:
+        print(json.dumps(cfg, indent=2, sort_keys=True))
+        return 0
+    missing = [
+        flag for attr, flag in (
+            ("ksrc", "--ksrc/--kernel-src"),
+            ("clang_bin", "--clang-bin/--clang-dir"),
+            ("base_config", "--base-config"),
+            ("ksym_whitelist", "--ksym-whitelist"),
+            ("vmlinux_symvers", "--vmlinux-symvers"),
+            ("work_dir", "--work-dir"),
+        )
+        if not getattr(args, attr)
+    ]
+    if missing:
+        raise SystemExit(f"Missing required arguments: {', '.join(missing)}")
+    args.ksrc = str(cfg["ksrc"])
+    args.clang_bin = str(cfg["clang_bin"])
+    args.base_config = str(cfg["base_config"])
+    args.ksym_whitelist = str(cfg["ksym_whitelist"])
+    args.vmlinux_symvers = str(cfg["vmlinux_symvers"])
+    args.work_dir = str(cfg["work_dir"])
 
     work = Path(args.work_dir).resolve()
     if str(work).startswith(("/tmp/", "/dev/shm/")) or str(work) in ("/tmp", "/dev/shm"):
@@ -134,23 +324,12 @@ def main() -> int:
         subprocess.run(
             [
                 cfg_script, "--file", str(kout / ".config"),
-                "--set-str", "LOCALVERSION", "-4k",
+                "--set-str", "LOCALVERSION", str(cfg["localversion"]),
                 "--disable", "LOCALVERSION_AUTO",
                 "--disable", "RUST",
                 "--disable", "MODULE_SCMVERSION",
                 "--set-str", "UNUSED_KSYMS_WHITELIST", str(Path(args.ksym_whitelist).resolve()),
-                "--module", "CFG80211",
-                "--enable", "NL80211_TESTMODE",
-                "--enable", "CFG80211_CERTIFICATION_ONUS",
-                "--enable", "CFG80211_REQUIRE_SIGNED_REGDB",
-                "--enable", "CFG80211_USE_KERNEL_REGDB_KEYS",
-                "--enable", "CFG80211_REG_CELLULAR_HINTS",
-                "--enable", "CFG80211_DEFAULT_PS",
-                "--enable", "CFG80211_CRDA_SUPPORT",
-                "--disable", "CFG80211_DEBUGFS",
-                "--disable", "CFG80211_WEXT",
-                "--disable", "CFG80211_KUNIT_TEST",
-                "--disable", "MAC80211",
+                *_wireless_scripts_config_args(),
             ],
             env=env,
             check=True,
@@ -169,8 +348,12 @@ def main() -> int:
             )
         shutil.copy2(args.vmlinux_symvers, kout / "Module.symvers")
 
+    verify_wireless_kconfig(kout / ".config", kout / "include/config/auto.conf")
     uts = (kout / "include/generated/utsrelease.h").read_text(encoding="utf-8").strip()
-    print(f"KBUILD_618_READY common={common_link} kout={kout} uts={uts}")
+    expected_uts = str(cfg["krelease"])
+    if not args.allow_krelease_mismatch and f'"{expected_uts}"' not in uts:
+        raise RuntimeError(f"UTS_RELEASE mismatch: got {uts!r}, expected {expected_uts!r}")
+    print(f"KBUILD_618_READY baseline={cfg['baseline']} common={common_link} kout={kout} uts={uts}")
     return 0
 
 

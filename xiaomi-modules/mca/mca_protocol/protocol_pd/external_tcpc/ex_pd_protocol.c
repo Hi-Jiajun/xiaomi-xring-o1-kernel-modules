@@ -1462,13 +1462,25 @@ static int ex_pd_protocol_get_usb_communication(bool *if_support, void *data)
 	struct ext_pd_protocol *info;
 	struct tcpm_power_cap cap;
 	uint32_t val = 0;
-	int ret = 0;
+	int ret = -EINVAL;
+	int retry;
 
 	info = g_ext_pd_protocol;
-	if ((info == NULL) || (info->tcpc == NULL))
+	if (!if_support || !info || !info->tcpc)
 		return -EINVAL;
 
-	ret = tcpm_inquire_pd_source_cap(info->tcpc, &cap);
+	memset(&cap, 0, sizeof(cap));
+	/*
+	 * Match stock OS4 ex_pd_protocol.ko: PD source caps typically arrive
+	 * ~400ms after VBUS attach; poll up to 10 x 100ms before giving up.
+	 */
+	for (retry = 0; retry < 10; retry++) {
+		msleep(100);
+		ret = tcpm_inquire_pd_source_cap(info->tcpc, &cap);
+		mca_log_err("inquire pd source cap ret=%d retry=%d\n", ret, retry + 1);
+		if (ret == TCPM_SUCCESS)
+			break;
+	}
 	if (ret != TCPM_SUCCESS)
 		return ret;
 

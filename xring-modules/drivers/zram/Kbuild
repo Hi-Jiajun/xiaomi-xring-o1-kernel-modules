@@ -1,4 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
+CONFIG_XRING_ZRAM_LZ4P ?= y
+CONFIG_XRING_ZSMALLOC_CHAIN_SIZE ?= 8
+
+ccflags-y += -DCONFIG_XRING_ZSMALLOC_CHAIN_SIZE=$(CONFIG_XRING_ZSMALLOC_CHAIN_SIZE)
+ccflags-$(CONFIG_XRING_ZRAM_LZ4P) += -DCONFIG_XRING_ZRAM_LZ4P=1
+
 xr_zram-y	:=	zcomp.o zram_drv.o zsmalloc/zsmalloc.o
 xr_zram-$(CONFIG_XRING_ZRAM_LZ4P)		+=	lz4p/lz4p.o
 xr_zram-$(CONFIG_XRING_ZRAM_LZ4P)		+=	lz4p/lz4p_compress.o

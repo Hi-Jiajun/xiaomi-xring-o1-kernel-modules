@@ -315,7 +315,9 @@ static int xr_usb_populate_dwc3(struct xring_usb *xr_usb, enum usb_role role)
 	}
 
 	if (!xr_usb->dwc3) {
-		dwc3_np = of_get_compatible_child(np, "snps,dwc3");
+		dwc3_np = of_get_compatible_child(np, "xring,snps,dwc3");
+		if (!dwc3_np)
+			dwc3_np = of_get_compatible_child(np, "snps,dwc3");
 		if (!dwc3_np) {
 			dev_err(dev, "failed to find dwc3 core child\n");
 			return -ENODEV;
@@ -336,13 +338,29 @@ static int xr_usb_populate_dwc3(struct xring_usb *xr_usb, enum usb_role role)
 			goto of_depopulate;
 		}
 		of_node_put(dwc3_np);
+		dwc3_np = NULL;
 	} else {
 		get_device(&xr_usb->dwc3->dev);
 		ret = device_attach(&xr_usb->dwc3->dev);
 		if (ret <= 0) {
-			device_release_driver(&xr_usb->dwc3->dev);
 			dev_err(dev, "failed to attach dwc3\n");
 			ret = -ENODEV;
+			goto of_dwc3_put;
+		}
+	}
+
+	/*
+	 * Match stock OS4 xring_usb.ko: wait for xring-dwc3 driver probe/bind
+	 * before dereferencing platform_get_drvdata(xr_usb->dwc3).
+	 */
+	{
+		unsigned int wait_ms = 2000;
+
+		while (!device_is_bound(&xr_usb->dwc3->dev) && wait_ms-- > 0)
+			usleep_range(1000, 1100);
+		if (!device_is_bound(&xr_usb->dwc3->dev)) {
+			ret = -ENODEV;
+			dev_err(dev, "failed to wait dwc3 probe\n");
 			goto of_dwc3_put;
 		}
 	}
@@ -380,6 +398,7 @@ static int xr_usb_populate_dwc3(struct xring_usb *xr_usb, enum usb_role role)
 	return 0;
 
 of_dwc3_put:
+	device_release_driver(&xr_usb->dwc3->dev);
 	put_device(&xr_usb->dwc3->dev);
 
 of_depopulate:
@@ -395,8 +414,8 @@ node_put:
 
 static void xr_usb_depopulate_dwc3(struct xring_usb *xr_usb)
 {
-	put_device(&xr_usb->dwc3->dev);
 	device_release_driver(&xr_usb->dwc3->dev);
+	put_device(&xr_usb->dwc3->dev);
 	/* pm wakeup unlock */
 	pm_relax(xr_usb->dev);
 	device_init_wakeup(xr_usb->dev, false);
@@ -579,6 +598,24 @@ static int xr_usb_hardware_init(struct xring_usb *xr_usb, enum phy_mode mode,
 	sys_state_doz2nor_vote(VOTER_DOZAP_USB);
 	atomic_inc(&xr_usb->vote_status);
 
+	if (xr_usb->is_usb2_only) {
+		ret = usbdp_global_setting_vote(xr_usb, XR_USBDP_VOTER_USB);
+		if (ret) {
+			dev_err(xr_usb->dev, "vote failed\n");
+			atomic_dec(&xr_usb->vote_status);
+			sys_state_doz2nor_unvote(VOTER_DOZAP_USB);
+			return ret;
+		}
+	} else {
+		ret = xr_usb_plat_enter_mem_sdds(xr_usb->plat, xr_usb, true);
+		if (ret) {
+			dev_err(xr_usb->dev, "failed to exit mem sdds\n");
+			atomic_dec(&xr_usb->vote_status);
+			sys_state_doz2nor_unvote(VOTER_DOZAP_USB);
+			return ret;
+		}
+	}
+
 	ret = xr_usb_exit_standby(xr_usb);
 	if (ret) {
 		dev_err(xr_usb->dev, "failed to exit standby\n");
@@ -692,11 +729,16 @@ static void xr_usb_hardware_exit(struct xring_usb *xr_usb)
 
 	xr_usb_plat_powerdown(xr_usb->plat, xr_usb);
 
-	clk_bulk_disable_unprepare(xr_usb->num_clks, xr_usb->clks);
-
-	ret = reset_control_assert(xr_usb->sys_reset);
-	if (ret)
-		dev_err(xr_usb->dev, "failed to assert resets\n");
+	if (xr_usb->plat && xr_usb->plat->clk_disable_assert) {
+		ret = xr_usb_plat_clk_disable_assert(xr_usb->plat, xr_usb);
+		if (ret)
+			dev_err(xr_usb->dev, "failed to assert resets\n");
+	} else {
+		clk_bulk_disable_unprepare(xr_usb->num_clks, xr_usb->clks);
+		ret = reset_control_assert(xr_usb->sys_reset);
+		if (ret)
+			dev_err(xr_usb->dev, "failed to assert resets\n");
+	}
 
 	ret = xr_usb_enter_standby(xr_usb);
 	if (ret)
@@ -713,19 +755,32 @@ static void xr_usb_enter_lpmode(struct xring_usb *xr_usb)
 	if (!xr_usb)
 		return;
 
+	if (xr_usb->is_usb2_only) {
+		ret = usbdp_global_setting_unvote(xr_usb, XR_USBDP_VOTER_USB);
+		if (ret)
+			dev_err(xr_usb->dev, "unvote failed\n");
+		return;
+	}
+
 	if (xr_usb->lpstate == LP_P4PG) {
 		ret = xr_usb_enter_standby(xr_usb);
 		if (ret) {
 			dev_err(xr_usb->dev, "failed to enter lpstate:%d\n",
 				xr_usb->lpstate);
 			xr_usb_plat_powerdown(xr_usb->plat, xr_usb);
+			return;
 		}
 	} else if (xr_usb->lpstate == LP_POWERDOWN) {
 		xr_usb_plat_powerdown(xr_usb->plat, xr_usb);
 	} else if (xr_usb->lpstate > LP_P4PG) {
 		dev_err(xr_usb->dev, "failed to enter lpstate:%d\n",
 			xr_usb->lpstate);
+		return;
 	}
+
+	ret = xr_usb_plat_enter_mem_sdds(xr_usb->plat, xr_usb, false);
+	if (ret)
+		dev_err(xr_usb->dev, "failed to enter mem sdds\n");
 }
 
 static int xr_usb_start_peripheral(struct xring_usb *xr_usb, bool on,
@@ -746,17 +801,17 @@ static int xr_usb_start_peripheral(struct xring_usb *xr_usb, bool on,
 			goto err_hardware_init;
 		}
 
-		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP, true);
+		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_MASK_ALL);
 		ret = xr_usb_populate_dwc3(xr_usb, USB_ROLE_DEVICE);
 		if (ret) {
 			dev_err(xr_usb->dev, "populate dwc3 failed\n");
-			xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP,
-					     false);
+			xr_usb_plat_mask_irq(xr_usb->plat, xr_usb,
+					     USB_INTR_AP_ONLY);
 			goto err_populate_dwc3;
 		}
 
 		xr_usb_try_attach_gadget(xr_usb);
-		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP, false);
+		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP_ONLY);
 		xr_usb_plat_flowctrl_qos_cfg(xr_usb->plat, false);
 	} else {
 		usb_redriver_notify_disconnect(xr_usb->redriver);
@@ -893,17 +948,13 @@ static int xr_usb_start_adsp_host(struct xring_usb *xr_usb, bool on)
 	}
 
 	if (on) {
-		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP, true);
-		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_ADSP,
-				     false);
+		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_ADSP_OPEN);
 		ret = xr_usb_adsp_start(xr_usb, dwc->xhci);
 		if (ret) {
 			dev_err(xr_usb->dev, "failed to start usb adsp - %d\n",
 				ret);
-			xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP,
-					     false);
 			xr_usb_plat_mask_irq(xr_usb->plat, xr_usb,
-					     USB_INTR_ADSP, true);
+					     USB_INTR_ADSP_CLOSE);
 			return ret;
 		}
 		xr_usb_usb3_enter_standby(xr_usb->plat, xr_usb);
@@ -916,8 +967,7 @@ static int xr_usb_start_adsp_host(struct xring_usb *xr_usb, bool on)
 		if (ret)
 			dev_err(xr_usb->dev, "failed to stop usb adsp - %d\n",
 				ret);
-		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_AP, false);
-		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_ADSP, true);
+		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_ADSP_CLOSE);
 		xr_usb_plat_flowctrl_qos_cfg(xr_usb->plat, false);
 	}
 
@@ -1100,13 +1150,32 @@ static int adsp_event_process(struct xring_usb *xr_usb,
 		}
 		break;
 	case USB_STATE_ADSP_HOST:
-		if (!adsp_event.start || adsp_event.exception) {
+		if (!adsp_event.start || adsp_event.exception || adsp_event.restart) {
+			bool force_host_restart = adsp_event.restart ||
+				xr_usb_plat_adsp_close_restart(xr_usb->plat);
+
+			if (!force_host_restart && adsp_event.exception) {
+				ret = xr_usb_start_adsp_host(xr_usb, true);
+				if (!ret) {
+					next_state = USB_STATE_ADSP_HOST;
+					break;
+				}
+				dev_err(xr_usb->dev,
+					"failed to exception restart adsp host\n");
+				host_offon = true;
+				break;
+			}
+
 			ret = xr_usb_start_adsp_host(xr_usb, false);
 			if (ret)
 				dev_err(xr_usb->dev,
 					"failed to stop adsp host\n");
 
-			host_offon = true;
+			if (force_host_restart) {
+				host_offon = true;
+			} else if (!ret) {
+				next_state = USB_STATE_HOST;
+			}
 		}
 		break;
 	default:
@@ -1145,6 +1214,35 @@ static int adsp_event_process(struct xring_usb *xr_usb,
 			xr_usb_state_to_name(xr_usb->usb_state), ret);
 
 	return ret;
+}
+
+static int restart_event_process(struct xring_usb *xr_usb)
+{
+	struct usb_event_info off_event = { 0 };
+	int ret;
+
+	if (xr_usb->usb_state != USB_STATE_HOST)
+		return 0;
+
+	dev_info(xr_usb->dev, "HC died atomic restart\n");
+	off_event.type = XR_USB_EVENT_TYPE_USBDP;
+	off_event.mode = USB_MODE_UNPLUG;
+
+	ret = xr_usb_start_host(xr_usb, false, off_event);
+	if (ret) {
+		dev_err(xr_usb->dev, "HC died stop host failed: %d\n", ret);
+		return ret;
+	}
+	xr_usb->usb_state = USB_STATE_IDLE;
+
+	ret = xr_usb_start_host(xr_usb, true, xr_usb->current_evt);
+	if (ret) {
+		dev_err(xr_usb->dev, "HC died restart failed, usb stuck in IDLE\n");
+		return ret;
+	}
+	xr_usb->usb_state = USB_STATE_HOST;
+
+	return 0;
 }
 
 static int xr_usb_check_force_role(struct xring_usb *xr_usb,
@@ -1229,7 +1327,7 @@ static void xr_usb_state_work(struct work_struct *work)
 		if (xr_usb_check_force_role(xr_usb, input_event)) {
 			dev_warn(xr_usb->dev, "force filter event:%x, ret:%d\n",
 				 input_event.data, ret);
-			return;
+			continue;
 		}
 
 		switch (USBDP_EVENT_TYPE(input_event.data)) {
@@ -1245,6 +1343,9 @@ static void xr_usb_state_work(struct work_struct *work)
 			break;
 		case XR_USB_EVENT_TYPE_ADSP:
 			ret = adsp_event_process(xr_usb, input_event.adsp);
+			break;
+		case XR_USB_EVENT_TYPE_RESTART:
+			ret = restart_event_process(xr_usb);
 			break;
 		default:
 			break;
@@ -1328,6 +1429,9 @@ static void xr_usb_get_properties(struct xring_usb *xr_usb)
 	}
 
 	xr_usb->is_fpga = device_property_read_bool(xr_usb->dev, "fpga");
+	xr_usb->is_usb2_only = device_property_read_bool(xr_usb->dev, "usb2-only");
+	if (xr_usb->is_usb2_only)
+		dev_info(xr_usb->dev, "set usb2 only\n");
 	xr_usb->use_role_switch =
 		device_property_read_bool(xr_usb->dev, "usb-role-switch");
 	xr_usb->support_usb_adsp =
@@ -1336,6 +1440,10 @@ static void xr_usb_get_properties(struct xring_usb *xr_usb)
 		device_property_read_bool(xr_usb->dev, "ssusb_redriver");
 	if (xr_usb->has_usb_redriver)
 		dev_info(xr_usb->dev, "has usb redriver\n");
+	xr_usb->host_force_gen1 =
+		device_property_read_bool(xr_usb->dev, "host-force-gen1");
+	xr_usb->en_u1u2_at_5g =
+		device_property_read_bool(xr_usb->dev, "en-u1u2-at-5g");
 }
 
 static void xr_usb_update_eye_from_property(struct xring_usb *xr_usb)
@@ -1511,6 +1619,117 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb)
 }
 EXPORT_SYMBOL_GPL(xr_usb_adsp_ops_unregister);
 
+void xr_usb_adsp_irq_open(struct xring_usb *xr_usb)
+{
+	if (IS_ERR_OR_NULL(xr_usb))
+		return;
+
+	xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_ADSP_OPEN);
+}
+EXPORT_SYMBOL_GPL(xr_usb_adsp_irq_open);
+
+void xr_usb_adsp_irq_close(struct xring_usb *xr_usb)
+{
+	if (IS_ERR_OR_NULL(xr_usb))
+		return;
+
+	xr_usb_plat_mask_irq(xr_usb->plat, xr_usb, USB_INTR_ADSP_CLOSE);
+}
+EXPORT_SYMBOL_GPL(xr_usb_adsp_irq_close);
+
+int usbdp_global_setting_vote(struct xring_usb *xr_usb,
+			      enum xr_usbdp_voter voter)
+{
+	int ret;
+
+	if (!xr_usb) {
+		pr_err("xr_usb is NULL\n");
+		return -EINVAL;
+	}
+	if (!xr_usb->vote_ops) {
+		dev_err(xr_usb->dev, "vote_ops not found\n");
+		return -EINVAL;
+	}
+	if (!xr_usb->vote_ops->vote) {
+		dev_err(xr_usb->dev, "vote_ops vote not found\n");
+		return -EINVAL;
+	}
+	ret = xr_usb->vote_ops->vote(xr_usb, voter);
+	if (ret)
+		dev_err(xr_usb->dev, "vote_ops vote failed\n");
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usbdp_global_setting_vote);
+
+int usbdp_global_setting_unvote(struct xring_usb *xr_usb,
+				enum xr_usbdp_voter voter)
+{
+	int ret;
+
+	if (!xr_usb) {
+		pr_err("xr_usb is NULL\n");
+		return -EINVAL;
+	}
+	if (!xr_usb->vote_ops) {
+		dev_err(xr_usb->dev, "vote_ops not found\n");
+		return -EINVAL;
+	}
+	if (!xr_usb->vote_ops->unvote) {
+		dev_err(xr_usb->dev, "vote_ops unvote not found\n");
+		return -EINVAL;
+	}
+	ret = xr_usb->vote_ops->unvote(xr_usb, voter);
+	if (ret)
+		dev_err(xr_usb->dev, "vote_ops vote failed\n");
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usbdp_global_setting_unvote);
+
+int combophy_init_for_dp(struct xring_usb *xr_usb,
+			 enum dp_orientation orientation)
+{
+	int ret;
+
+	if (!xr_usb) {
+		pr_err("xr_usb is NULL\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&xr_usb->combophy_mutex);
+	if (!xr_usb->dp_phy || !xr_usb->is_usb2_only) {
+		dev_err(xr_usb->dev, "dp_phy not found\n");
+		ret = -EINVAL;
+	} else {
+		ret = xr_usb_combophy_init_for_dp(xr_usb->dp_phy, orientation);
+	}
+	mutex_unlock(&xr_usb->combophy_mutex);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(combophy_init_for_dp);
+
+int combophy_exit_for_dp(struct xring_usb *xr_usb)
+{
+	int ret;
+
+	if (!xr_usb) {
+		pr_err("xr_usb is NULL\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&xr_usb->combophy_mutex);
+	if (!xr_usb->dp_phy || !xr_usb->is_usb2_only) {
+		dev_err(xr_usb->dev, "dp_phy not found\n");
+		ret = -EINVAL;
+	} else {
+		ret = xr_usb_combophy_exit_for_dp(xr_usb->dp_phy);
+	}
+	mutex_unlock(&xr_usb->combophy_mutex);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(combophy_exit_for_dp);
+
 static void xr_usb_udev_add(struct xring_usb *xr_usb, struct usb_device *udev)
 {
 	/* is root hub */
@@ -1660,6 +1879,104 @@ err:
 	return ret;
 }
 
+#ifdef CONFIG_KPROBES
+static atomic_t u1u2_saved_orig = ATOMIC_INIT(-1);
+
+static int __kprobes usb_gadget_set_state_pre_handler(struct kprobe *p,
+						      struct pt_regs *regs)
+{
+	struct xring_usb *xr_usb = container_of(p, struct xring_usb, u1u2_kp);
+	struct usb_gadget *gadget = (struct usb_gadget *)regs->regs[0];
+	enum usb_device_state state = (enum usb_device_state)regs->regs[1];
+	struct platform_device *dwc3_pdev;
+	struct device *parent;
+	struct dwc3 *dwc;
+	int orig_bits;
+	bool orig_dis_u1;
+	bool orig_dis_u2;
+
+	if (!gadget || !gadget->dev.parent)
+		return 0;
+
+	parent = gadget->dev.parent;
+	dwc3_pdev = READ_ONCE(xr_usb->dwc3);
+	if (dwc3_pdev) {
+		if (parent != &dwc3_pdev->dev)
+			return 0;
+	} else if (parent->parent != xr_usb->dev) {
+		return 0;
+	}
+
+	dwc = dev_get_drvdata(parent);
+	if (!dwc) {
+		pr_err("gadget plat data is null\n");
+		return 0;
+	}
+
+	orig_bits = atomic_read_acquire(&u1u2_saved_orig);
+	if (orig_bits < 0) {
+		int init_bits = (dwc->dis_u1_entry_quirk ? 1 : 0) |
+				(dwc->dis_u2_entry_quirk ? 2 : 0);
+		int prev = atomic_cmpxchg_release(&u1u2_saved_orig, -1, init_bits);
+
+		orig_bits = (prev < 0) ? init_bits : prev;
+	}
+	orig_dis_u1 = !!(orig_bits & 1);
+	orig_dis_u2 = !!(orig_bits & 2);
+
+	if (!xr_usb->en_u1u2_at_5g)
+		return 0;
+
+	if (state == USB_STATE_CONFIGURED && gadget->speed == USB_SPEED_SUPER) {
+		if (dwc->dis_u1_entry_quirk) {
+			pr_info("overlay dis u1 u2 quirk\n");
+			dwc->dis_u1_entry_quirk = 0;
+		}
+		if (dwc->dis_u2_entry_quirk)
+			dwc->dis_u2_entry_quirk = 0;
+	} else if (state < USB_STATE_CONFIGURED || gadget->speed != USB_SPEED_SUPER) {
+		if (dwc->dis_u1_entry_quirk != orig_dis_u1)
+			pr_info("restore dis u1 u2 quirk\n");
+		dwc->dis_u1_entry_quirk = orig_dis_u1;
+		dwc->dis_u2_entry_quirk = orig_dis_u2;
+	}
+
+	return 0;
+}
+
+static int xr_usb_register_kprobes(struct xring_usb *xr_usb)
+{
+	int ret;
+
+	if (!xr_usb->en_u1u2_at_5g)
+		return 0;
+
+	xr_usb->u1u2_kp.symbol_name = "usb_gadget_set_state";
+	xr_usb->u1u2_kp.pre_handler = usb_gadget_set_state_pre_handler;
+	xr_usb->u1u2_kp.post_handler = NULL;
+	ret = register_kprobe(&xr_usb->u1u2_kp);
+	if (ret < 0) {
+		pr_err("register_kprobe %s failed, returned %d\n",
+		       xr_usb->u1u2_kp.symbol_name, ret);
+		return ret;
+	}
+	xr_usb->kprobe_registered = true;
+	return 0;
+}
+
+static void xr_usb_unregister_kprobes(struct xring_usb *xr_usb)
+{
+	if (xr_usb->kprobe_registered) {
+		unregister_kprobe(&xr_usb->u1u2_kp);
+		xr_usb->kprobe_registered = false;
+		atomic_set(&u1u2_saved_orig, -1);
+	}
+}
+#else
+static int xr_usb_register_kprobes(struct xring_usb *xr_usb) { return 0; }
+static void xr_usb_unregister_kprobes(struct xring_usb *xr_usb) {}
+#endif
+
 static void xr_usb_sysfs_exit(struct device *dev)
 {
 	int i;
@@ -1740,8 +2057,8 @@ static int xr_usb_probe(struct platform_device *pdev)
 
 	xr_usb_get_properties(xr_usb);
 
-	xr_usb->sys_reset =
-		devm_reset_control_get_shared(dev, "usbsys_apb_reset");
+	xr_usb->sys_reset = devm_reset_control_get_shared(
+		dev, xr_usb->is_usb2_only ? "usb2sys_apb_reset" : "usbsys_apb_reset");
 	if (IS_ERR(xr_usb->sys_reset)) {
 		dev_err(dev, "get sysreset failed\n");
 		ret = PTR_ERR(xr_usb->sys_reset);
@@ -1807,10 +2124,29 @@ static int xr_usb_probe(struct platform_device *pdev)
 
 	xr_usb->usb3_phy = xr_usb_devm_combophy_get(dev, "usb3-phy");
 	if (IS_ERR(xr_usb->usb3_phy)) {
-		dev_err(dev, "no usb3 phy configured\n");
-		ret = PTR_ERR(xr_usb->usb3_phy);
-		goto err_pm_allow;
+		if (PTR_ERR(xr_usb->usb3_phy) == -ENODEV) {
+			xr_usb->usb3_phy = NULL;
+		} else {
+			dev_err(dev, "no usb3 phy configured\n");
+			ret = PTR_ERR(xr_usb->usb3_phy);
+			goto err_pm_allow;
+		}
 	}
+
+	xr_usb->dp_phy = xr_usb_devm_combophy_get(dev, "dp-phy");
+	if (IS_ERR(xr_usb->dp_phy)) {
+		if (PTR_ERR(xr_usb->dp_phy) == -ENODEV) {
+			xr_usb->dp_phy = NULL;
+		} else {
+			dev_err(dev, "no dp phy configured\n");
+			ret = PTR_ERR(xr_usb->dp_phy);
+			goto err_pm_allow;
+		}
+	}
+
+	mutex_init(&xr_usb->combophy_mutex);
+	xr_usb->vote_ops = NULL;
+	atomic_set(&xr_usb->vote_status, 0);
 
 	ret = xr_usb_plat_probe(plat_data, xr_usb);
 	if (ret) {
@@ -1820,10 +2156,16 @@ static int xr_usb_probe(struct platform_device *pdev)
 
 	xr_usb_update_eye_from_property(xr_usb);
 
+	ret = xr_usb_register_kprobes(xr_usb);
+	if (ret) {
+		dev_err(dev, "register kprobes failed\n");
+		goto err_plat_remove;
+	}
+
 	ret = xr_usb_debugfs_init(xr_usb);
 	if (ret < 0) {
 		dev_err(dev, "debugfs init failed\n");
-		goto err_plat_remove;
+		goto err_unregister_kprobes;
 	}
 
 	ret = xr_usb_sysfs_init(dev);
@@ -1866,6 +2208,8 @@ err_remove_sysfs:
 	xr_usb_sysfs_exit(xr_usb->dev);
 err_remove_debugfs:
 	xr_usb_debugfs_exit(&xr_usb->debugfs_root);
+err_unregister_kprobes:
+	xr_usb_unregister_kprobes(xr_usb);
 err_plat_remove:
 	xr_usb_plat_remove(plat_data, xr_usb);
 err_pm_allow:
@@ -1890,6 +2234,7 @@ static void xr_usb_teardown(struct xring_usb *xr_usb)
 	unregister_pm_notifier(&xr_usb->pm_notify);
 
 	xr_usb_debugfs_exit(&xr_usb->debugfs_root);
+	xr_usb_unregister_kprobes(xr_usb);
 	spin_lock(&xr_usb->lock);
 	xr_usb->removing = true;
 	spin_unlock(&xr_usb->lock);
@@ -1950,8 +2295,19 @@ static int xr_usb_suspend(struct device *dev)
 	dev_info(dev, "suspend in state:%s\n",
 		 xr_usb_state_to_name(xr_usb->usb_state));
 
-	if (xr_usb->usb_state == USB_STATE_ADSP_HOST)
+	if (xr_usb->usb_state == USB_STATE_ADSP_HOST) {
+		if (xr_usb->usb_adsp_ops && xr_usb->usb_adsp_ops->xhci_suspend) {
+			ret = xr_usb->usb_adsp_ops->xhci_suspend(
+				xr_usb->usb_adsp_ops->context);
+			if (ret) {
+				dev_err(dev, "xr_usb_adsp_xhci_suspend fail\n");
+				return ret;
+			}
+		}
+		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb,
+				     USB_INTR_ADSP_SUSPEND);
 		return 0;
+	}
 
 	ret = xr_usb_exit_standby(xr_usb);
 	if (ret)
@@ -1976,8 +2332,19 @@ static int xr_usb_resume(struct device *dev)
 	dev_info(dev, "resume in state:%s\n",
 		 xr_usb_state_to_name(xr_usb->usb_state));
 
-	if (xr_usb->usb_state == USB_STATE_ADSP_HOST)
+	if (xr_usb->usb_state == USB_STATE_ADSP_HOST) {
+		xr_usb_plat_mask_irq(xr_usb->plat, xr_usb,
+				     USB_INTR_ADSP_RESUME);
+		if (xr_usb->usb_adsp_ops && xr_usb->usb_adsp_ops->xhci_resume) {
+			ret = xr_usb->usb_adsp_ops->xhci_resume(
+				xr_usb->usb_adsp_ops->context);
+			if (ret) {
+				dev_err(dev, "xr_usb_adsp_xhci_resume fail\n");
+				return ret;
+			}
+		}
 		return 0;
+	}
 
 	ret = xr_usb_plat_resume(xr_usb->plat, xr_usb);
 	if (ret)

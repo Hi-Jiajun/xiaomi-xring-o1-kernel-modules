@@ -18,6 +18,7 @@
  */
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
 #include <mca/platform/platform_buckchg_class.h>
 
 struct platform_class_buckchg_data {
@@ -28,6 +29,17 @@ struct platform_class_buckchg_data {
 #define platform_class_buckchg_invalid_ops(data, name) (!data || !(data->ops) || !(data->ops->name))
 
 static struct platform_class_buckchg_data platform_buckchg_ops_data[MAX_BUCK_CHARGER];
+/*
+ * Serializes ops register/unregister with set_typec_orientation_ready() updates
+ * and cached state replay so stale true can never overwrite a newer false and
+ * callbacks can never run after unregister. Providers of
+ * ops->set_typec_orientation_ready must be non-sleeping (single atomic write).
+ */
+static DEFINE_SPINLOCK(g_typec_ready_lock);
+static bool g_typec_ready_valid[MAX_BUCK_CHARGER];
+static bool g_typec_ready_state[MAX_BUCK_CHARGER];
+static u64 g_typec_ready_seq[MAX_BUCK_CHARGER];
+static u64 g_typec_ready_applied_seq[MAX_BUCK_CHARGER];
 
 static struct platform_class_buckchg_data *platform_class_buckchg_get_ops_data(unsigned int role)
 {
@@ -45,20 +57,33 @@ EXPORT_SYMBOL(platform_class_buckchg_is_init_ok);
 
 int platform_class_buckchg_ops_register(unsigned int role, void *data, struct platform_class_buckchg_ops *ops)
 {
+	unsigned long flags;
+
 	if (role >= MAX_BUCK_CHARGER)
 		return -1;
 	if (!ops && !data) {
+		spin_lock_irqsave(&g_typec_ready_lock, flags);
 		WRITE_ONCE(platform_buckchg_ops_data[role].ops, NULL);
 		smp_wmb();
 		WRITE_ONCE(platform_buckchg_ops_data[role].data, NULL);
+		g_typec_ready_applied_seq[role] = 0;
+		spin_unlock_irqrestore(&g_typec_ready_lock, flags);
 		return 0;
 	}
 	if (!ops)
 		return -1;
 
+	spin_lock_irqsave(&g_typec_ready_lock, flags);
 	WRITE_ONCE(platform_buckchg_ops_data[role].data, data);
 	smp_wmb();
 	WRITE_ONCE(platform_buckchg_ops_data[role].ops, ops);
+	g_typec_ready_applied_seq[role] = 0;
+	if (ops->set_typec_orientation_ready && g_typec_ready_valid[role] &&
+	    g_typec_ready_applied_seq[role] != g_typec_ready_seq[role]) {
+		g_typec_ready_applied_seq[role] = g_typec_ready_seq[role];
+		(void)ops->set_typec_orientation_ready(data, g_typec_ready_state[role]);
+	}
+	spin_unlock_irqrestore(&g_typec_ready_lock, flags);
 
 	return 0;
 }
@@ -226,8 +251,10 @@ int platform_class_buckchg_ops_get_bus_tsns(unsigned int role, int *sns)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!sns)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_tsns))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_bus_tsns(temp_data->data, sns);
 }
@@ -237,8 +264,10 @@ int platform_class_buckchg_ops_get_batt_tsns(unsigned int role, int *sns)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!sns)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_tsns))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_batt_tsns(temp_data->data, sns);
 }
@@ -248,8 +277,10 @@ int platform_class_buckchg_ops_get_die_temp(unsigned int role, int *temp)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!temp)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_die_temp))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_die_temp(temp_data->data, temp);
 }
@@ -963,6 +994,33 @@ int platform_class_buckchg_ops_set_eu_model(unsigned int role, bool en)
 
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_eu_model);
+
+int platform_class_buckchg_set_typec_orientation_ready(unsigned int role, bool ready)
+{
+	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
+	struct platform_class_buckchg_ops *ops;
+	void *data;
+	unsigned long flags;
+	int ret = -1;
+
+	if (!temp_data)
+		return -1;
+
+	spin_lock_irqsave(&g_typec_ready_lock, flags);
+	g_typec_ready_valid[role] = true;
+	g_typec_ready_state[role] = ready;
+	g_typec_ready_seq[role]++;
+	ops = temp_data->ops;
+	data = temp_data->data;
+	if (ops && ops->set_typec_orientation_ready) {
+		g_typec_ready_applied_seq[role] = g_typec_ready_seq[role];
+		ret = ops->set_typec_orientation_ready(data, ready);
+	}
+	spin_unlock_irqrestore(&g_typec_ready_lock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL(platform_class_buckchg_set_typec_orientation_ready);
 
 static struct platform_driver platform_class_buckchg_driver = {
 	.driver	= {

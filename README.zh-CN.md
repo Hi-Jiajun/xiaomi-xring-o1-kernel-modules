@@ -67,5 +67,6 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 ## 5. 开源许可证与合规
 
 - **开源协议**：`GPL-2.0-only`（全文见 [`LICENSE`](LICENSE)）。
+- **第三方上游溯源与合规台账**：全部 MiCode 官方公开上游驱动头文件与嵌入式数组头文件的逐字节溯源、许可依据及排除清单见 [`THIRD_PARTY_PROVENANCE.zh-CN.md`](THIRD_PARTY_PROVENANCE.zh-CN.md)（英文版 [`THIRD_PARTY_PROVENANCE.md`](THIRD_PARTY_PROVENANCE.md) 与 [`sibling-recovered/MANIFEST.json`](sibling-recovered/MANIFEST.json)）。
 - **DCO 1.1 签名**：所有提交必须包含 `Signed-off-by:` 签署行（详见 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)）。
 - **非官方声明**：本项目为独立开源工程，与小米科技及各芯片厂商无隶属或背书关系，文中硬件型号与芯片代号仅用于兼容说明。

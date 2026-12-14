@@ -10,10 +10,11 @@
 #define __LINUX_XRING_LZ4P_DECOMPRESS_H
 
 #include <linux/types.h>
-#include <asm/simd.h>
 
 #define LZ4_FAST_MARGIN                (128)
 
+#ifdef CONFIG_XRING_ZRAM_LZ4P_NEON_ASM
+#include <asm/simd.h>
 #include <asm/neon.h>
 #include <asm/cputype.h>
 
@@ -21,6 +22,12 @@ static inline int lz4_decompress_accel_enable(void)
 {
 	return may_use_simd();
 }
+#else
+static inline int lz4_decompress_accel_enable(void)
+{
+	return 0;
+}
+#endif
 
 int LZ4P_decompress_safe(const char *source, char *dest,
 	int compressedSize, int maxDecompressedSize, void *ctx);

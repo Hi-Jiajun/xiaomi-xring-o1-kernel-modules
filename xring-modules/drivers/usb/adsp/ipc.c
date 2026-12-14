@@ -59,8 +59,10 @@ static int usb_adsp_handle_start(struct xring_usb_adsp *usb_adsp,
 static int usb_adsp_handle_first_hid_in(struct xring_usb_adsp *usb_adsp,
 				 struct xr_usb_adsp_msg *msg)
 {
-	if (msg->header.len != sizeof(msg->header) + sizeof(msg->hid_in_data))
+	if (msg->header.len != sizeof(msg->header) + sizeof(msg->hid_in_data)) {
 		pr_err("len in first hid in message is invalid\n");
+		return -EINVAL;
+	}
 
 	return xr_usb_adsp_first_hid_in(usb_adsp, msg->hid_in_data.ep_index,
 					msg->hid_in_data.actual_len,
@@ -153,6 +155,7 @@ static void xr_usb_adsp_handle_msg(struct work_struct *work)
 
 	while (kfifo_out_spinlocked(&adsp_ipc->msg_event_fifo, &msg, 1,
 				    &adsp_ipc->event_lock)) {
+		ret = -EINVAL;
 		if (msg.header.id >=
 		    ARRAY_SIZE(xr_usb_adsp_msg_handler_table)) {
 			pr_err("invalid msg id %u\n", msg.header.id);
@@ -198,7 +201,7 @@ static void xr_usb_adsp_ipc_recv(void *msg, int len, void *priv)
 		return;
 	}
 
-	if (!queue_work(system_percpu_wq, &adsp_ipc->msg_event_work))
+	if (!queue_work(system_wq, &adsp_ipc->msg_event_work))
 		pr_info("message work busy\n");
 }
 
@@ -376,7 +379,7 @@ void xr_usb_adsp_ipc_resume(struct xr_usb_adsp_ipc *ipc)
 {
 	spin_lock(&ipc->event_lock);
 	if (!kfifo_is_empty(&ipc->msg_event_fifo))
-		if (!queue_work(system_percpu_wq, &ipc->msg_event_work))
+		if (!queue_work(system_wq, &ipc->msg_event_work))
 			pr_info("message work busy\n");
 	spin_unlock(&ipc->event_lock);
 }
@@ -393,8 +396,6 @@ struct xr_usb_adsp_ipc *xr_usb_adsp_ipc_create(struct device *dev,
 	if (!adsp_ipc)
 		return ERR_PTR(-ENOMEM);
 
-	xr_usb_adsp_ipc_recv_register(adsp_ipc);
-
 	spin_lock_init(&adsp_ipc->event_lock);
 	INIT_WORK(&adsp_ipc->msg_event_work, xr_usb_adsp_handle_msg);
 	INIT_KFIFO(adsp_ipc->msg_event_fifo);
@@ -405,6 +406,8 @@ struct xr_usb_adsp_ipc *xr_usb_adsp_ipc_create(struct device *dev,
 	for (i = 0; i < XR_USB_ADSP_AP_MSG_ID_MAX; i++)
 		init_completion(&adsp_ipc->ipcs_wait[i].comp);
 
+	xr_usb_adsp_ipc_recv_register(adsp_ipc);
+
 	return adsp_ipc;
 }
 
@@ -414,7 +417,7 @@ void xr_usb_adsp_ipc_destroy(struct device *dev,
 	if (!adsp_ipc)
 		return;
 
-	cancel_work_sync(&adsp_ipc->msg_event_work);
 	xr_usb_adsp_ipc_recv_unregister();
+	cancel_work_sync(&adsp_ipc->msg_event_work);
 	devm_kfree(dev, adsp_ipc);
 }

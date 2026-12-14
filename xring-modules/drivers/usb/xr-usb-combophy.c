@@ -938,6 +938,9 @@ static int combophy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct xr_usb_combophy *data_combophy = phy_get_drvdata(phy);
 
+	if (!data_combophy)
+		return -EINVAL;
+
 	dev_info(&phy->dev, "enter\n");
 	data_combophy->mode = mode;
 	data_combophy->submode.data = (unsigned int)submode;
@@ -1047,6 +1050,8 @@ static int xr_usb_combophy_probe(struct platform_device *pdev)
 	priv->combophy.param_form = combophy_param_form;
 	priv->combophy.toggle_mode = phy_toggle_mode;
 	priv->combophy.lpcheck = phy_state_lpcheck;
+	priv->combophy.init_for_dp = NULL;
+	priv->combophy.exit_for_dp = NULL;
 	priv->combophy.mode = PHY_MODE_INVALID;
 	priv->combophy.submode.data = 0;
 

@@ -441,17 +441,26 @@ static int kdump_register_cma_region(struct kd_header *header)
 		region < (memblock->memory.regions + memblock->memory.cnt);
 		region++) {
 		if (!memblock_is_nomap(region)) {
-			for (addr = region->base;
-				addr < region->base + region->size;
-				addr += PAGE_SIZE) {
-				page = pfn_to_page(addr >> PAGE_SHIFT);
-				if (!is_migrate_cma_page(page))
-					continue;
-				ret = mem_add_region(&g_cma_region, addr, PAGE_SIZE);
-				if (ret < 0) {
-					pr_err("failed to add cma ram page on mem_add_region\n");
-					return ret;
+			phys_addr_t reg_end = region->base + region->size;
+			phys_addr_t pb_size = (phys_addr_t)pageblock_nr_pages << PAGE_SHIFT;
+
+			for (addr = region->base; addr < reg_end; ) {
+				unsigned long pfn = addr >> PAGE_SHIFT;
+				phys_addr_t next_pb = ALIGN_DOWN(addr, pb_size) + pb_size;
+				phys_addr_t chunk_end = (next_pb < reg_end && next_pb > addr) ? next_pb : reg_end;
+				phys_addr_t chunk_size = chunk_end - addr;
+
+				if (pfn_valid(pfn)) {
+					page = pfn_to_page(pfn);
+					if (is_migrate_cma_page(page)) {
+						ret = mem_add_region(&g_cma_region, addr, chunk_size);
+						if (ret < 0) {
+							pr_err("failed to add cma ram page on mem_add_region\n");
+							return ret;
+						}
+					}
 				}
+				addr = chunk_end;
 			}
 		}
 	}

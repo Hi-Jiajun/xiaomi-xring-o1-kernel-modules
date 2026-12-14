@@ -21,8 +21,7 @@ ccflags-y += -DHANTROAXIFE_SUPPORT \
 	-Wno-incompatible-pointer-types-discards-qualifiers \
 	-Wno-unused-variable \
 	-Wno-unused-function \
-	-Wno-missing-prototypes \
-	-fsigned-char
+	-Wno-missing-prototypes
 
 #enable this for use continious physical address. if want to enable this feature, need open it in drivers/vdec/Kbuild and vpu/common/dmabuf/Android.bp
 #ccflags-y += -DBYPASS_SMMU_TEST

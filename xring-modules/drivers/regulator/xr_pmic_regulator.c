@@ -20,7 +20,18 @@
 #include "xr_regulator_internal.h"
 #include "regulator/internal.h"
 
-#define XR_SPMI_READ(hdl, addr, pdata)  regmap_read(hdl, addr, (unsigned int *)pdata)
+static inline int xr_spmi_read_u8(struct regmap *hdl, unsigned int addr, u8 *pdata)
+{
+	unsigned int val = 0;
+	int ret;
+
+	ret = regmap_read(hdl, addr, &val);
+	if (!ret && pdata)
+		*pdata = (u8)val;
+	return ret;
+}
+
+#define XR_SPMI_READ(hdl, addr, pdata)  xr_spmi_read_u8(hdl, addr, pdata)
 #define XR_SPMI_WRITE(hdl, addr, data)  regmap_write(hdl, addr, data)
 #define XR_SPMI_UDELAY(delay_us)        udelay(delay_us)
 
@@ -59,7 +70,7 @@ static int of_regulator_properties(struct xring_regulator_pmic *xpr,
 
 	if (xpr->step_uV == 0) {
 		dev_err(dev, "%s: step-uV invalid\n", xpr->rdesc.name);
-		return ret;
+		return -EINVAL;
 	}
 
 	// this param is optional, do not return error if not exist
@@ -589,8 +600,10 @@ static int xring_regulator_pmic_probe(struct platform_device *pdev)
 	xpr->rdesc.n_voltages = xpr->rdesc.n_voltages / xpr->step_uV + 1;
 
 	volt_table = devm_kzalloc(dev, sizeof(unsigned int) * xpr->rdesc.n_voltages, GFP_KERNEL);
-	if (!volt_table)
-		return -ENOMEM;
+	if (!volt_table) {
+		ret = -ENOMEM;
+		goto xring_regulator_pmic_probe_end;
+	}
 
 	for (index = 0; index < xpr->rdesc.n_voltages; index++)
 		volt_table[index] = xpr->min_uV + xpr->step_uV * index;
@@ -601,6 +614,7 @@ static int xring_regulator_pmic_probe(struct platform_device *pdev)
 	config.init_data = initdata;
 	config.driver_data = &xpr->regulator_mng;
 	config.of_node = pdev->dev.of_node;
+	config.regmap = regmap;
 	xpr->np = np;
 
 	/* register regulator */

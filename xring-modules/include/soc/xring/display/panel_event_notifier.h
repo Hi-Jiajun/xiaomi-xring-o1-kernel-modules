@@ -115,10 +115,16 @@ void *xring_panel_event_notifier_register_with_type(
 		xring_panel_event_handler handler,
 		void *priv);
 
+enum xring_dsi_panel_id {
+	DSI_PANEL_ID_PRIMARY = 0,
+	DSI_PANEL_ID_SECONDARY,
+	DSI_PANEL_ID_MAX,
+};
+
 void *xring_dsi_panel_event_notifier_register_with_id(
 		enum xring_panel_event_tag tag,
 		enum xring_panel_event_client client,
-		u32 display_id,
+		enum xring_dsi_panel_id dsi_panel_id,
 		xring_panel_event_handler handler,
 		void *priv);
 

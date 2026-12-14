@@ -29,7 +29,7 @@ struct prior_affinity_info {
 /*
  * set_prior_affinity() - set or cancel the prior affinity of a task
  */
-int set_prior_affinity(void __user *uarg)
+static int set_prior_affinity(void __user *uarg)
 {
 	struct prior_affinity_info input;
 	struct task_struct *p = NULL;
@@ -54,7 +54,7 @@ int set_prior_affinity(void __user *uarg)
 	get_task_struct(p);
 	rcu_read_unlock();
 
-	wts = (struct walt_task_struct *)(p->android_vendor_data1);
+	wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 
 	if (!p->user_cpus_ptr) {
@@ -134,7 +134,7 @@ static void android_rvh_sched_setaffinity(
 	void *unused, struct task_struct *p, const struct cpumask *in_mask, int *retval)
 {
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *)(p->android_vendor_data1);
+		(struct walt_task_struct *)xr_task_vendor_data(p);
 
 	trace_setaffinity_show(current, p, in_mask, *retval, &wts->prior_mask);
 }
@@ -149,7 +149,7 @@ static void android_rvh_set_cpus_allowed_ptr(
 	void *unused, struct task_struct *p, struct affinity_context *ctx, bool *skip_user_ptr)
 {
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *)(p->android_vendor_data1);
+		(struct walt_task_struct *)xr_task_vendor_data(p);
 
 	if (!cpumask_empty(&wts->prior_mask))
 		*skip_user_ptr = true;
@@ -167,7 +167,7 @@ static void android_rvh_set_cpus_allowed_comm(
 	void *unused, struct task_struct *p, const struct cpumask *new_mask)
 {
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *)(p->android_vendor_data1);
+		(struct walt_task_struct *)xr_task_vendor_data(p);
 
 	trace_setaffinity_show(current, p, new_mask, ALLOWED_COMM_TAG,
 			&wts->prior_mask);

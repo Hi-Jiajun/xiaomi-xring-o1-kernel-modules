@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(src) -I$(src)/../../include
+ccflags-y += -Werror=missing-prototypes -Werror=strict-prototypes
+
+cpnv-y := cpnv_driver.o cpnv_parse.o
+obj-$(CONFIG_XRING_CPNV) += cpnv.o

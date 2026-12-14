@@ -167,7 +167,7 @@ static void madera_extcon_notify_event(int which, bool attached)
 	blocking_notifier_call_chain(&acore_notifier, 1, &data);
 }
 
-int get_type_c_hph_direction(void)
+static int get_type_c_hph_direction(void)
 {
 	u32 jack_status;
 
@@ -177,7 +177,7 @@ int get_type_c_hph_direction(void)
 	return jack_status;
 }
 
-void set_uart_pinctl(int active)
+static void set_uart_pinctl(int active)
 {
 	int rc;
 
@@ -238,7 +238,7 @@ enum SWITCH_STATUS {
 	SWITCH_STATUS_MAX
 };
 
-enum SWITCH_STATUS audio_sw_get_switch_mode(void)
+static enum SWITCH_STATUS audio_sw_get_switch_mode(void)
 {
 	uint val = 0;
 	enum SWITCH_STATUS state = SWITCH_STATUS_INVALID;
@@ -863,7 +863,7 @@ static void delay_init_handler(struct timer_list *t)
 		pr_info("%s, queue work success: %d!\n", __func__, ret);
 }
 
-int audio_sw_switch_mode(enum SWITCH_STATUS val)
+static int audio_sw_switch_mode(enum SWITCH_STATUS val)
 {
 	if (val == SWITCH_STATUS_HEADSET_MODE) {
 		pr_info("%s:switch to headset", __func__);
@@ -881,7 +881,7 @@ int audio_sw_switch_mode(enum SWITCH_STATUS val)
 	return 0;
 }
 
-int mca_set_lpd_enable(bool en)
+static int mca_set_lpd_enable(bool en)
 {
 	int ret = 0;
 	u32 lpd_enable;
@@ -898,7 +898,7 @@ int mca_set_lpd_enable(bool en)
 	return ret;
 }
 
-int mca_get_lpd_enable(int *lpd_en_status)
+static int mca_get_lpd_enable(int *lpd_en_status)
 {
 	int ret = 0;
 	u32 lpd_en_reg;
@@ -913,7 +913,7 @@ int mca_get_lpd_enable(int *lpd_en_status)
 	return ret;
 }
 
-int mca_get_lpd_trigger_status(int *lpd_tirgger_status)
+static int mca_get_lpd_trigger_status(int *lpd_tirgger_status)
 {
 	int ret = 0;
 	u32 lpd_trigger_reg;
@@ -929,7 +929,7 @@ int mca_get_lpd_trigger_status(int *lpd_tirgger_status)
 	return ret;
 }
 
-int mca_check_lpd_ovp(void)
+static int mca_check_lpd_ovp(void)
 {
 	int ret = 0;
 	u32 lpd_ovp_flg;
@@ -945,6 +945,9 @@ int mca_check_lpd_ovp(void)
 int mca_lpd_get_reg(enum lpd_attr_list LPD, int *reg)
 {
 	int ret = 0;
+
+	if (!globol_priv_data || !reg)
+		return -ENODEV;
 
 	switch (LPD) {
 	case LPD_PROP_SBU1:
@@ -983,7 +986,7 @@ int mca_lpd_get_reg(enum lpd_attr_list LPD, int *reg)
 }
 EXPORT_SYMBOL(mca_lpd_get_reg);
 
-int mca_get_pin_val(void)
+static int mca_get_pin_val(void)
 {
 	int ret = 0;
 	u32 sbu1_reg;
@@ -1024,7 +1027,7 @@ int mca_get_pin_val(void)
 	return ret;
 }
 
-int mca_lpd_init_reg(struct fsa4480_priv *fsa_priv)
+static int mca_lpd_init_reg(struct fsa4480_priv *fsa_priv)
 {
 	int ret = 0;
 
@@ -1066,7 +1069,7 @@ static int mca_get_lpd_event_cb(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
-irqreturn_t fsa4480_irq_handler(int irq, void *dev_id)
+static irqreturn_t fsa4480_irq_handler(int irq, void *dev_id)
 {
 	int int_status_reg_18;
 	int lpd_status;
@@ -1093,7 +1096,8 @@ static int mca_init_gpio_irq(struct fsa4480_priv *fsa_priv)
 		return -EINVAL;
 	}
 
-	ret = devm_gpio_request(fsa_priv->dev, fsa_priv->gpio_irq, dev_name(fsa_priv->dev));
+	ret = devm_gpio_request_one(fsa_priv->dev, fsa_priv->gpio_irq,
+				    GPIOF_IN, dev_name(fsa_priv->dev));
 	if (ret < 0) {
 		mca_log_err("%s:lpd request gpio failed\n", __func__);
 		return ret;
@@ -1281,8 +1285,8 @@ static int fsa4480_probe(struct i2c_client *i2c)
 	struct device *dev = &i2c->dev;
 	struct device_node *node = dev->of_node;
 	struct fsa4480_priv *fsa_priv;
-	u32 lpd_use;
-	u32 uart_mode;
+	u32 lpd_use = 0;
+	u32 uart_mode = 0;
 	int rc = 0;
 	int ret = 0;
 
@@ -1426,7 +1430,14 @@ static void fsa4480_remove(struct i2c_client *i2c)
 	if (!fsa_priv)
 		return;
 
-	globol_priv_data = NULL;
+	timer_shutdown_sync(&sw_enable_timer);
+	timer_shutdown_sync(&delay_init_timer);
+	cancel_work_sync(&fsa_priv->delay_init_work);
+	if (fsa_priv->support_lpd) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT, &fsa_priv->lpd_nb);
+		cancel_delayed_work_sync(&fsa_priv->lpd_irq_work);
+	}
+	WRITE_ONCE(globol_priv_data, NULL);
 	audio_switch_debugfs_destroy(fsa_priv);
 	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 

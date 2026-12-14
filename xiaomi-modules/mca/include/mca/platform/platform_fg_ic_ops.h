@@ -252,4 +252,16 @@ int platform_fg_ops_get_chg_fet_status(unsigned int ic_role);
 void platform_fg_ops_get_ui_soh(unsigned int ic_role, int *ui_soh);
 unsigned long platform_fg_ops_get_calc_rvalue(unsigned int ic_role);
 
+struct fuelguage_ic_strict_ops {
+	int (*fg_ic_get_volt_strict)(void *data, int *volt);
+	int (*fg_ic_get_temp_strict)(void *data, int *temp);
+	int (*fg_ic_get_fastcharge_strict)(void *data, int *ffc);
+};
+
+int platform_fg_ic_strict_ops_register(unsigned int ic_role, void *data,
+	const struct fuelguage_ic_strict_ops *ops);
+int platform_fg_ops_get_volt_strict(unsigned int ic_role, int *volt);
+int platform_fg_ops_get_temp_strict(unsigned int ic_role, int *temp);
+int platform_fg_ops_get_fastcharge_strict(unsigned int ic_role, int *ffc);
+
 #endif /* _MCA_PLATFORM_FG_IC_OPS_H_ */

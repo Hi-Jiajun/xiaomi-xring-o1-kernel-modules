@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Dual BSD/GPL
+# Cleanroom implementation of xring_audio_hw_soc.ko for XRING O1 (dijun)
+
+ccflags-y += -I$(src) -Werror=missing-prototypes
+
+xring_audio_hw_soc-y := \
+	xr_audio_log.o \
+	xr_audif_hal.o \
+	xr_audif_core.o \
+	xr_i2s_drv.o \
+	xr_aud_regulator.o \
+	xr_audio_hw_soc_main.o
+
+CONFIG_XRING_AUDIO_HW_SOC ?= m
+obj-$(CONFIG_XRING_AUDIO_HW_SOC) += xring_audio_hw_soc.o

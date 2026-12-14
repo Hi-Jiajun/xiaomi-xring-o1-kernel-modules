@@ -400,24 +400,33 @@ static void o1_plat_sys_exit(struct xring_usb *xr_usb)
 	plat_sys_exit(xr_usb);
 }
 
-static void o1_plat_mask_irq(struct xring_usb *xr_usb, enum usb_intr_target tgt, bool on)
+static void o1_plat_mask_irq(struct xring_usb *xr_usb, enum usb_intr_mode mode)
 {
 	struct xring_usb_o1 *usb_o1 = xr_usb_to_o1(xr_usb);
 	unsigned int reg;
-	unsigned int mask;
-
-	if (tgt == USB_INTR_AP)
-		mask = USB_INTR_MASK_INTR_USB_ACPU_MASK_MASK;
-	else if (tgt == USB_INTR_ADSP)
-		mask = USB_INTR_MASK_INTR_USB_ADSP_MASK_MASK;
-	else
-		return;
 
 	reg = readl(usb_o1->usbsctrl + USB_INTR_MASK);
-	if (on)
-		reg |= mask;
-	else
-		reg &= ~mask;
+	switch (mode) {
+	case USB_INTR_MASK_ALL:
+		reg |= USB_INTR_MASK_INTR_USB_ACPU_MASK_MASK |
+		       USB_INTR_MASK_INTR_USB_ADSP_MASK_MASK;
+		break;
+	case USB_INTR_AP_ONLY:
+	case USB_INTR_ADSP_CLOSE:
+		reg &= ~USB_INTR_MASK_INTR_USB_ACPU_MASK_MASK;
+		reg |= USB_INTR_MASK_INTR_USB_ADSP_MASK_MASK;
+		break;
+	case USB_INTR_ADSP_OPEN:
+		reg &= ~USB_INTR_MASK_INTR_USB_ADSP_MASK_MASK;
+		reg |= USB_INTR_MASK_INTR_USB_ACPU_MASK_MASK;
+		break;
+	case USB_INTR_ADSP_SUSPEND:
+	case USB_INTR_ADSP_RESUME:
+		break;
+	default:
+		dev_err(xr_usb->dev, "invalid irq to mask:%d\n", mode);
+		break;
+	}
 
 	writel(reg, usb_o1->usbsctrl + USB_INTR_MASK);
 }
@@ -674,6 +683,29 @@ static int o1_plat_clk_enable_deassert(struct xring_usb *xr_usb)
 	return 0;
 }
 
+static int o1_plat_clk_disable_assert(struct xring_usb *xr_usb)
+{
+	int ret;
+
+	if (!xr_usb || !xr_usb->clks || !xr_usb->sys_reset) {
+		if (xr_usb && xr_usb->dev)
+			dev_err(xr_usb->dev, "clks or sys_reset is NULL\n");
+		return -EINVAL;
+	}
+
+	clk_bulk_disable_unprepare(xr_usb->num_clks, xr_usb->clks);
+	ret = reset_control_assert(xr_usb->sys_reset);
+	if (ret)
+		dev_err(xr_usb->dev, "failed to assert resets\n");
+
+	return ret;
+}
+
+static bool o1_plat_adsp_close_restart(void)
+{
+	return true;
+}
+
 static void o1_plat_usb_flowctrl_qos_cfg(bool enable)
 {
 	xring_flowctrl_usb_qos_cfg(enable);
@@ -696,6 +728,9 @@ struct xring_usb_plat g_xr_usb_o1_plat = {
 	.exit_standby = o1_plat_exit_standby,
 	.usb3_enter_standby = o1_plat_usb3_enter_standby,
 	.usb3_exit_standby = o1_plat_usb3_exit_standby,
-	.clk_enable_deassert = o1_plat_clk_enable_deassert,
+	.adsp_close_restart = o1_plat_adsp_close_restart,
 	.flowctrl_qos_cfg = o1_plat_usb_flowctrl_qos_cfg,
+	.enter_mem_sdds = NULL,
+	.clk_enable_deassert = o1_plat_clk_enable_deassert,
+	.clk_disable_assert = o1_plat_clk_disable_assert,
 };

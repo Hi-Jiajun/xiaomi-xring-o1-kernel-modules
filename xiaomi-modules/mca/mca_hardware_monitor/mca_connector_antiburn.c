@@ -37,6 +37,7 @@
 #include <linux/debugfs.h>
 #include <mca/common/mca_sysfs.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <mca/platform/platform_buckchg_class.h>
 #include <mca/common/mca_hwid.h>
 #include <mca/protocol/protocol_class.h>
@@ -136,75 +137,121 @@ static void connector_ntc_alarm_uevent(int ntc_alarm)
 
 static int connector_antiburn_get_temp_increase_rate(struct connector_antiburn *conn)
 {
-	static ktime_t last_time;
-	static int last_connector_temp[CONNECTOR_PROP_TEMP_MAX];
-	ktime_t current_time, time_gap;
-	int temp_gap[CONNECTOR_PROP_TEMP_MAX] = {0, 0};
+	ktime_t current_time;
+	s64 time_gap;
+	int temp_gap;
 	int ret = 0;
-	int i = 0;
-
-	if (conn->reset_rate) {
-		last_time = ktime_get();
-		for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
-			last_connector_temp[i] = conn->temperature[i];
-		}
-		conn->reset_rate = false;
-	}
+	int i;
 
 	current_time = ktime_get();
-	time_gap = ktime_to_ms(ktime_sub(current_time, last_time));
-	if (time_gap <= 0) {
-		mca_log_err("timestamp is error, time_gap is %lld, current time is %lld, last time is %lld\n",
-			(long long)time_gap, (long long)current_time, (long long)last_time);
+
+	if (conn->reset_rate) {
+		bool any_seeded = false;
+
 		for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
 			conn->temp_increase_rate[i] = 0;
+			conn->rate_valid[i] = false;
+			if (conn->temp_valid[i]) {
+				conn->last_connector_temp[i] = conn->temperature[i];
+				conn->last_sample_time[i] = current_time;
+				conn->last_temp_valid[i] = true;
+				any_seeded = true;
+			} else {
+				conn->last_temp_valid[i] = false;
+			}
 		}
-		ret = -1;
-		return ret;
+		if (any_seeded)
+			conn->reset_rate = false;
+		return any_seeded ? 0 : -ENODATA;
 	}
 
 	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
-		temp_gap[i] = conn->temperature[i] - last_connector_temp[i];
-		conn->temp_increase_rate[i] = temp_gap[i] * 1000 / time_gap;
-		last_connector_temp[i] = conn->temperature[i];
+		if (!conn->temp_valid[i]) {
+			/* Do not corrupt the baseline with invalid samples */
+			conn->temp_increase_rate[i] = 0;
+			conn->rate_valid[i] = false;
+			continue;
+		}
+		if (!conn->last_temp_valid[i]) {
+			conn->last_connector_temp[i] = conn->temperature[i];
+			conn->last_sample_time[i] = current_time;
+			conn->last_temp_valid[i] = true;
+			conn->temp_increase_rate[i] = 0;
+			conn->rate_valid[i] = false;
+			continue;
+		}
+
+		time_gap = ktime_to_ms(ktime_sub(current_time, conn->last_sample_time[i]));
+		if (time_gap <= 0) {
+			mca_log_err("timestamp is error for ch %d, time_gap is %lld, current time is %lld, last time is %lld\n",
+				i, (long long)time_gap, (long long)current_time,
+				(long long)conn->last_sample_time[i]);
+			conn->temp_increase_rate[i] = 0;
+			conn->rate_valid[i] = false;
+			ret = -EINVAL;
+			continue;
+		}
+
+		temp_gap = conn->temperature[i] - conn->last_connector_temp[i];
+		conn->temp_increase_rate[i] = (int)div_s64((s64)temp_gap * 1000, time_gap);
+		conn->rate_valid[i] = true;
+		conn->last_connector_temp[i] = conn->temperature[i];
+		conn->last_sample_time[i] = current_time;
 	}
 
-	last_time = current_time;
 	return ret;
 }
 
-static int connector_antiburn_get_temperature(struct connector_antiburn *conn, int index)
+static int connector_antiburn_get_temperature(struct connector_antiburn *conn,
+	int index, int *temp_out)
 {
-	int connector_temp = 25;
+	int connector_temp = 0;
+	int ret;
+
+	if (!conn || !temp_out || index < 0 || index >= CONNECTOR_PROP_TEMP_MAX)
+		return -EINVAL;
 
 	if (conn->fake_connector_temp[index]) {
-		connector_temp = conn->fake_connector_temp[index];
-		return connector_temp;
+		*temp_out = conn->fake_connector_temp[index];
+		return 0;
 	}
 
 	switch (index) {
 	case CONNECTOR_PROP_TEMP_1:
-		platform_class_buckchg_ops_get_bus_tsns(MAIN_BUCK_CHARGER, &connector_temp);
+		ret = platform_class_buckchg_ops_get_bus_tsns(MAIN_BUCK_CHARGER, &connector_temp);
+		if (ret < 0) {
+			mca_log_err("get subpmic tbus temp failed: %d (index=%d)\n", ret, index);
+			return ret;
+		}
 		break;
 	case CONNECTOR_PROP_TEMP_2:
 		if (conn->isvalid_thermal_zone) {
-			thermal_zone_get_temp(conn->tzd_conn2, &connector_temp);
+			if (IS_ERR_OR_NULL(conn->tzd_conn2))
+				return -ENODEV;
+			ret = thermal_zone_get_temp(conn->tzd_conn2, &connector_temp);
+			if (ret < 0) {
+				mca_log_err("get thermal zone temp failed: %d\n", ret);
+				return ret;
+			}
+			connector_temp /= NTC_SCALE_TEMP;
 			mca_log_info("get thermal zone temp\n");
-		}
-		else {
-			platform_class_buckchg_ops_get_bus_tsns(MAIN_BUCK_CHARGER, &connector_temp);
+		} else {
+			ret = platform_class_buckchg_ops_get_bus_tsns(MAIN_BUCK_CHARGER, &connector_temp);
+			if (ret < 0) {
+				mca_log_err("get subpmic tbus temp failed: %d (index=%d)\n", ret, index);
+				return ret;
+			}
 			mca_log_info("get subpmic tbus temp\n");
 		}
 		break;
 	default:
-		mca_log_err("invaid ntc\n");
-		break;
+		mca_log_err("invalid ntc index %d\n", index);
+		return -EINVAL;
 	}
-	mca_log_info("CONNECTOR_PROP_TEMP read %d, index is %d\n", connector_temp, index);
-	if (index == CONNECTOR_PROP_TEMP_2 && conn->isvalid_thermal_zone)
-		connector_temp /= NTC_SCALE_TEMP;
 
-	return connector_temp;
+	mca_log_info("CONNECTOR_PROP_TEMP read %d, index is %d\n", connector_temp, index);
+	*temp_out = connector_temp;
+	return 0;
 }
 
 static void connector_antiburn_ensure_vbus_sense5V(struct connector_antiburn *conn)
@@ -265,45 +312,86 @@ static void connector_antiburn_ensure_vbus_sense5V(struct connector_antiburn *co
 #define VBUS_DEALY_TIME 50
 static void connector_antiburn_check_status(struct connector_antiburn *conn)
 {
-	int connector_temp = 25;
+	int connector_temp = 0;
 	int temp_increase_rate = 0;
 	int otg_enable;
 	int i;
-	int vbus_uv;
-	static int last_temp0 = 0;
+	int vbus_uv = 0;
 	bool adc_en = false;
 	int fake_temp_set = 0;
+	int valid_temp_cnt = 0;
+	bool all_temps_valid = true;
+	bool all_rates_valid = true;
+	bool has_valid_rate = false;
+	bool can_evaluate_trigger = false;
+	bool can_recover = false;
+	int cid_ret;
+	int adc_ret;
 
 	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
-		connector_temp = max(connector_temp, conn->temperature[i]);
-		temp_increase_rate = max(temp_increase_rate, conn->temp_increase_rate[i]);
+		if (conn->temp_valid[i]) {
+			if (valid_temp_cnt == 0)
+				connector_temp = conn->temperature[i];
+			else
+				connector_temp = max(connector_temp, conn->temperature[i]);
+			valid_temp_cnt++;
+		} else {
+			all_temps_valid = false;
+		}
+		if (conn->rate_valid[i]) {
+			if (!has_valid_rate)
+				temp_increase_rate = conn->temp_increase_rate[i];
+			else
+				temp_increase_rate = max(temp_increase_rate, conn->temp_increase_rate[i]);
+			has_valid_rate = true;
+		} else {
+			all_rates_valid = false;
+		}
 	}
 
-	if (conn->support_base_flip)
+	if (conn->support_base_flip && all_temps_valid)
 		connector_temp = min(conn->temperature[0], conn->temperature[1]);
 
 	protocol_class_pd_get_otg_plugin_status(TYPEC_PORT_0, &conn->otg_plugin_status);
 	platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &conn->usb_online);
-	platform_class_buckchg_ops_get_cid_status(MAIN_BUCK_CHARGER, &conn->cid_status);
-	platform_class_buckchg_ops_get_adc_enable(MAIN_BUCK_CHARGER, &adc_en);
+	cid_ret = platform_class_buckchg_ops_get_cid_status_strict(MAIN_BUCK_CHARGER, &conn->cid_status);
+	adc_ret = platform_class_buckchg_ops_get_adc_enable(MAIN_BUCK_CHARGER, &adc_en);
 
 	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
-		if(conn->fake_connector_temp[i])
+		if (conn->fake_connector_temp[i])
 			fake_temp_set += 1;
 	}
 
-	mca_log_info("connector_temp:%d triggered:%d, cid_status:%d, otg_plugin_status: %d, usb_online:%d, adc:%d, fake:%d\n",
-		connector_temp, conn->triggered, conn->cid_status, conn->otg_plugin_status, conn->usb_online, adc_en, fake_temp_set);
+	mca_log_info("connector_temp:%d valid:%d/%d triggered:%d, cid_status:%d(ret=%d), otg_plugin_status:%d, usb_online:%d, adc:%d(ret=%d), fake:%d\n",
+		connector_temp, valid_temp_cnt, CONNECTOR_PROP_TEMP_MAX, conn->triggered,
+		conn->cid_status, cid_ret, conn->otg_plugin_status, conn->usb_online,
+		adc_en, adc_ret, fake_temp_set);
 
-	if(!adc_en && !fake_temp_set)
+	if ((adc_ret < 0 || !adc_en) && !fake_temp_set) {
+		if (conn->triggered) {
+			(void)platform_class_buckchg_ops_adc_enable(MAIN_BUCK_CHARGER, true);
+			conn->monitor_interval = CONNECTOR_ANTIBURN_WORK_INTERVAL_FAST;
+		}
 		return;
+	}
 
-	if ((connector_temp >= conn->trigger_temp ||
-		(connector_temp >= conn->comb_sensorboard_con_trigger_temp && conn->thermal_board_temp <= conn->max_thermal_board_temp) ||
-		(connector_temp >= conn->comb_rate_conn_trigger_temp && temp_increase_rate >= conn->max_temp_increase_rate &&
-		last_temp0 != 0)) && !conn->triggered) {
-		mca_log_err("conn->usb_online is %d, conn->otg_plugin_status is %d",conn->usb_online, conn->otg_plugin_status);
-		mca_log_err("conn_therm is %d, conn_therm2 %d, temp_increase_rate is %d, thermal_board_temp is %d\n",conn->temperature[0], conn->temperature[1], temp_increase_rate, conn->thermal_board_temp);
+	can_evaluate_trigger = (valid_temp_cnt > 0) &&
+		(!conn->support_base_flip || all_temps_valid);
+	can_recover = conn->triggered && all_temps_valid && all_rates_valid &&
+		(cid_ret == 0) && !conn->cid_status;
+
+	if (can_evaluate_trigger &&
+	    (connector_temp >= conn->trigger_temp ||
+	     (connector_temp >= conn->comb_sensorboard_con_trigger_temp &&
+	      conn->thermal_board_temp <= conn->max_thermal_board_temp) ||
+	     (connector_temp >= conn->comb_rate_conn_trigger_temp &&
+	      has_valid_rate && temp_increase_rate >= conn->max_temp_increase_rate)) &&
+	    !conn->triggered) {
+		mca_log_err("conn->usb_online is %d, conn->otg_plugin_status is %d", conn->usb_online, conn->otg_plugin_status);
+		mca_log_err("conn_therm is %d(v=%d), conn_therm2 %d(v=%d), temp_increase_rate is %d, thermal_board_temp is %d\n",
+			conn->temperature[0], conn->temp_valid[0],
+			conn->temperature[1], conn->temp_valid[1],
+			temp_increase_rate, conn->thermal_board_temp);
 		conn->triggered = 1;
 		conn->ntc_alarm = 1;
 		connector_temp_uevent(connector_temp * 10);
@@ -326,10 +414,13 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 			if (vbus_uv >= VBUS_UV_THRESHOLD)
 				mca_charge_mievent_report(CHARGE_DFX_ANTIBURN_ERR, NULL, 0);
 		}
-	} else if (connector_temp <= conn->recharge_temp && temp_increase_rate < conn->max_temp_increase_rate && conn->triggered && !conn->cid_status) {
+	} else if (can_recover &&
+		   connector_temp <= conn->recharge_temp &&
+		   temp_increase_rate < conn->max_temp_increase_rate) {
 		conn->triggered = 0;
 		conn->is_reset_vsafe0V = 0;
-		mca_log_err("recovery antiburn conn->usb_online is %d, conn->otg_plugin_status is %d, conn->cid_status is %d\n",conn->usb_online, conn->otg_plugin_status, conn->cid_status);
+		mca_log_err("recovery antiburn conn->usb_online is %d, conn->otg_plugin_status is %d, conn->cid_status is %d\n",
+			conn->usb_online, conn->otg_plugin_status, conn->cid_status);
 		adapter_reset_vsafe0V_uevent(conn->is_reset_vsafe0V);
 		if (conn->support_hw_antiburn) {
 			xr_pmic_gpio_set_value(XRING_PMIC_GPIO_NUM, 0);
@@ -338,15 +429,17 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 		}
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, MCA_EVENT_CONN_ANTIBURN_CHANGE, NULL);
 		mca_charge_mievent_set_state(MIEVENT_STATE_END, CHARGE_DFX_ANTI_BURN_TRIGGERED);
+	} else if (conn->triggered && (!all_temps_valid || !all_rates_valid || cid_ret != 0)) {
+		mca_log_err("keep antiburn latched due to invalid sample(all_temps_valid=%d, all_rates_valid=%d, cid_ret=%d)\n",
+			all_temps_valid, all_rates_valid, cid_ret);
 	}
 
-	last_temp0 = conn->temperature[0];
-
-	if (conn->ntc_alarm == 1 && conn->cid_status == 0) {
+	if (conn->ntc_alarm == 1 && cid_ret == 0 && conn->cid_status == 0 && !conn->triggered) {
 		conn->ntc_alarm = 0;
 		connector_ntc_alarm_uevent(conn->ntc_alarm);
 	}
-	if (conn->otg_plugin_status == 1 || conn->usb_online == 1)
+	if (conn->triggered || !all_temps_valid || cid_ret != 0 ||
+	    conn->otg_plugin_status == 1 || conn->usb_online == 1)
 		conn->monitor_interval = CONNECTOR_ANTIBURN_WORK_INTERVAL_FAST;//interval 1s
 	else
 		conn->monitor_interval = CONNECTOR_ANTIBURN_WORK_INTERVAL_NORMAL;//interval 5s
@@ -395,14 +488,26 @@ static void connector_antiburn_monitor_workfunc(struct work_struct *work)
 {
 	struct connector_antiburn *conn = container_of(work,
 		struct connector_antiburn, monitor_work.work);
-	int interval = conn->monitor_interval;
+	int interval;
 	int i;
 
-	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++)
-		conn->temperature[i] = connector_antiburn_get_temperature(conn, i);
+	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
+		int sample = 0;
+		int ret = connector_antiburn_get_temperature(conn, i, &sample);
+
+		if (ret == 0) {
+			conn->temperature[i] = sample;
+			conn->temp_valid[i] = true;
+		} else {
+			conn->temp_valid[i] = false;
+			conn->temp_increase_rate[i] = 0;
+			conn->rate_valid[i] = false;
+		}
+	}
 	connector_antiburn_get_temp_increase_rate(conn);
 	connector_antiburn_check_status(conn);
 
+	interval = conn->monitor_interval;
 	mca_queue_delayed_work(&conn->monitor_work, msecs_to_jiffies(interval));
 }
 
@@ -483,10 +588,16 @@ static ssize_t antiburn_sysfs_show(struct device *dev,
 	}
 	switch (attr_info->sysfs_attr_name) {
 	case CONNECTOR_PROP_TEMP_1:
-	case CONNECTOR_PROP_TEMP_2:
-		temp = connector_antiburn_get_temperature(conn, attr_info->sysfs_attr_name) * 10;
+	case CONNECTOR_PROP_TEMP_2: {
+		int raw_temp = 0;
+		int ret = connector_antiburn_get_temperature(conn, attr_info->sysfs_attr_name, &raw_temp);
+
+		if (ret < 0)
+			return ret;
+		temp = raw_temp * 10;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
 		break;
+	}
 	case CONNECTOR_PROP_RESET_VSAFE0V:
 		temp = conn->is_reset_vsafe0V;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
@@ -573,9 +684,12 @@ static int connector_antiburn_dump_log_context(void *data, char *buf, int size)
 	if (!data)
 		return snprintf(buf, size, "%-10d%-11d%-11d", -1, -1, -1);
 
-	temp1 = connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_1);
-	if (conn->use_double_ntc)
-		temp2 = connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_2);
+	temp1 = -1;
+	if (connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_1, &temp1) < 0)
+		temp1 = -1;
+	if (conn->use_double_ntc &&
+	    connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_2, &temp2) < 0)
+		temp2 = -1;
 
 	return snprintf(buf, size, "%-10d%-11d%-11d",
 		temp1, temp2, conn->thermal_board_temp);

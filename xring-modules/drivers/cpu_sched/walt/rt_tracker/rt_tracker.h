@@ -123,5 +123,9 @@ void update_wake_count(struct related_thread_tracker *tracker,
 void update_rthread_load(struct related_thread_tracker *tracker,
 			 struct rthread *thread);
 void rollover_frame_info(struct related_thread_tracker *tracker);
+void rt_tracker_add_thread(struct task_struct *task);
+void rt_tracker_remove_thread(struct task_struct *task);
+void rt_tracker_update_wake_count(struct task_struct *task);
+void rt_tracker_init(void);
 
 #endif /* __RT_TRACKER_H__ */

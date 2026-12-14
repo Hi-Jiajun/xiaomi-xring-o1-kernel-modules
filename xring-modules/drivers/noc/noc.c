@@ -51,6 +51,12 @@ static int noc_name_parse(struct noc_dev *noc_dev)
 	u32 i;
 	struct noc_platdata *parseddata = noc_dev->parseddata;
 
+	if (noc_dev->bus_array > ARRAY_SIZE(parseddata->bus_name)) {
+		dev_err(noc_dev->dev, "bus_array %u exceeds bus_name capacity\n",
+			noc_dev->bus_array);
+		return -EINVAL;
+	}
+
 	for (i = 0; i < noc_dev->bus_array; ++i) {
 		parseddata->bus_name[i] = noc_get_desc(noc_dev->dev->of_node, "bus-name", i);
 		if (parseddata->bus_name[i] == NULL) {
@@ -60,8 +66,8 @@ static int noc_name_parse(struct noc_dev *noc_dev)
 	}
 
 	noc_dev->mid_max = of_property_count_strings(noc_dev->dev->of_node, "mid-name");
-	if (noc_dev->mid_max < 0) {
-		dev_err(noc_dev->dev, "mid-name property found\n");
+	if (noc_dev->mid_max < 0 || noc_dev->mid_max > ARRAY_SIZE(parseddata->mid_name)) {
+		dev_err(noc_dev->dev, "invalid mid-name count %d\n", noc_dev->mid_max);
 		return -ENXIO;
 	}
 
@@ -410,16 +416,22 @@ struct noc_dev *get_noc(void)
 
 void *get_isp_bus_base(void)
 {
+	if (!g_noc_statis)
+		return NULL;
 	return g_noc_statis->isp_bus_base;
 }
 
 void *get_venc_bus_base(void)
 {
+	if (!g_noc_statis)
+		return NULL;
 	return g_noc_statis->venc_bus_base;
 }
 
 void *get_dpu_bus_base(void)
 {
+	if (!g_noc_statis)
+		return NULL;
 	return g_noc_statis->dpu_bus_base;
 }
 
@@ -432,9 +444,9 @@ static int noc_dt_parse(struct device_node *np,
 		return -EINVAL;
 	/* obtain the maximum number of interrupts and the maximum number of bus infos */
 	ret = of_property_read_u32(np, "bus-array", &noc_dev->bus_array);
-	if (ret) {
-		dev_err(noc_dev->dev, "Failed to get bus-array.\n");
-		return ret;
+	if (ret || noc_dev->bus_array > ARRAY_SIZE(noc_dev->regs)) {
+		dev_err(noc_dev->dev, "Failed to get valid bus-array.\n");
+		return ret ? ret : -EINVAL;
 	}
 
 	ret = of_property_read_u32(np, "bus-info-max", &noc_dev->bus_info_max);
@@ -450,9 +462,9 @@ static int noc_dt_parse(struct device_node *np,
 	}
 
 	ret = of_property_read_u32(np, "log6_num", &noc_dev->log6_num);
-	if (ret) {
-		dev_err(noc_dev->dev, "Failed to get log6_num.\n");
-		return ret;
+	if (ret || noc_dev->log6_num > ARRAY_SIZE(noc_dev->errlog6_bus)) {
+		dev_err(noc_dev->dev, "Failed to get valid log6_num.\n");
+		return ret ? ret : -EINVAL;
 	}
 
 	ret = of_property_read_u32_array(np, "errlog6_bus", noc_dev->errlog6_bus,
@@ -463,8 +475,9 @@ static int noc_dt_parse(struct device_node *np,
 	}
 
 	noc_dev->main_bus_info_count = of_property_count_u32_elems(np, "main_bus_info");
-	if (noc_dev->main_bus_info_count < 0) {
-		dev_err(noc_dev->dev, "No main bus info property found\n");
+	if (noc_dev->main_bus_info_count < 0 ||
+	    noc_dev->main_bus_info_count > ARRAY_SIZE(noc_dev->main_bus_info)) {
+		dev_err(noc_dev->dev, "Invalid main bus info property count\n");
 		return -EINVAL;
 	}
 
@@ -522,12 +535,18 @@ static int noc_dt_parse(struct device_node *np,
 	pr_err("[xr_dfx][noc]: ddrmax = 0x%llx", noc_dev->ddr_max);
 
 	ret = of_property_read_u32(np, "main_bus_routeidmask", &noc_dev->main_bus_routeidmask);
+	if (ret)
+		ret = of_property_read_u32_index(np, "trace-bus-routeidmask", 0,
+						 &noc_dev->main_bus_routeidmask);
 	if (ret) {
 		dev_err(noc_dev->dev, "Failed to get main_bus_routeidmask.\n");
 		return ret;
 	}
 
 	ret = of_property_read_u32(np, "lpis_bus_routeidmask", &noc_dev->lpis_bus_routeidmask);
+	if (ret)
+		ret = of_property_read_u32_index(np, "trace-bus-routeidmask", 1,
+						 &noc_dev->lpis_bus_routeidmask);
 	if (ret) {
 		dev_err(noc_dev->dev, "Failed to get lpis_bus_routeidmask.\n");
 		return ret;
@@ -650,9 +669,9 @@ static int noc_probe(struct platform_device *pdev)
 	for (i = 0; i < noc_dev->bus_array; ++i) {
 		noc_dev->regs[i] = devm_platform_ioremap_resource(pdev, i);
 
-		if (noc_dev->regs[i] == NULL) {
-			dev_err(&pdev->dev, "failed to claim register region\n");
-			return -ENOENT;
+		if (IS_ERR(noc_dev->regs[i])) {
+			dev_err(&pdev->dev, "failed to claim register region %d\n", i);
+			return PTR_ERR(noc_dev->regs[i]);
 		}
 	}
 

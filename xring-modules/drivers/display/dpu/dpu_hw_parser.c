@@ -13,6 +13,7 @@
  */
 /* Copyright (c) 2015-2018, The Linux Foundation. All rights reserved. */
 
+#include <linux/of.h>
 #include "dpu_log.h"
 #include "dpu_dt_util.h"
 #include "dpu_hw_parser.h"
@@ -127,11 +128,27 @@ static struct prop_node pre_scaler_nodes[] = {
 	{PRE_SCALER_BOUND_RCH, "pre-scaler-bound-rch", true, PROP_TYPE_STRING_ARRAY},
 };
 
+/* OS4 device tree node group definition of pre scaler2d block */
+static struct prop_node pre_scaler2d_nodes[] = {
+	{PRE_SCALER_OFFSET, "pre-scaler2d-offset", true, PROP_TYPE_U32_ARRAY},
+	{PRE_SCALER_LEN, "pre-scaler2d-len", true, PROP_TYPE_U32_ARRAY},
+	/* pre-scaler2d-bound-rch: enum dpu_rch u32 values (e.g. 1, 3, 7, 8) */
+	{PRE_SCALER_BOUND_RCH, "pre-scaler2d-bound-rch", true, PROP_TYPE_U32_ARRAY},
+};
+
 enum {
 	TM_OFFSET,
 	TM_LEN,
 	TM_TYPE,
 	TM_PROP_MAX
+};
+
+enum {
+	PRE_TM_OFFSET = 0,
+	PRE_TM_LEN,
+	PRE_TM_TYPE,
+	PRE_TM_BOUND_RCH,
+	PRE_TM_PROP_MAX
 };
 
 /* the device tree node group definition of tone mapping block */
@@ -140,6 +157,14 @@ static struct prop_node tm_nodes[] = {
 	{TM_LEN, "tm-len", true, PROP_TYPE_U32_ARRAY},
 	/* tm-type: tm, tm_lite */
 	{TM_TYPE, "tm-type", true, PROP_TYPE_STRING_ARRAY},
+};
+
+/* OS4 device tree node group definition of pre-tm tone mapping block */
+static struct prop_node pre_tm_nodes[] = {
+	{PRE_TM_OFFSET, "pre-tm-offset", true, PROP_TYPE_U32_ARRAY},
+	{PRE_TM_LEN, "pre-tm-len", true, PROP_TYPE_U32_ARRAY},
+	{PRE_TM_TYPE, "pre-tm-type", true, PROP_TYPE_STRING_ARRAY},
+	{PRE_TM_BOUND_RCH, "pre-tm-bound-rch", true, PROP_TYPE_U32_ARRAY},
 };
 
 enum {
@@ -157,6 +182,13 @@ static struct prop_node pre_lut3d_nodes[] = {
 	{PRE_LUT3D_BOUND_RCH, "pre-lut3d-bound-rch", true, PROP_TYPE_STRING_ARRAY},
 };
 
+/* OS4 pre_lut3d block with u32 bound-rch index array */
+static struct prop_node pre_lut3d_u32_nodes[] = {
+	{PRE_LUT3D_OFFSET, "pre-lut3d-offset", true, PROP_TYPE_U32_ARRAY},
+	{PRE_LUT3D_LEN, "pre-lut3d-len", true, PROP_TYPE_U32_ARRAY},
+	{PRE_LUT3D_BOUND_RCH, "pre-lut3d-bound-rch", true, PROP_TYPE_U32_ARRAY},
+};
+
 enum {
 	PRE_HIST_OFFSET,
 	PRE_HIST_LEN,
@@ -170,6 +202,13 @@ static struct prop_node pre_hist_nodes[] = {
 	{PRE_HIST_LEN, "pre-hist-len", true, PROP_TYPE_U32_ARRAY},
 	/* pre-hist-bound-rch: rch_v_0 */
 	{PRE_HIST_BOUND_RCH, "pre-hist-bound-rch", true, PROP_TYPE_STRING_ARRAY},
+};
+
+/* OS4 pre_hist block with u32 bound-rch index array */
+static struct prop_node pre_hist_u32_nodes[] = {
+	{PRE_HIST_OFFSET, "pre-hist-offset", true, PROP_TYPE_U32_ARRAY},
+	{PRE_HIST_LEN, "pre-hist-len", true, PROP_TYPE_U32_ARRAY},
+	{PRE_HIST_BOUND_RCH, "pre-hist-bound-rch", true, PROP_TYPE_U32_ARRAY},
 };
 
 enum {
@@ -270,9 +309,22 @@ enum {
 	POST_SCALER_PROP_MAX
 };
 
+enum {
+	POST_SCALER2D_OFFSET = 0,
+	POST_SCALER2D_LEN,
+	POST_SCALER2D_BOUND_MIXER,
+	POST_SCALER2D_PROP_MAX
+};
+
 static struct prop_node post_scale_nodes[] = {
 	{POST_SCALER_OFFSET, "post-scale-offset", true, PROP_TYPE_U32_ARRAY},
 	{POST_SCALER_LEN, "post-scale-len", true, PROP_TYPE_U32_ARRAY},
+};
+
+static struct prop_node post_scaler2d_nodes[] = {
+	{POST_SCALER2D_OFFSET, "post-scaler2d-offset", true, PROP_TYPE_U32_ARRAY},
+	{POST_SCALER2D_LEN, "post-scaler2d-len", true, PROP_TYPE_U32_ARRAY},
+	{POST_SCALER2D_BOUND_MIXER, "post-scaler2d-bound-mixer", true, PROP_TYPE_U32_ARRAY},
 };
 
 enum {
@@ -860,11 +912,39 @@ error:
 	return ret;
 }
 
+static bool dpu_prop_is_u32_rch_array(struct device_node *np,
+		const char *prop_name, u32 expected_count)
+{
+	u32 vals[MAX_PROP_ARRAY_SIZE];
+	int cnt;
+	u32 i;
+
+	if (!np || !prop_name || expected_count == 0 ||
+			expected_count > MAX_PROP_ARRAY_SIZE)
+		return false;
+
+	cnt = of_property_count_u32_elems(np, prop_name);
+	if (cnt != (int)expected_count)
+		return false;
+
+	if (of_property_read_u32_array(np, prop_name, vals, expected_count))
+		return false;
+
+	/* ASCII strings like "rch_v_0" decode to large BE u32 >= RCH_MAX */
+	for (i = 0; i < expected_count; i++) {
+		if (vals[i] >= RCH_MAX)
+			return false;
+	}
+
+	return true;
+}
+
 static int dpu_parse_pre_scaler(struct device_node *np,
 		struct dpu_cap *dpu_cap)
 {
 	struct dpu_hw_base *base;
 	struct prop_data *prop_data;
+	bool use_os4;
 	u32 prop_count = 0;
 	int i;
 	int ret;
@@ -878,14 +958,19 @@ static int dpu_parse_pre_scaler(struct device_node *np,
 	if (ZERO_OR_NULL_PTR(prop_data))
 		return -ENOMEM;
 
-	ret = dpu_parse_dt_nodes(np, pre_scaler_nodes, PRE_SCALER_PROP_MAX, prop_data);
+	use_os4 = of_property_read_bool(np, "pre-scaler2d-offset");
+	ret = dpu_parse_dt_nodes(np,
+			use_os4 ? pre_scaler2d_nodes : pre_scaler_nodes,
+			PRE_SCALER_PROP_MAX, prop_data);
 	if (ret) {
 		DPU_ERROR("failed to parse pre scaler nodes %d\n", ret);
 		goto error;
 	}
 
 	prop_count = prop_data[PRE_SCALER_OFFSET].counts;
-	if (prop_count > PRE_SCALER_MAX) {
+	if (prop_count > PRE_SCALER_MAX ||
+			prop_data[PRE_SCALER_LEN].counts != prop_count ||
+			prop_data[PRE_SCALER_BOUND_RCH].counts != prop_count) {
 		DPU_ERROR("wrong pre scaler property count %d/%d\n",
 				prop_count, PRE_SCALER_MAX);
 		ret = -EINVAL;
@@ -894,24 +979,38 @@ static int dpu_parse_pre_scaler(struct device_node *np,
 
 	for (i = 0; i < prop_count; i++) {
 		base = &dpu_cap->pre_scaler[i].base;
-		if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_0")) {
-			base->id = RCH_V_0;
-		} else if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_1")) {
-			base->id = RCH_V_1;
-		} else if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_2")) {
-			base->id = RCH_V_2;
-		} else if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_3")) {
-			base->id = RCH_V_3;
+		if (use_os4) {
+			u32 bound_rch = prop_data[PRE_SCALER_BOUND_RCH].value[i];
+
+			if (bound_rch != RCH_V_0 && bound_rch != RCH_V_1 &&
+					bound_rch != RCH_V_2 && bound_rch != RCH_V_3) {
+				DPU_ERROR("unsupported pre scaler2d bound rch %u\n",
+						bound_rch);
+				ret = -EINVAL;
+				goto error;
+			}
+			base->id = (int)bound_rch;
+			snprintf(base->name, MAX_NAME_LEN, "rch%u-scaler", bound_rch);
 		} else {
-			DPU_ERROR("unsupported pre scaler belongs to %s\n",
+			if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_0")) {
+				base->id = RCH_V_0;
+			} else if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_1")) {
+				base->id = RCH_V_1;
+			} else if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_2")) {
+				base->id = RCH_V_2;
+			} else if (!strcmp(prop_data[PRE_SCALER_BOUND_RCH].string[i], "rch_v_3")) {
+				base->id = RCH_V_3;
+			} else {
+				DPU_ERROR("unsupported pre scaler belongs to %s\n",
+						prop_data[PRE_SCALER_BOUND_RCH].string[i]);
+				ret = -EINVAL;
+				goto error;
+			}
+			snprintf(base->name, MAX_NAME_LEN, "%s_scaler",
 					prop_data[PRE_SCALER_BOUND_RCH].string[i]);
-			ret = -EINVAL;
-			goto error;
 		}
 		base->addr = prop_data[PRE_SCALER_OFFSET].value[i];
 		base->len = prop_data[PRE_SCALER_LEN].value[i];
-		snprintf(base->name, MAX_NAME_LEN, "%s_scaler",
-				prop_data[PRE_SCALER_BOUND_RCH].string[i]);
 
 		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d, features: 0x%lx\n",
 				base->name, base->id, base->addr, base->len, base->features);
@@ -929,6 +1028,7 @@ static int dpu_parse_tm(struct device_node *np,
 {
 	struct dpu_hw_base *base;
 	struct prop_data *prop_data;
+	bool use_os4;
 	u32 prop_count = 0;
 	int i;
 	int ret;
@@ -938,18 +1038,26 @@ static int dpu_parse_tm(struct device_node *np,
 		return -EINVAL;
 	}
 
-	prop_data = kcalloc(TM_PROP_MAX, sizeof(*prop_data), GFP_KERNEL);
+	use_os4 = of_property_read_bool(np, "pre-tm-offset");
+	prop_data = kcalloc(use_os4 ? PRE_TM_PROP_MAX : TM_PROP_MAX,
+			sizeof(*prop_data), GFP_KERNEL);
 	if (ZERO_OR_NULL_PTR(prop_data))
 		return -ENOMEM;
 
-	ret = dpu_parse_dt_nodes(np, tm_nodes, TM_PROP_MAX, prop_data);
+	ret = dpu_parse_dt_nodes(np,
+			use_os4 ? pre_tm_nodes : tm_nodes,
+			use_os4 ? PRE_TM_PROP_MAX : TM_PROP_MAX,
+			prop_data);
 	if (ret) {
 		DPU_ERROR("failed to parse tm nodes %d\n", ret);
 		goto error;
 	}
 
 	prop_count = prop_data[TM_OFFSET].counts;
-	if (prop_count > TM_MAX) {
+	if (prop_count > TM_MAX ||
+			prop_data[TM_LEN].counts != prop_count ||
+			prop_data[TM_TYPE].counts != prop_count ||
+			(use_os4 && prop_data[PRE_TM_BOUND_RCH].counts != prop_count)) {
 		DPU_ERROR("wrong tm property count %d/%d\n",
 				prop_count, TM_MAX);
 		ret = -EINVAL;
@@ -968,11 +1076,23 @@ static int dpu_parse_tm(struct device_node *np,
 			ret = -EINVAL;
 			goto error;
 		}
-		base->id = RCH_G_0 + i;
+		if (use_os4) {
+			u32 bound_rch = prop_data[PRE_TM_BOUND_RCH].value[i];
+
+			if (bound_rch >= RCH_MAX) {
+				DPU_ERROR("unsupported pre-tm bound rch %u\n", bound_rch);
+				ret = -EINVAL;
+				goto error;
+			}
+			base->id = (int)bound_rch;
+			snprintf(base->name, MAX_NAME_LEN, "rch%u-tm", bound_rch);
+		} else {
+			base->id = RCH_G_0 + i;
+			snprintf(base->name, MAX_NAME_LEN, "%s_%d",
+					prop_data[TM_TYPE].string[i], i);
+		}
 		base->addr = prop_data[TM_OFFSET].value[i];
 		base->len = prop_data[TM_LEN].value[i];
-		snprintf(base->name, MAX_NAME_LEN, "%s_%d",
-				prop_data[TM_TYPE].string[i], i);
 
 		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d, features: 0x%lx\n",
 				base->name, base->id, base->addr, base->len, base->features);
@@ -990,6 +1110,8 @@ static int dpu_parse_pre_lut3d(struct device_node *np,
 {
 	struct dpu_hw_base *base;
 	struct prop_data *prop_data;
+	bool use_os4_u32;
+	int off_cnt;
 	u32 prop_count = 0;
 	int i;
 	int ret;
@@ -1003,14 +1125,21 @@ static int dpu_parse_pre_lut3d(struct device_node *np,
 	if (ZERO_OR_NULL_PTR(prop_data))
 		return -ENOMEM;
 
-	ret = dpu_parse_dt_nodes(np, pre_lut3d_nodes, PRE_LUT3D_PROP_MAX, prop_data);
+	off_cnt = of_property_count_u32_elems(np, "pre-lut3d-offset");
+	use_os4_u32 = (off_cnt > 0) &&
+			dpu_prop_is_u32_rch_array(np, "pre-lut3d-bound-rch", (u32)off_cnt);
+	ret = dpu_parse_dt_nodes(np,
+			use_os4_u32 ? pre_lut3d_u32_nodes : pre_lut3d_nodes,
+			PRE_LUT3D_PROP_MAX, prop_data);
 	if (ret) {
 		DPU_ERROR("failed to parse pre lut3d nodes %d\n", ret);
 		goto error;
 	}
 
 	prop_count = prop_data[PRE_LUT3D_OFFSET].counts;
-	if (prop_count > PRE_LUT3D_MAX) {
+	if (prop_count > PRE_LUT3D_MAX ||
+			prop_data[PRE_LUT3D_LEN].counts != prop_count ||
+			prop_data[PRE_LUT3D_BOUND_RCH].counts != prop_count) {
 		DPU_ERROR("wrong pre lut3d property count %d/%d\n",
 				prop_count, PRE_LUT3D_MAX);
 		ret = -EINVAL;
@@ -1019,18 +1148,30 @@ static int dpu_parse_pre_lut3d(struct device_node *np,
 
 	for (i = 0; i < prop_count; i++) {
 		base = &dpu_cap->pre_lut3d[i].base;
-		if (!strcmp(prop_data[PRE_LUT3D_BOUND_RCH].string[i], "rch_v_0")) {
-			base->id = RCH_V_0;
+		if (use_os4_u32) {
+			u32 bound_rch = prop_data[PRE_LUT3D_BOUND_RCH].value[i];
+
+			if (bound_rch != RCH_V_0) {
+				DPU_ERROR("unsupported pre lut3d bound rch %u\n", bound_rch);
+				ret = -EINVAL;
+				goto error;
+			}
+			base->id = (int)bound_rch;
+			snprintf(base->name, MAX_NAME_LEN, "rch%u-lut3d", bound_rch);
 		} else {
-			DPU_ERROR("unsupported pre lut3d belongs to %s\n",
+			if (!strcmp(prop_data[PRE_LUT3D_BOUND_RCH].string[i], "rch_v_0")) {
+				base->id = RCH_V_0;
+			} else {
+				DPU_ERROR("unsupported pre lut3d belongs to %s\n",
+						prop_data[PRE_LUT3D_BOUND_RCH].string[i]);
+				ret = -EINVAL;
+				goto error;
+			}
+			snprintf(base->name, MAX_NAME_LEN, "%s-lut3d",
 					prop_data[PRE_LUT3D_BOUND_RCH].string[i]);
-			ret = -EINVAL;
-			goto error;
 		}
 		base->addr = prop_data[PRE_LUT3D_OFFSET].value[i];
 		base->len = prop_data[PRE_LUT3D_LEN].value[i];
-		snprintf(base->name, MAX_NAME_LEN, "%s-lut3d",
-				prop_data[PRE_LUT3D_BOUND_RCH].string[i]);
 
 		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d, features: 0x%lx\n",
 				base->name, base->id, base->addr, base->len, base->features);
@@ -1048,6 +1189,8 @@ static int dpu_parse_pre_hist(struct device_node *np,
 {
 	struct dpu_hw_base *base;
 	struct prop_data *prop_data;
+	bool use_os4_u32;
+	int off_cnt;
 	u32 prop_count = 0;
 	int i;
 	int ret;
@@ -1061,14 +1204,21 @@ static int dpu_parse_pre_hist(struct device_node *np,
 	if (ZERO_OR_NULL_PTR(prop_data))
 		return -ENOMEM;
 
-	ret = dpu_parse_dt_nodes(np, pre_hist_nodes, PRE_HIST_PROP_MAX, prop_data);
+	off_cnt = of_property_count_u32_elems(np, "pre-hist-offset");
+	use_os4_u32 = (off_cnt > 0) &&
+			dpu_prop_is_u32_rch_array(np, "pre-hist-bound-rch", (u32)off_cnt);
+	ret = dpu_parse_dt_nodes(np,
+			use_os4_u32 ? pre_hist_u32_nodes : pre_hist_nodes,
+			PRE_HIST_PROP_MAX, prop_data);
 	if (ret) {
 		DPU_ERROR("failed to parse pre hist nodes %d\n", ret);
 		goto error;
 	}
 
 	prop_count = prop_data[PRE_HIST_OFFSET].counts;
-	if (prop_count > PRE_HIST_MAX) {
+	if (prop_count > PRE_HIST_MAX ||
+			prop_data[PRE_HIST_LEN].counts != prop_count ||
+			prop_data[PRE_HIST_BOUND_RCH].counts != prop_count) {
 		DPU_ERROR("wrong pre hist property count %d/%d\n",
 				prop_count, PRE_HIST_MAX);
 		ret = -EINVAL;
@@ -1077,19 +1227,31 @@ static int dpu_parse_pre_hist(struct device_node *np,
 
 	for (i = 0; i < prop_count; i++) {
 		base = &dpu_cap->pre_hist[i].base;
-		if (!strcmp(prop_data[PRE_HIST_BOUND_RCH].string[i], "rch_v_0")) {
-			base->id = RCH_V_0;
+		if (use_os4_u32) {
+			u32 bound_rch = prop_data[PRE_HIST_BOUND_RCH].value[i];
+
+			if (bound_rch != RCH_V_0) {
+				DPU_ERROR("unsupported pre hist bound rch %u\n", bound_rch);
+				ret = -EINVAL;
+				goto error;
+			}
+			base->id = (int)bound_rch;
+			snprintf(base->name, MAX_NAME_LEN, "rch%u-hist", bound_rch);
 		} else {
-			DPU_ERROR("unsupported pre hist type: %s\n",
-					prop_data[PRE_HIST_BOUND_RCH].string[0]);
-			ret = -EINVAL;
-			goto error;
+			if (!strcmp(prop_data[PRE_HIST_BOUND_RCH].string[i], "rch_v_0")) {
+				base->id = RCH_V_0;
+			} else {
+				DPU_ERROR("unsupported pre hist type: %s\n",
+						prop_data[PRE_HIST_BOUND_RCH].string[0]);
+				ret = -EINVAL;
+				goto error;
+			}
+			snprintf(base->name, MAX_NAME_LEN, "%s-0",
+					prop_data[PRE_HIST_BOUND_RCH].string[i]);
 		}
 
 		base->addr = prop_data[PRE_HIST_OFFSET].value[i];
 		base->len = prop_data[PRE_HIST_LEN].value[i];
-		snprintf(base->name, MAX_NAME_LEN, "%s-0",
-				prop_data[PRE_HIST_BOUND_RCH].string[i]);
 
 		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d, features: 0x%lx\n",
 				base->name, base->id, base->addr, base->len, base->features);
@@ -1141,7 +1303,8 @@ static int dpu_parse_mixer(struct device_node *np,
 			set_bit(MIXER_PRIMARY, &mixer_base->features);
 			snprintf(mixer_base->name, MAX_NAME_LEN, "%s_%d",
 					"mixer", mixer_base->id);
-		} else if (!strcmp(prop_data[MIXER_TYPE].string[i], "writeback")) {
+		} else if (!strcmp(prop_data[MIXER_TYPE].string[i], "writeback") ||
+				!strcmp(prop_data[MIXER_TYPE].string[i], "third")) {
 			mixer_base->id = MIXER_0 + i;
 			set_bit(MIXER_WB, &mixer_base->features);
 			snprintf(mixer_base->name, MAX_NAME_LEN, "%s_%d",
@@ -1510,23 +1673,30 @@ static int dpu_parse_post_scaler(struct device_node *np,
 {
 	struct dpu_hw_base *base;
 	struct prop_data *prop_data;
+	bool use_os4;
 	u32 prop_count = 0;
 	int i;
 	int ret;
 
-	prop_data = kcalloc(POST_SCALER_PROP_MAX, sizeof(*prop_data), GFP_KERNEL);
+	use_os4 = of_property_read_bool(np, "post-scaler2d-offset");
+	prop_data = kcalloc(use_os4 ? POST_SCALER2D_PROP_MAX : POST_SCALER_PROP_MAX,
+			sizeof(*prop_data), GFP_KERNEL);
 	if (ZERO_OR_NULL_PTR(prop_data))
 		return -ENOMEM;
 
-	ret = dpu_parse_dt_nodes(np, post_scale_nodes,
-			POST_SCALER_PROP_MAX, prop_data);
+	ret = dpu_parse_dt_nodes(np,
+			use_os4 ? post_scaler2d_nodes : post_scale_nodes,
+			use_os4 ? POST_SCALER2D_PROP_MAX : POST_SCALER_PROP_MAX,
+			prop_data);
 	if (ret) {
 		DPU_ERROR("failed to parse post_scale nodes %d\n", ret);
 		goto error;
 	}
 
 	prop_count = prop_data[POST_SCALER_OFFSET].counts;
-	if (prop_count > POST_SCALER_MAX) {
+	if (prop_count > POST_SCALER_MAX ||
+			prop_data[POST_SCALER_LEN].counts != prop_count ||
+			(use_os4 && prop_data[POST_SCALER2D_BOUND_MIXER].counts != prop_count)) {
 		DPU_ERROR("wrong post_scale property count %d/%d\n",
 				prop_count, POST_SCALER_MAX);
 		ret = -EINVAL;
@@ -1538,9 +1708,22 @@ static int dpu_parse_post_scaler(struct device_node *np,
 
 		base->addr = prop_data[POST_SCALER_OFFSET].value[i];
 		base->len = prop_data[POST_SCALER_LEN].value[i];
-		base->id = POST_SCALER_0 + i;
-		snprintf(base->name, MAX_NAME_LEN, "%s_%d",
-				"post_scaler", base->id);
+		if (use_os4) {
+			u32 bound_mixer = prop_data[POST_SCALER2D_BOUND_MIXER].value[i];
+
+			if (bound_mixer >= POST_SCALER_MAX) {
+				DPU_ERROR("unsupported post scaler2d bound mixer %u\n",
+						bound_mixer);
+				ret = -EINVAL;
+				goto error;
+			}
+			base->id = POST_SCALER_0 + (int)bound_mixer;
+			snprintf(base->name, MAX_NAME_LEN, "mixer%u-scaler", bound_mixer);
+		} else {
+			base->id = POST_SCALER_0 + i;
+			snprintf(base->name, MAX_NAME_LEN, "%s_%d",
+					"post_scaler", base->id);
+		}
 
 		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d\n",
 				base->name, base->id, base->addr, base->len);
@@ -1642,7 +1825,38 @@ static int dpu_parse_dsc(struct device_node *np,
 	}
 
 	prop_count = prop_data[DSC_OFFSET].counts;
-	if (prop_count > DSC_MAX) {
+	/*
+	 * OS4 splits Pipe 0 dual-port DSC across entries 0 & 1 (0x29100 len 0x80,
+	 * 0x29180 len 0x80) and places Pipe 1 DP DSC at entry 2 (0x41100 len 0x100).
+	 * Merge adjacent Pipe 0 slices into DSC_0 so DSC_0_PORT1_OFFSET (+0x80) and
+	 * DSC_CUSTOM_OFFSET[0..1] match hardware registers identically.
+	 */
+	if (prop_count == DSC_MAX + 1 &&
+			prop_data[DSC_LEN].counts == prop_count &&
+			prop_data[DSC_OFFSET].value[1] ==
+				prop_data[DSC_OFFSET].value[0] + prop_data[DSC_LEN].value[0]) {
+		dsc_base = &dpu_cap->dsc[0].base;
+		dsc_base->addr = prop_data[DSC_OFFSET].value[0];
+		dsc_base->len = prop_data[DSC_LEN].value[0] + prop_data[DSC_LEN].value[1];
+		dsc_base->id = DSC_0;
+		snprintf(dsc_base->name, MAX_NAME_LEN, "%s_%d", "dsc", dsc_base->id);
+		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d\n",
+				dsc_base->name, dsc_base->id,
+				dsc_base->addr, dsc_base->len);
+
+		dsc_base = &dpu_cap->dsc[1].base;
+		dsc_base->addr = prop_data[DSC_OFFSET].value[2];
+		dsc_base->len = prop_data[DSC_LEN].value[2];
+		dsc_base->id = DSC_1;
+		snprintf(dsc_base->name, MAX_NAME_LEN, "%s_%d", "dsc", dsc_base->id);
+		DPU_DEBUG("name: %s, id: %d, addr: 0x%08x, len: %d\n",
+				dsc_base->name, dsc_base->id,
+				dsc_base->addr, dsc_base->len);
+
+		dpu_cap->dsc_count = DSC_MAX;
+		goto error;
+	}
+	if (prop_count > DSC_MAX || prop_data[DSC_LEN].counts != prop_count) {
 		DPU_ERROR("wrong dsc property count %d/%d\n",
 				prop_count, DSC_MAX);
 		ret = -EINVAL;

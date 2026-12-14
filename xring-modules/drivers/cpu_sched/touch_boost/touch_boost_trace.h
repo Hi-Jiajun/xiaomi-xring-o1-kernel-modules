@@ -11,43 +11,71 @@
 
 #include <linux/tracepoint.h>
 
-TRACE_EVENT(touch_boost_start,
-	TP_PROTO(u32 hwirq, int irq, u32 lim_ns, int cpu, u32 boost_type),
-	TP_ARGS(hwirq, irq, lim_ns, cpu, boost_type),
+TRACE_EVENT(idle_boost_start,
+	TP_PROTO(u32 hwirq, int irq, u32 lim_ns, int cpu),
+	TP_ARGS(hwirq, irq, lim_ns, cpu),
 	TP_STRUCT__entry(
 		__field(u32, hwirq)
 		__field(int, irq)
 		__field(u32, lim_ns)
 		__field(int, cpu)
-		__field(u32, boost_type)
 	),
 	TP_fast_assign(
 		__entry->hwirq = hwirq;
 		__entry->irq = irq;
 		__entry->lim_ns = lim_ns;
 		__entry->cpu = cpu;
-		__entry->boost_type = boost_type;
 	),
 	TP_printk(
-		"hwirq %u, irq %d, lim_ns %u, cpu %d, boost %s",
-		__entry->hwirq, __entry->irq, __entry->lim_ns,
-		__entry->cpu, __entry->boost_type ? "freq" : "idle"
+		"hwirq %u, irq %d, lim_ns %u, cpu %d",
+		__entry->hwirq, __entry->irq, __entry->lim_ns, __entry->cpu
 	)
 );
 
-TRACE_EVENT(touch_boost_end,
-	TP_PROTO(int cpu, u32 boost_type),
-	TP_ARGS(cpu, boost_type),
+TRACE_EVENT(idle_boost_end,
+	TP_PROTO(int cpu),
+	TP_ARGS(cpu),
 	TP_STRUCT__entry(
 		__field(int, cpu)
-		__field(u32, boost_type)
 	),
 	TP_fast_assign(
 		__entry->cpu = cpu;
-		__entry->boost_type = boost_type;
 	),
 	TP_printk(
-		"cpu %d, unboost %s", __entry->cpu, __entry->boost_type ? "freq" : "idle"
+		"cpu %d", __entry->cpu
+	)
+);
+
+TRACE_EVENT(freq_boost_start,
+	TP_PROTO(int cluster_id, int cpu, u32 lim_ns),
+	TP_ARGS(cluster_id, cpu, lim_ns),
+	TP_STRUCT__entry(
+		__field(int, cluster_id)
+		__field(int, cpu)
+		__field(u32, lim_ns)
+	),
+	TP_fast_assign(
+		__entry->cluster_id = cluster_id;
+		__entry->cpu = cpu;
+		__entry->lim_ns = lim_ns;
+	),
+	TP_printk(
+		"cluster %d, cpu %d, lim_ns %u",
+		__entry->cluster_id, __entry->cpu, __entry->lim_ns
+	)
+);
+
+TRACE_EVENT(freq_boost_end,
+	TP_PROTO(int cluster_id),
+	TP_ARGS(cluster_id),
+	TP_STRUCT__entry(
+		__field(int, cluster_id)
+	),
+	TP_fast_assign(
+		__entry->cluster_id = cluster_id;
+	),
+	TP_printk(
+		"cluster %d", __entry->cluster_id
 	)
 );
 

@@ -293,12 +293,12 @@ static int __init xring_k6_live_probe_init(void)
 	cookie = xring_dsi_panel_event_notifier_register_with_id(
 			XRING_PANEL_EVENT_TAG_PRIMARY,
 			XRING_PANEL_EVENT_CLIENT_PRIMARY_THERMAL,
-			0U, NULL, NULL);
+			DSI_PANEL_ID_PRIMARY, NULL, NULL);
 	CHK(IS_ERR_OR_NULL(cookie), "drm_panel_notif_null_cb");
 	cookie = xring_dsi_panel_event_notifier_register_with_id(
 			XRING_PANEL_EVENT_TAG_PRIMARY,
 			XRING_PANEL_EVENT_CLIENT_PRIMARY_THERMAL,
-			0U, dummy_panel_evt_cb, NULL);
+			DSI_PANEL_ID_PRIMARY, dummy_panel_evt_cb, NULL);
 	CHK(IS_ERR_OR_NULL(cookie), "drm_panel_notif_unprobed");
 	xring_panel_event_notifier_unregister(NULL);
 

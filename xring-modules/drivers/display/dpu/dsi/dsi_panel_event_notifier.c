@@ -163,16 +163,16 @@ EXPORT_SYMBOL(xring_panel_event_notifier_register);
 void *xring_dsi_panel_event_notifier_register_with_id(
 		enum xring_panel_event_tag tag,
 		enum xring_panel_event_client client,
-		u32 display_id,
+		enum xring_dsi_panel_id dsi_panel_id,
 		xring_panel_event_handler handler,
 		void *priv)
 {
 	struct dsi_display *display;
 
-	if (!handler || display_id >= 2U)
+	if (!handler || (u32)dsi_panel_id >= DSI_PANEL_ID_MAX)
 		return NULL;
 
-	display = dsi_display_get(display_id);
+	display = dsi_display_get((u8)dsi_panel_id);
 	if (!display || !display->panel || !display->panel->drm_panel.dev)
 		return NULL;
 

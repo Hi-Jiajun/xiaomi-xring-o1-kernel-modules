@@ -33,7 +33,6 @@ struct dvfs_volt_vote {
 };
 
 struct dvfs_vote_ops {
-	unsigned int (*get_volt)(struct dvfs_volt_vote *vote_inst);
 	int (*set_volt)(struct dvfs_volt_vote *vote_inst, unsigned int volt_level);
 	int (*wait_completed)(struct dvfs_volt_vote *vote_inst);
 	int (*is_low_temperature)(void);

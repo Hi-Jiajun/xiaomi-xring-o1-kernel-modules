@@ -47,7 +47,18 @@ struct strategy_fg_class_info {
 	void *data;
 };
 
+struct strategy_fg_class_strict_ops {
+	int (*strategy_fg_get_temp_strict)(void *data, int *temp);
+	int (*strategy_fg_get_voltage_strict)(void *data, int *volt);
+	int (*strategy_fg_get_fastcharge_strict)(void *data);
+};
+
 int strategy_class_fg_ops_register(void *data, struct strategy_fg_class_ops *ops);
+int strategy_class_fg_strict_ops_register(void *data,
+	const struct strategy_fg_class_strict_ops *ops);
+int strategy_class_fg_ops_get_temperature_strict(int *temp);
+int strategy_class_fg_ops_get_voltage_strict(int *volt);
+int strategy_class_fg_get_fastcharge_strict(void);
 int strategy_class_fg_ops_is_init_ok(void);
 int strategy_class_fg_ops_get_rawsoc(int *rawsoc);
 int strategy_class_fg_ops_get_rsoc(int *rsoc);

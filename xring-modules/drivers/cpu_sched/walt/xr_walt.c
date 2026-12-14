@@ -24,6 +24,15 @@ struct task_rtg {
 	unsigned int rtg_id;
 };
 
+#define XR_MAX_TASK_ARRAY_NUM		15
+#define XR_ACTUATOR_SET_TASK_ARRAY_IDX	37
+
+struct task_array_rtg {
+	unsigned int rtg_id;
+	unsigned int num;
+	pid_t pids[XR_MAX_TASK_ARRAY_NUM];
+};
+
 struct rtg_cpus {
 	unsigned int rtg_id;
 	unsigned int cpumask;
@@ -54,6 +63,12 @@ struct per_cpu_util {
 
 #define CMD_GET_SCHED_STAT	PERF_R_CMD(GET_SCHED_STAT, struct sched_stat)
 #define CMD_SET_TASK_RTG	PERF_W_CMD(SET_TASK_RTG, struct task_rtg)
+#define CMD_SET_TASK_ARRAY_RTG	PERF_W_CMD(XR_ACTUATOR_SET_TASK_ARRAY_IDX, struct task_array_rtg)
+
+_Static_assert(sizeof(struct task_array_rtg) == 68,
+	       "task_array_rtg must match OS4 68-byte ABI");
+_Static_assert(CMD_SET_TASK_ARRAY_RTG == 0x40447825U,
+	       "CMD_SET_TASK_ARRAY_RTG must match OS4 0x40447825");
 #define CMD_SET_RTG_CPUS	PERF_W_CMD(SET_RTG_CPUS, struct rtg_cpus)
 #define CMD_SET_RTG_UTIL	PERF_W_CMD(SET_RTG_UTIL, struct rtg_util)
 #define CMD_SET_RTG_LOCKFREQ	PERF_W_CMD(SET_RTG_LOCKFREQ, struct rtg_freq)
@@ -152,10 +167,17 @@ static int xr_set_group_ed_task_para(struct xr_ed_task *ed_task_config)
 void xr_get_group_prefer_cpus(struct task_struct *p, struct cpumask *perfer_cpus)
 {
 	struct walt_related_thread_group *grp = NULL;
-	struct walt_task_struct *wts =
-		(struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts;
 
-	grp = wts->grp;
+	if (unlikely(!perfer_cpus))
+		return;
+	if (unlikely(!p)) {
+		cpumask_setall(perfer_cpus);
+		return;
+	}
+
+	wts = (struct walt_task_struct *) xr_task_vendor_data(p);
+	grp = rcu_access_pointer(wts->grp);
 	if (grp != NULL && !cpumask_empty(&grp->xr_prefer_cpus))
 		cpumask_copy(perfer_cpus, &grp->xr_prefer_cpus);
 	else
@@ -165,10 +187,13 @@ void xr_get_group_prefer_cpus(struct task_struct *p, struct cpumask *perfer_cpus
 unsigned long xr_get_group_prefer_util(struct task_struct *p)
 {
 	struct walt_related_thread_group *grp = NULL;
-	struct walt_task_struct *wts =
-		(struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts;
 
-	grp = wts->grp;
+	if (unlikely(!p))
+		return 0;
+
+	wts = (struct walt_task_struct *) xr_task_vendor_data(p);
+	grp = rcu_access_pointer(wts->grp);
 	return grp ? grp->xr_util : 0;
 }
 
@@ -176,7 +201,7 @@ bool xr_is_task_prefer_cpu(struct task_struct *p, unsigned int cpu)
 {
 	struct walt_related_thread_group *grp = NULL;
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *) p->android_vendor_data1;
+		(struct walt_task_struct *) xr_task_vendor_data(p);
 
 	grp = wts->grp;
 	if (grp != NULL && !cpumask_empty(&grp->xr_prefer_cpus))
@@ -189,7 +214,7 @@ bool xr_can_migrate_task(struct task_struct *p, unsigned int src_cpu, unsigned i
 {
 	struct walt_related_thread_group *grp = NULL;
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *) p->android_vendor_data1;
+		(struct walt_task_struct *) xr_task_vendor_data(p);
 
 	grp = wts->grp;
 	if (grp != NULL && !cpumask_empty(&grp->xr_prefer_cpus))
@@ -273,7 +298,7 @@ static int xr_set_group_lockfreq(unsigned int grp_id, bool enable)
 void xr_get_task_running_sum(struct task_struct *p, u64 *load_sum, u64 *exec_sum)
 {
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *) p->android_vendor_data1;
+		(struct walt_task_struct *) xr_task_vendor_data(p);
 
 	if (load_sum != NULL)
 		*load_sum = wts->xr_running_load_sum;
@@ -287,7 +312,7 @@ void xr_update_task_running_sum(struct task_struct *p, struct rq *rq,
 				int event, u64 delta_exec, u64 delta_load)
 {
 	struct walt_related_thread_group *grp;
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
 
 	/* wait time not take into account */
@@ -364,7 +389,7 @@ void xr_account_yield_time(struct walt_task_struct *wts, u64 now)
 static u64 xr_get_yield_time(struct task_struct *p)
 {
 	struct walt_task_struct *wts =
-		(struct walt_task_struct *) p->android_vendor_data1;
+		(struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return wts->xr_yield_time_sum;
 }
@@ -577,6 +602,48 @@ static int perf_actuator_set_task_rtg(void __user *uarg)
 	return ret;
 }
 
+static int perf_actuator_set_task_array_rtg(void __user *uarg)
+{
+	struct task_array_rtg info;
+	unsigned int num, i;
+	int ret = 0;
+
+	if (uarg == NULL)
+		return -EINVAL;
+
+	memset(&info, 0, sizeof(info));
+	if (copy_from_user(&info, uarg, sizeof(info)))
+		return -EFAULT;
+
+	num = info.num;
+	if (num > XR_MAX_TASK_ARRAY_NUM)
+		return -EFAULT;
+
+	for (i = 0; i < num; i++) {
+		pid_t pid = info.pids[i];
+		struct task_struct *task;
+
+		if (pid <= 0)
+			continue;
+
+		rcu_read_lock();
+		task = find_task_by_vpid(pid);
+		if (task == NULL) {
+			rcu_read_unlock();
+			pr_err_ratelimited("task %d does not exist\n", pid);
+			continue;
+		}
+		ret = sched_set_group_id(task, info.rtg_id);
+		rcu_read_unlock();
+
+		if (ret != 0)
+			pr_err_ratelimited("set task %d to rtg %u failed (ret=%d)\n",
+					   pid, info.rtg_id, ret);
+	}
+
+	return ret;
+}
+
 static int perf_actuator_set_rtg_cpus(void __user *uarg)
 {
 	struct rtg_cpus rtg_cpus_val;
@@ -648,6 +715,7 @@ void xr_perf_actuator_init(void)
 {
 	register_perf_actuator(CMD_GET_SCHED_STAT, perf_actuator_get_sched_stat);
 	register_perf_actuator(CMD_SET_TASK_RTG, perf_actuator_set_task_rtg);
+	register_perf_actuator(CMD_SET_TASK_ARRAY_RTG, perf_actuator_set_task_array_rtg);
 	register_perf_actuator(CMD_SET_RTG_CPUS, perf_actuator_set_rtg_cpus);
 	register_perf_actuator(CMD_SET_RTG_UTIL, perf_actuator_set_rtg_util);
 	register_perf_actuator(CMD_SET_RTG_ROLLOVER, perf_actuator_set_rtg_rollover);

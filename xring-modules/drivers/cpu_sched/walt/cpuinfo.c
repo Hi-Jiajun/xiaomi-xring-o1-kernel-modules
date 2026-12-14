@@ -11,6 +11,8 @@
 #include <trace/hooks/cpuinfo.h>
 #endif
 
+#include "walt.h"
+
 static const char * const features[] = {" evtstrm", " dgh bti ecv afp wfxt"};
 static size_t feature_lengths[ARRAY_SIZE(features)];
 static size_t num_features = ARRAY_SIZE(features);

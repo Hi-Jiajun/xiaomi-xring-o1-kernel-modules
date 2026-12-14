@@ -1,231 +1,190 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- *  Command Priority Queueing i/o scheduler
+ *  Command Priority Queueing I/O scheduler (OS4.0.5.0 5-level QoS parity)
  */
-#include <linux/kernel.h>
-#include <linux/fs.h>
-#include <linux/blkdev.h>
-#include <linux/blk-mq.h>
+#include <linux/atomic.h>
 #include <linux/bio.h>
-#include <linux/module.h>
-#include <linux/slab.h>
-#include <linux/init.h>
-#include <linux/compiler.h>
-#include <linux/rbtree.h>
-#include <linux/sbitmap.h>
+#include <linux/blk-mq.h>
+#include <linux/blkdev.h>
 #include <linux/cgroup.h>
+#include <linux/compiler.h>
+#include <linux/ctype.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/ioprio.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/rbtree.h>
+#include <linux/rcupdate.h>
+#include <linux/sbitmap.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
 
+#include <soc/xring/qos_inherit.h>
 #include <trace/events/block.h>
 
-#include "../elevator.h"
-#include "../blk.h"
-#include "../blk-mq.h"
-#include "../blk-mq-debugfs.h"
-#include "../blk-mq-sched.h"
+#include "elevator.h"
+#include "blk.h"
+#include "blk-mq.h"
+#include "blk-mq-sched.h"
 
-static const int read_expire = HZ / 2;  /* max time before a read is submitted. */
-static const int write_expire = 5 * HZ; /* ditto for writes, these limits are SOFT! */
-/*
- * Time after which to dispatch lower priority requests even if higher
- * priority requests are pending.
- */
-static const int prio_aging_expire = 10 * HZ;
-static const int writes_starved = 2;    /* max times reads can starve a write */
-static const int fifo_batch = 16;       /* # of sequential requests treated as one
-				     by the above parameters. For throughput. */
+#define CPQ_DIR_READ		0U
+#define CPQ_DIR_WRITE		1U
+#define CPQ_DIR_COUNT		2U
 
-static const unsigned long cpq_fore_timeout = 4000 ; //for 40 times 4KB read (89*40 is almost equal 4000)
-static const unsigned long cpq_back_timeout = 1000 ;
+#define CPQ_LEVEL_COUNT		5U
+#define CPQ_QOS_LEVEL0_MIN	7U
+#define CPQ_QOS_LEVEL1_MIN	6U
+#define CPQ_SYSFS_BUF_MAX	128U
 
-//data from ufs4.0 + sm8650
-static const unsigned int ufs_timecost_table[2][8] = {
-   /*4   8    16   32   64   128  256  512*/
-	{89, 107, 118, 124, 151, 167, 197, 291},//read
-	{50, 54,  56,  61,  65,  86,  136, 168} //write
+static const int default_writes_starved = 2;
+static const int default_fifo_batch = 16;
+
+static const u32 default_level_budget[CPQ_LEVEL_COUNT] = {
+	8U, 4U, 2U, 1U, 1U,
 };
 
-
-static u64 cpq_slice_idle = NSEC_PER_SEC / 1000;
-static int cpq_io_threshold = 8;// which is 8 requests has inserted in scheduler but not completed in the whole system
-
-enum cpq_data_dir {
-	CPQ_READ		= READ,
-	CPQ_WRITE	= WRITE,
+static const u32 default_level_depth_pct[CPQ_LEVEL_COUNT] = {
+	100U, 100U, 100U, 75U, 50U,
 };
 
-enum { CPQ_DIR_COUNT = 2 };
-
-enum cpq_prio {
-	CPQ_RT_PRIO	= 0,
-	CPQ_BE_PRIO	= 1,
-	CPQ_IDLE_PRIO	= 2,
-	CPQ_PRIO_MAX	= 2,
+static const unsigned long default_prio_aging_expire[CPQ_LEVEL_COUNT] = {
+	1UL, 2UL, 4UL, 8UL, 16UL,
 };
 
-enum { CPQ_PRIO_COUNT = 3 };
-
-enum cpq_group {
-	FORE_GROUND = 0,
-	BACK_GROUND = 1,
-	GROUND_NUM = 2,
-};
-enum cpq_group_expiration {
-	GROUP_NO_MORE_REQUEST,
-	GROUP_TIMEOUT,
-	GROUP_PREEMPTED,
+struct io_stats_per_level {
+	u32 inserted;
+	u32 merged;
+	u32 dispatched;
+	atomic_t completed;
 };
 
-/*
- * I/O statistics per I/O priority. It is fine if these counters overflow.
- * What matters is that these counters are at least as wide as
- * log2(max_outstanding_requests).
- */
-struct io_stats_per_prio {
-	uint32_t inserted;
-	uint32_t merged;
-	uint32_t dispatched;
-	uint32_t completed;
-};
-
-/*
- * CPQ scheduler data per I/O priority (enum cpq_prio). Requests are
- * present on both sort_list[] and fifo_list[].
- */
-struct cpq_per_prio {
+struct cpq_per_level {
 	struct list_head dispatch;
 	struct rb_root sort_list[CPQ_DIR_COUNT];
 	struct list_head fifo_list[CPQ_DIR_COUNT];
-	/* Next request in FIFO order. Read, write or both are NULL. */
-	struct request *next_rq[CPQ_DIR_COUNT];
-	struct io_stats_per_prio stats;
-};
-
-struct cpq_per_group{
-	struct cpq_per_prio per_prio[CPQ_PRIO_COUNT];
-	unsigned long time_cost;
-	int time_out;
-	enum cpq_group_expiration last_expire_reason;
+	struct io_stats_per_level stats;
+	u32 budget;
+	u32 budget_used;
 };
 
 struct cpq_data {
-	/*
-	 * run time data
-	 */
-
-	struct cpq_per_group per_group[GROUND_NUM];
-	enum cpq_group in_service_group;
-
-	/* Data direction of latest dispatched request. */
-	enum cpq_data_dir last_dir;
-	unsigned int batching;		/* number of sequential requests made */
-	unsigned int starved;		/* times reads have starved writes */
-
-	/*
-	 * settings that change how the i/o scheduler behaves
-	 */
-	int fifo_expire[CPQ_DIR_COUNT];
+	struct cpq_per_level per_level[CPQ_LEVEL_COUNT];
+	u32 last_dir;
+	unsigned int batching;
+	unsigned int starved;
 	int fifo_batch;
 	int writes_starved;
 	int front_merges;
 	u32 async_depth;
-	int prio_aging_expire;
-
-	struct hrtimer idle_slice_timer;
-	u64 cpq_slice_idle;
+	unsigned long prio_aging_expire[CPQ_LEVEL_COUNT];
+	u32 level_depth_pct[CPQ_LEVEL_COUNT];
 	int cpq_log;
-	bool wait_request;
-	bool timer_flag;
-	int rq_in_driver[2];// 0 is asysnc, 1 is sync
-	int io_threshold;
-
 	spinlock_t lock;
-	spinlock_t zone_lock;
+	struct request_queue *queue;
 };
 
-/* Maps an I/O priority class to a CPQ scheduler priority. */
-static const enum cpq_prio ioprio_class_to_prio[] = {
-	[IOPRIO_CLASS_NONE]	= CPQ_BE_PRIO,
-	[IOPRIO_CLASS_RT]	= CPQ_RT_PRIO,
-	[IOPRIO_CLASS_BE]	= CPQ_BE_PRIO,
-	[IOPRIO_CLASS_IDLE]	= CPQ_IDLE_PRIO,
-};
+static inline unsigned int cpq_rq_dir(const struct request *rq)
+{
+	return rq_data_dir(rq) == WRITE ? CPQ_DIR_WRITE : CPQ_DIR_READ;
+}
+
+static inline unsigned int cpq_bio_dir(const struct bio *bio)
+{
+	return bio_data_dir(bio) == WRITE ? CPQ_DIR_WRITE : CPQ_DIR_READ;
+}
 
 static inline struct rb_root *
-cpq_rb_root(struct cpq_per_prio *per_prio, struct request *rq)
+cpq_rb_root(struct cpq_per_level *per_level, const struct request *rq)
 {
-	return &per_prio->sort_list[rq_data_dir(rq)];
+	return &per_level->sort_list[cpq_rq_dir(rq)];
 }
 
-/*
- * Returns the I/O priority class (IOPRIO_CLASS_*) that has been assigned to a
- * request.
- */
-static u8 cpq_rq_ioclass(struct request *rq)
+static inline u32 cpq_queued(const struct cpq_per_level *per_level)
 {
-	return IOPRIO_PRIO_CLASS(req_get_ioprio(rq));
+	return per_level->stats.inserted -
+	       (u32)atomic_read(&per_level->stats.completed);
 }
 
-/*
- * get the request before `rq' in sector-sorted order
- */
-static inline struct request *
-cpq_earlier_request(struct request *rq)
+static bool cpq_is_background_task(struct task_struct *task)
 {
-	struct rb_node *node = rb_prev(&rq->rb_node);
+	struct cgroup_subsys_state *css;
+	const char *name;
+	bool is_bg = true;
 
-	if (node)
-		return rb_entry_rq(node);
+	if (!task)
+		return true;
 
-	return NULL;
+	rcu_read_lock();
+	css = task_css(task, cpuset_cgrp_id);
+	if (css && css->cgroup && css->cgroup->kn && css->cgroup->kn->name) {
+		name = css->cgroup->kn->name;
+		is_bg = strncmp(name, "background", 11) == 0;
+	}
+	rcu_read_unlock();
+
+	return is_bg;
 }
 
-/*
- * get the request after `rq' in sector-sorted order
- */
-static inline struct request *
-cpq_latter_request(struct request *rq)
+static unsigned int cpq_classify_task_level(struct task_struct *task)
 {
-	struct rb_node *node = rb_next(&rq->rb_node);
+	if (task) {
+		u32 qos = get_qos_lvl(task);
 
-	if (node)
-		return rb_entry_rq(node);
+		if (qos >= CPQ_QOS_LEVEL0_MIN)
+			return 0U;
+		if (qos >= CPQ_QOS_LEVEL1_MIN)
+			return 1U;
+	}
 
-	return NULL;
+	return cpq_is_background_task(task) ? 3U : 2U;
 }
 
-static void
-cpq_add_rq_rb(struct cpq_per_prio *per_prio, struct request *rq)
+static unsigned int cpq_classify_rq_level(struct task_struct *task,
+					  const struct request *rq)
 {
-	struct rb_root *root = cpq_rb_root(per_prio, rq);
+	if (task) {
+		u32 qos = get_qos_lvl(task);
 
-	elv_rb_add(root, rq);
+		if (qos >= CPQ_QOS_LEVEL0_MIN)
+			return 0U;
+		if (qos >= CPQ_QOS_LEVEL1_MIN)
+			return 1U;
+	}
+
+	if (rq && rq->bio) {
+		u8 ioclass = IOPRIO_PRIO_CLASS(rq->bio->bi_ioprio);
+
+		if (ioclass == IOPRIO_CLASS_RT)
+			return 0U;
+		if (ioclass == IOPRIO_CLASS_IDLE &&
+		    cpq_is_background_task(task))
+			return 4U;
+	}
+
+	return cpq_is_background_task(task) ? 3U : 2U;
 }
 
-static inline void
-cpq_del_rq_rb(struct cpq_per_prio *per_prio, struct request *rq)
+static inline struct cpq_per_level *
+cpq_level_from_rq(struct cpq_data *cpqd, const struct request *rq)
 {
-	const enum cpq_data_dir data_dir = rq_data_dir(rq);
+	uintptr_t level = (uintptr_t)rq->elv.priv[1];
 
-	if (per_prio->next_rq[data_dir] == rq)
-		per_prio->next_rq[data_dir] = cpq_latter_request(rq);
-
-	elv_rb_del(cpq_rb_root(per_prio, rq), rq);
+	if (level >= CPQ_LEVEL_COUNT)
+		return NULL;
+	return &cpqd->per_level[level];
 }
 
-/*
- * remove rq from rbtree and fifo.
- */
 static void cpq_remove_request(struct request_queue *q,
-				    struct cpq_per_prio *per_prio,
-				    struct request *rq)
+			       struct cpq_per_level *per_level,
+			       struct request *rq)
 {
 	list_del_init(&rq->queuelist);
 
-	/*
-	 * We might not be on the rbtree, if we are doing an insert merge
-	 */
 	if (!RB_EMPTY_NODE(&rq->rb_node))
-		cpq_del_rq_rb(per_prio, rq);
+		elv_rb_del(cpq_rb_root(per_level, rq), rq);
 
 	elv_rqhash_del(q, rq);
 	if (q->last_merge == rq)
@@ -233,54 +192,37 @@ static void cpq_remove_request(struct request_queue *q,
 }
 
 static void cpq_request_merged(struct request_queue *q, struct request *req,
-			      enum elv_merge type)
+			       enum elv_merge type)
 {
 	struct cpq_data *cpqd = q->elevator->elevator_data;
-	const u8 ioprio_class = cpq_rq_ioclass(req);
-	const enum cpq_prio prio = ioprio_class_to_prio[ioprio_class];
-	struct cpq_per_prio *per_prio;
+	struct cpq_per_level *per_level = cpq_level_from_rq(cpqd, req);
 
-	if(req->elv.priv[1]){
-		per_prio = &cpqd->per_group[BACK_GROUND].per_prio[prio];
-	}else{
-		per_prio = &cpqd->per_group[FORE_GROUND].per_prio[prio];
-	}
+	if (!per_level)
+		return;
 
-	/*
-	 * if the merge was a front merge, we need to reposition request
-	 */
 	if (type == ELEVATOR_FRONT_MERGE) {
-		elv_rb_del(cpq_rb_root(per_prio, req), req);
-		cpq_add_rq_rb(per_prio, req);
+		struct rb_root *root = cpq_rb_root(per_level, req);
+
+		elv_rb_del(root, req);
+		elv_rb_add(root, req);
 	}
 }
 
-/*
- * Callback function that is invoked after @next has been merged into @req.
- */
 static void cpq_merged_requests(struct request_queue *q, struct request *req,
-			       struct request *next)
+				struct request *next)
 {
 	struct cpq_data *cpqd = q->elevator->elevator_data;
-	const u8 ioprio_class = cpq_rq_ioclass(next);
-	const enum cpq_prio prio = ioprio_class_to_prio[ioprio_class];
-	struct cpq_per_prio *per_prio;
+	struct cpq_per_level *per_level = cpq_level_from_rq(cpqd, next);
 
 	lockdep_assert_held(&cpqd->lock);
 
-	if(next->elv.priv[1]){
-		per_prio = &cpqd->per_group[BACK_GROUND].per_prio[prio];
-	}else{
-		per_prio = &cpqd->per_group[FORE_GROUND].per_prio[prio];
-	}
+	if (!per_level)
+		return;
 
-	per_prio->stats.merged++;
+	per_level->stats.merged++;
 
-	/*
-	 * if next expires before rq, assign its expire time to rq
-	 * and move into next position (next will be deleted) in fifo
-	 */
-	if ((req->elv.priv[1] == next->elv.priv[1]) && (!list_empty(&req->queuelist) && !list_empty(&next->queuelist))) {
+	if (req->elv.priv[1] == next->elv.priv[1] &&
+	    !list_empty(&req->queuelist) && !list_empty(&next->queuelist)) {
 		if (time_before((unsigned long)next->fifo_time,
 				(unsigned long)req->fifo_time)) {
 			list_move(&req->queuelist, &next->queuelist);
@@ -288,684 +230,313 @@ static void cpq_merged_requests(struct request_queue *q, struct request *req,
 		}
 	}
 
-	/*
-	 * kill knowledge of next, this one is a goner
-	 */
-	cpq_remove_request(q, per_prio, next);
+	cpq_remove_request(q, per_level, next);
 }
 
-/*
- * move an entry to dispatch queue
- */
-static void
-cpq_move_request(struct cpq_data *cpqd, struct cpq_per_prio *per_prio,
-		      struct request *rq)
+static inline struct request *
+cpq_fifo_head(struct cpq_per_level *per_level, unsigned int data_dir)
 {
-	const enum cpq_data_dir data_dir = rq_data_dir(rq);
-
-	per_prio->next_rq[data_dir] = cpq_latter_request(rq);
-
-	/*
-	 * take it off the sort and fifo list
-	 */
-	cpq_remove_request(rq->q, per_prio, rq);
-}
-
-/* Number of requests queued for a given priority level. */
-static u32 cpq_queued(struct cpq_data *cpqd, struct cpq_per_group *cpq_group, enum cpq_prio prio)
-{
-	const struct io_stats_per_prio *stats = &cpq_group->per_prio[prio].stats;
-
-	lockdep_assert_held(&cpqd->lock);
-
-	return stats->inserted - stats->completed;
-}
-
-/*
- * cpq_check_fifo returns 0 if there are no expired requests on the fifo,
- * 1 otherwise. Requires !list_empty(&cpqd->fifo_list[data_dir])
- */
-static inline int cpq_check_fifo(struct cpq_per_prio *per_prio,
-				      enum cpq_data_dir data_dir)
-{
-	struct request *rq = rq_entry_fifo(per_prio->fifo_list[data_dir].next);
-
-	/*
-	 * rq is expired!
-	 */
-	if (time_after_eq(jiffies, (unsigned long)rq->fifo_time))
-		return 1;
-
-	return 0;
-}
-
-/*
- * Check if rq has a sequential request preceding it.
- */
-static bool cpq_is_seq_write(struct cpq_data *cpqd, struct request *rq)
-{
-	struct request *prev = cpq_earlier_request(rq);
-
-	if (!prev)
-		return false;
-
-	return blk_rq_pos(prev) + blk_rq_sectors(prev) == blk_rq_pos(rq);
-}
-
-/*
- * Skip all write requests that are sequential from @rq, even if we cross
- * a zone boundary.
- */
-static struct request *cpq_skip_seq_writes(struct cpq_data *cpqd,
-						struct request *rq)
-{
-	sector_t pos = blk_rq_pos(rq);
-	sector_t skipped_sectors = 0;
-
-	while (rq) {
-		if (blk_rq_pos(rq) != pos + skipped_sectors)
-			break;
-		skipped_sectors += blk_rq_sectors(rq);
-		rq = cpq_latter_request(rq);
-	}
-
-	return rq;
-}
-
-/*
- * For the specified data direction, return the next request to
- * dispatch using arrival ordered lists.
- */
-static struct request *
-cpq_fifo_request(struct cpq_data *cpqd, struct cpq_per_prio *per_prio,
-		      enum cpq_data_dir data_dir)
-{
-	struct request *rq;
-	unsigned long flags;
-
-	if (list_empty(&per_prio->fifo_list[data_dir]))
+	if (data_dir >= CPQ_DIR_COUNT ||
+	    list_empty(&per_level->fifo_list[data_dir]))
 		return NULL;
 
-	rq = rq_entry_fifo(per_prio->fifo_list[data_dir].next);
-	if (data_dir == CPQ_READ || !blk_queue_is_zoned(rq->q))
-		return rq;
-
-	/*
-	 * Look for a write request that can be dispatched, that is one with
-	 * an unlocked target zone. For some HDDs, breaking a sequential
-	 * write stream can lead to lower throughput, so make sure to preserve
-	 * sequential write streams, even if that stream crosses into the next
-	 * zones and these zones are unlocked.
-	 */
-	spin_lock_irqsave(&cpqd->zone_lock, flags);
-	list_for_each_entry(rq, &per_prio->fifo_list[CPQ_WRITE], queuelist) {
-		if (blk_req_can_dispatch_to_zone(rq) &&
-		    (blk_queue_nonrot(rq->q) ||
-		     !cpq_is_seq_write(cpqd, rq)))
-			goto out;
-	}
-	rq = NULL;
-out:
-	spin_unlock_irqrestore(&cpqd->zone_lock, flags);
-
-	return rq;
+	return rq_entry_fifo(per_level->fifo_list[data_dir].next);
 }
 
-/*
- * For the specified data direction, return the next request to
- * dispatch using sector position sorted lists.
- */
-static struct request *
-cpq_next_request(struct cpq_data *cpqd, struct cpq_per_prio *per_prio,
-		      enum cpq_data_dir data_dir)
-{
-	struct request *rq;
-	unsigned long flags;
-
-	rq = per_prio->next_rq[data_dir];
-	if (!rq)
-		return NULL;
-
-	if (data_dir == CPQ_READ || !blk_queue_is_zoned(rq->q))
-		return rq;
-
-	/*
-	 * Look for a write request that can be dispatched, that is one with
-	 * an unlocked target zone. For some HDDs, breaking a sequential
-	 * write stream can lead to lower throughput, so make sure to preserve
-	 * sequential write streams, even if that stream crosses into the next
-	 * zones and these zones are unlocked.
-	 */
-	spin_lock_irqsave(&cpqd->zone_lock, flags);
-	while (rq) {
-		if (blk_req_can_dispatch_to_zone(rq))
-			break;
-		if (blk_queue_nonrot(rq->q))
-			rq = cpq_latter_request(rq);
-		else
-			rq = cpq_skip_seq_writes(cpqd, rq);
-	}
-	spin_unlock_irqrestore(&cpqd->zone_lock, flags);
-
-	return rq;
-}
-
-/*
- * Returns true if and only if @rq started after @latest_start where
- * @latest_start is in jiffies.
- */
-static bool started_after(struct cpq_data *cpqd, struct request *rq,
-			  unsigned long latest_start)
-{
-	unsigned long start_time = (unsigned long)rq->fifo_time;
-
-	start_time -= cpqd->fifo_expire[rq_data_dir(rq)];
-
-	return time_after(start_time, latest_start);
-}
-
-static void cpq_update_group_cost(const struct request * rq, struct cpq_per_group *cpq_group)
-{
-	enum cpq_data_dir data_dir = rq_data_dir(rq);
-	unsigned int data_len = blk_rq_bytes(rq);
-	if(data_len <= 4096){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][0]; //0k~4k
-	}else if(data_len > 4096 && data_len <= 8192){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][1]; //4k~8k
-	}else if(data_len > 8192 && data_len <= 16384){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][2]; //8k~16k
-	}else if(data_len > 16384 && data_len <= 32768){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][3]; //16k~32k
-	}else if(data_len > 32768 && data_len <= 65536){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][4]; //32k~64k
-	}else if(data_len > 65536 && data_len <= 131072){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][5]; //64k~128k
-	}else if(data_len > 131072 && data_len <= 262144){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][6]; //128k~256k
-	}else if(data_len > 262144 && data_len <= 524288){
-		cpq_group->time_cost += ufs_timecost_table[data_dir][7]; //256K~512k
-	}else{
-		cpq_group->time_cost += ufs_timecost_table[data_dir][7]; //512k~
-	}
-}
-
-/*
- * cpq_dispatch_requests selects the best request according to
- * read/write expire, fifo_batch, etc and with a start time <= @latest_start.
- */
 static struct request *__cpq_dispatch_request(struct cpq_data *cpqd,
-					     struct cpq_per_prio *per_prio,
-					     unsigned long latest_start)
+					      struct cpq_per_level *per_level,
+					      unsigned long latest_start)
 {
-	struct request *rq, *next_rq;
-	enum cpq_data_dir data_dir;
-	enum cpq_prio prio;
-	u8 ioprio_class;
-	struct cpq_per_group *cpq_group;
+	struct request *rq;
+	unsigned int data_dir;
+	unsigned int last_dir = cpqd->last_dir < CPQ_DIR_COUNT ?
+				cpqd->last_dir : CPQ_DIR_WRITE;
+	int fifo_batch = READ_ONCE(cpqd->fifo_batch);
+	int writes_starved = READ_ONCE(cpqd->writes_starved);
 
 	lockdep_assert_held(&cpqd->lock);
 
-	if (!list_empty(&per_prio->dispatch)) {
-		rq = list_first_entry(&per_prio->dispatch, struct request,
+	if (!list_empty(&per_level->dispatch)) {
+		rq = list_first_entry(&per_level->dispatch, struct request,
 				      queuelist);
-		if (started_after(cpqd, rq, latest_start))
+		if (time_after((unsigned long)rq->fifo_time, latest_start))
 			return NULL;
 		list_del_init(&rq->queuelist);
 		goto done;
 	}
 
-	/*
-	 * batches are currently reads XOR writes
-	 */
-	rq = cpq_next_request(cpqd, per_prio, cpqd->last_dir);
-	if (rq && cpqd->batching < cpqd->fifo_batch)
-		/* we have a next request are still entitled to batch */
+	rq = cpq_fifo_head(per_level, last_dir);
+	if (rq && fifo_batch > 0 && cpqd->batching < (unsigned int)fifo_batch)
 		goto dispatch_request;
 
-	/*
-	 * at this point we are not running a batch. select the appropriate
-	 * data direction (read / write)
-	 */
+	if (!list_empty(&per_level->fifo_list[CPQ_DIR_READ])) {
+		if (unlikely(RB_EMPTY_ROOT(&per_level->sort_list[CPQ_DIR_READ]))) {
+			pr_warn_once("cpq: read fifo non-empty with empty rbtree\n");
+			return NULL;
+		}
 
-	if (!list_empty(&per_prio->fifo_list[CPQ_READ])) {
-		BUG_ON(RB_EMPTY_ROOT(&per_prio->sort_list[CPQ_READ]));
-
-		if (cpq_fifo_request(cpqd, per_prio, CPQ_WRITE) &&
-		    (cpqd->starved++ >= cpqd->writes_starved))
+		if (cpq_fifo_head(per_level, CPQ_DIR_WRITE) &&
+		    (writes_starved <= 0 ||
+		     cpqd->starved++ >= (unsigned int)writes_starved))
 			goto dispatch_writes;
 
-		data_dir = CPQ_READ;
-
+		data_dir = CPQ_DIR_READ;
 		goto dispatch_find_request;
 	}
 
-	/*
-	 * there are either no reads or writes have been starved
-	 */
-
-	if (!list_empty(&per_prio->fifo_list[CPQ_WRITE])) {
+	if (!list_empty(&per_level->fifo_list[CPQ_DIR_WRITE])) {
 dispatch_writes:
-		BUG_ON(RB_EMPTY_ROOT(&per_prio->sort_list[CPQ_WRITE]));
+		if (unlikely(RB_EMPTY_ROOT(&per_level->sort_list[CPQ_DIR_WRITE]))) {
+			pr_warn_once("cpq: write fifo non-empty with empty rbtree\n");
+			return NULL;
+		}
 
-		cpqd->starved = 0;
-
-		data_dir = CPQ_WRITE;
-
+		cpqd->starved = 0U;
+		data_dir = CPQ_DIR_WRITE;
 		goto dispatch_find_request;
 	}
 
 	return NULL;
 
 dispatch_find_request:
-	/*
-	 * we are not running a batch, find best request for selected data_dir
-	 */
-	next_rq = cpq_next_request(cpqd, per_prio, data_dir);
-	if (cpq_check_fifo(per_prio, data_dir) || !next_rq) {
-		/*
-		 * A deadline has expired, the last request was in the other
-		 * direction, or we have run out of higher-sectored requests.
-		 * Start again from the request with the earliest expiry time.
-		 */
-		rq = cpq_fifo_request(cpqd, per_prio, data_dir);
-	} else {
-		/*
-		 * The last req was the same dir and we have a next request in
-		 * sort order. No expired requests so continue on from here.
-		 */
-		rq = next_rq;
-	}
-
-	/*
-	 * For a zoned block device, if we only have writes queued and none of
-	 * them can be dispatched, rq will be NULL.
-	 */
+	rq = cpq_fifo_head(per_level, data_dir);
 	if (!rq)
 		return NULL;
 
 	cpqd->last_dir = data_dir;
-	cpqd->batching = 0;
+	cpqd->batching = 0U;
 
 dispatch_request:
-	if (started_after(cpqd, rq, latest_start))
+	if (time_after((unsigned long)rq->fifo_time, latest_start))
 		return NULL;
 
-	/*
-	 * rq is the selected appropriate request.
-	 */
 	cpqd->batching++;
-	cpq_move_request(cpqd, per_prio, rq);
+	cpq_remove_request(rq->q, per_level, rq);
 done:
-	ioprio_class = cpq_rq_ioclass(rq);
-	prio = ioprio_class_to_prio[ioprio_class];
-	if(rq->elv.priv[1]){
-		cpq_group = &cpqd->per_group[BACK_GROUND];
-	}else{
-		cpq_group = &cpqd->per_group[FORE_GROUND];
-	}
-
-	cpq_update_group_cost(rq, cpq_group);
-	cpq_group->per_prio[prio].stats.dispatched++;
-	/*
-	 * If the request needs its target zone locked, do it.
-	 */
-	blk_req_zone_write_lock(rq);
+	per_level->stats.dispatched++;
 	rq->rq_flags |= RQF_STARTED;
 	return rq;
 }
 
-/*
- * Check whether there are any requests with priority other than CPQ_RT_PRIO
- * that were inserted more than prio_aging_expire jiffies ago.
- */
-static struct request *cpq_dispatch_prio_aged_requests(struct cpq_data *cpqd,
-							  struct cpq_per_group *cpq_group,
-						      unsigned long now)
+static inline bool cpq_level_has_queued(const struct cpq_per_level *pl)
 {
-	struct request *rq;
-	enum cpq_prio prio;
-	int prio_cnt;
-
-	lockdep_assert_held(&cpqd->lock);
-
-	prio_cnt = !!cpq_queued(cpqd, cpq_group, CPQ_RT_PRIO) + !!cpq_queued(cpqd, cpq_group, CPQ_BE_PRIO) +
-		   !!cpq_queued(cpqd, cpq_group, CPQ_IDLE_PRIO);
-	if (prio_cnt < 2)
-		return NULL;
-
-	for (prio = CPQ_BE_PRIO; prio <= CPQ_PRIO_MAX; prio++) {
-		rq = __cpq_dispatch_request(cpqd, &cpq_group->per_prio[prio],
-					   now - cpqd->prio_aging_expire);
-		if (rq)
-			return rq;
-	}
-
-	return NULL;
+	return !list_empty(&pl->dispatch) ||
+	       !list_empty(&pl->fifo_list[CPQ_DIR_READ]) ||
+	       !list_empty(&pl->fifo_list[CPQ_DIR_WRITE]);
 }
 
-static bool cpq_no_work_for_prio(struct cpq_per_prio *per_prio){
-	return list_empty_careful(&per_prio->dispatch) &&
-		list_empty_careful(&per_prio->fifo_list[CPQ_READ]) &&
-		list_empty_careful(&per_prio->fifo_list[CPQ_WRITE]);
-}
-
-static enum hrtimer_restart cpq_idle_slice_timer(struct hrtimer *timer)
-{
-	struct cpq_data *cpqd = container_of(timer, struct cpq_data,
-					     idle_slice_timer);
-	unsigned long flags;
-
-	spin_lock_irqsave(&cpqd->lock, flags);
-	
-	cpqd->wait_request = 0;
-
-	if(cpqd->cpq_log){
-		pr_err("cpq:%s %d  pid: %d\n", __func__, __LINE__, current->pid);
-	}
-	spin_unlock_irqrestore(&cpqd->lock, flags);
-
-	return HRTIMER_NORESTART;
-}
-
-static void cpq_arm_slice_timer(struct cpq_data *cpqd)
-{
-	u64 sl;
-
-	sl = cpqd->cpq_slice_idle;
-
-	cpqd->wait_request = 1;
-
-	if(cpqd->cpq_log){
-		pr_err("cpq:%s %d hrtimer_start  pid: %d sl : %llu\n", __func__, __LINE__, current->pid, sl);
-	}
-
-	hrtimer_start(&cpqd->idle_slice_timer, ns_to_ktime(sl),
-		      HRTIMER_MODE_REL);
-}
-
-static bool cpq_group_no_more_request(struct cpq_per_group *cpq_group)
-{
-	enum cpq_prio prio;
-
-	for (prio = 0; prio <= CPQ_PRIO_MAX; prio++)
-		if (!cpq_no_work_for_prio(&cpq_group->per_prio[prio]))
-			return false;
-
-	return true;
-}
-
-
-static struct cpq_per_group *cpq_select_group(struct cpq_data *cpqd)
-{
-	struct cpq_per_group *cpq_group;
-	struct cpq_per_group *cpq_off_service_group;
-	int off_service_group;
-	// first select will start at 0, which is FORE_GROUND
-
-	cpq_group = &cpqd->per_group[cpqd->in_service_group];
- 
-	off_service_group = !cpqd->in_service_group;
-	cpq_off_service_group = &cpqd->per_group[off_service_group];
-
-	if(cpq_group->time_cost >= cpq_group->time_out){
-		if(cpq_group_no_more_request(cpq_off_service_group)){
-			goto keep_group;
-		}
-		cpq_group->last_expire_reason = GROUP_TIMEOUT;
-		cpq_group->time_cost = 0;
-		cpqd->in_service_group = !cpqd->in_service_group;
-		return &cpqd->per_group[cpqd->in_service_group];
-	}
-
-	if(cpq_group_no_more_request(cpq_group)){
-		if(!cpqd->in_service_group && cpqd->wait_request){
-			goto keep_group;
-		}
-		if(!cpqd->in_service_group && !cpqd->wait_request && cpqd->timer_flag && (cpqd->rq_in_driver[0] + cpqd->rq_in_driver[1]) >= cpqd->io_threshold){
-			//start timer only if there is a lot I/O pressure in the whole system
-			cpq_arm_slice_timer(cpqd);
-			cpqd->timer_flag = 0;
-			goto keep_group;
-		}
-		cpq_group->last_expire_reason = GROUP_NO_MORE_REQUEST;
-		cpqd->in_service_group = !cpqd->in_service_group;
-		return &cpqd->per_group[cpqd->in_service_group];
-	}
-
-	if(cpqd->wait_request && cpqd->in_service_group == FORE_GROUND){
-		hrtimer_try_to_cancel(&cpqd->idle_slice_timer);
-		cpqd->wait_request = 0;
-	}
-
-	if(cpqd->in_service_group == BACK_GROUND){
-		if(!cpq_group_no_more_request(&cpqd->per_group[FORE_GROUND]) && 
-		cpqd->per_group[FORE_GROUND].last_expire_reason == GROUP_NO_MORE_REQUEST){
-			cpq_group->last_expire_reason = GROUP_PREEMPTED;
-			cpqd->in_service_group = !cpqd->in_service_group;
-			return &cpqd->per_group[cpqd->in_service_group];
-		}
-	}
-keep_group:
-
-	return &cpqd->per_group[cpqd->in_service_group];
-}
-
-static struct request *cpq_fb_dispatch_request(struct cpq_data *cpqd, struct cpq_per_group *cpq_group)
-{
-	const unsigned long now = jiffies;
-	struct request *rq;
-	enum cpq_prio prio;
-
-	rq = cpq_dispatch_prio_aged_requests(cpqd, cpq_group, now);
-	if (rq)
-		return rq;
-
-	/*
-	 * Next, dispatch requests in priority order. Ignore lower priority
-	 * requests if any higher priority requests are pending.
-	 */
-	for (prio = 0; prio <= CPQ_PRIO_MAX; prio++) {
-		rq = __cpq_dispatch_request(cpqd, &cpq_group->per_prio[prio], now);
-		if (rq || cpq_queued(cpqd, cpq_group, prio))
-			return rq;
-	}
-	return rq;
-}
-
-/*
- * Called from blk_mq_run_hw_queue() -> __blk_mq_sched_dispatch_requests().
- *
- * One confusing aspect here is that we get called for a specific
- * hardware queue, but we may return a request that is for a
- * different hardware queue. This is because mq-deadline has shared
- * state for all hardware queues, in terms of sorting, FIFOs, etc.
- */
 static struct request *cpq_dispatch_request(struct blk_mq_hw_ctx *hctx)
 {
 	struct cpq_data *cpqd = hctx->queue->elevator->elevator_data;
-	struct cpq_per_group *cpq_group;
-	struct request *rq;
+	unsigned int fallback_lvl = CPQ_LEVEL_COUNT;
+	struct request *rq = NULL;
+	const unsigned long now = jiffies;
+	unsigned int level;
 
 	spin_lock_irq(&cpqd->lock);
 
-	cpq_group = cpq_select_group(cpqd);
-	rq = cpq_fb_dispatch_request(cpqd, cpq_group);
+	/* Phase 1: dispatch any request past its per-level aging deadline. */
+	for (level = 0U; level < CPQ_LEVEL_COUNT; level++) {
+		struct cpq_per_level *pl = &cpqd->per_level[level];
 
-	if(rq && !rq->elv.priv[1]){
-		cpqd->timer_flag = 1;
+		if (cpq_queued(pl) == 0U)
+			continue;
+		rq = __cpq_dispatch_request(cpqd, pl,
+					    now - cpqd->prio_aging_expire[level]);
+		if (rq)
+			goto account;
+	}
+
+	/* Phase 2: strict priority for level 0 (critical QoS / RT). */
+	if (cpq_queued(&cpqd->per_level[0]) != 0U) {
+		rq = __cpq_dispatch_request(cpqd, &cpqd->per_level[0], now);
+		if (rq)
+			goto account;
+	}
+
+	/* Phase 3: weighted budget dispatch across levels 1..4. */
+	for (level = 1U; level < CPQ_LEVEL_COUNT; level++) {
+		struct cpq_per_level *pl = &cpqd->per_level[level];
+
+		if (cpq_queued(pl) == 0U || !cpq_level_has_queued(pl))
+			continue;
+		if (pl->budget_used < pl->budget) {
+			rq = __cpq_dispatch_request(cpqd, pl, now);
+			if (rq)
+				goto account;
+		} else if (fallback_lvl == CPQ_LEVEL_COUNT) {
+			fallback_lvl = level;
+		}
+	}
+
+	/* Phase 4: all active levels exhausted budgets; refill and retry. */
+	if (fallback_lvl < CPQ_LEVEL_COUNT) {
+		for (level = 0U; level < CPQ_LEVEL_COUNT; level++)
+			cpqd->per_level[level].budget_used = 0U;
+		for (level = fallback_lvl; level < CPQ_LEVEL_COUNT; level++) {
+			struct cpq_per_level *pl = &cpqd->per_level[level];
+
+			if (!cpq_level_has_queued(pl))
+				continue;
+			rq = __cpq_dispatch_request(cpqd, pl, now);
+			if (rq)
+				break;
+		}
+	}
+
+account:
+	if (rq) {
+		struct cpq_per_level *owner = rq->elv.priv[0];
+
+		if (owner)
+			owner->budget_used++;
 	}
 
 	spin_unlock_irq(&cpqd->lock);
-
 	return rq;
 }
 
-/*
- * Called by __blk_mq_alloc_request(). The shallow_depth value set by this
- * function is used by __blk_mq_get_tag().
- */
 static void cpq_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data)
 {
 	struct cpq_data *cpqd = data->q->elevator->elevator_data;
+	u32 depth = READ_ONCE(cpqd->async_depth);
+	unsigned int level;
+	u32 pct;
 
 	/* Do not throttle synchronous reads. */
 	if (op_is_sync(opf) && !op_is_write(opf))
 		return;
 
+	level = cpq_classify_task_level(current);
+	pct = READ_ONCE(cpqd->level_depth_pct[level]);
+	if (pct > 100U)
+		pct = 100U;
+
 	/*
-	 * Throttle asynchronous requests and writes such that these requests
-	 * do not block the allocation of synchronous requests.
+	 * Never leave shallow_depth == 0: Linux 6.18 __blk_mq_get_tag() treats
+	 * shallow_depth == 0 as unlimited (disabling throttling entirely).
 	 */
-	data->shallow_depth = cpqd->async_depth;
+	data->shallow_depth = max(1U, (u32)(((u64)depth * pct) / 100ULL));
 }
 
-/* Called by blk_mq_update_nr_requests(). */
-static void cpq_depth_updated(struct blk_mq_hw_ctx *hctx)
+static void cpq_depth_updated(struct request_queue *q)
 {
-	struct request_queue *q = hctx->queue;
 	struct cpq_data *cpqd = q->elevator->elevator_data;
-	struct blk_mq_tags *tags = hctx->sched_tags;
+	struct blk_mq_hw_ctx *hctx;
+	unsigned long i;
+	u32 nr = (u32)min_t(unsigned long, q->nr_requests,
+			    (unsigned long)INT_MAX);
 
-	cpqd->async_depth = max(1UL, 3 * q->nr_requests / 4);
+	WRITE_ONCE(cpqd->async_depth, max(1U, nr));
 
-	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags, cpqd->async_depth);
-}
-
-/* Called by blk_mq_init_hctx() and blk_mq_init_sched(). */
-static int cpq_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
-{
-	cpq_depth_updated(hctx);
-	return 0;
+	queue_for_each_hw_ctx(q, hctx, i) {
+		if (hctx && hctx->sched_tags)
+			sbitmap_queue_min_shallow_depth(
+				&hctx->sched_tags->bitmap_tags, 1U);
+	}
 }
 
 static void cpq_exit_sched(struct elevator_queue *e)
 {
 	struct cpq_data *cpqd = e->elevator_data;
-	enum cpq_prio prio;
-	enum cpq_group group;
+	unsigned int level;
 
-	for (group = 0; group < GROUND_NUM; group++){
-		for (prio = 0; prio <= CPQ_PRIO_MAX; prio++) {
-			struct cpq_per_prio *per_prio = &cpqd->per_group[group].per_prio[prio];
-			const struct io_stats_per_prio *stats = &per_prio->stats;
-			uint32_t queued;
+	for (level = 0U; level < CPQ_LEVEL_COUNT; level++) {
+		struct cpq_per_level *pl = &cpqd->per_level[level];
+		const struct io_stats_per_level *stats = &pl->stats;
+		u32 queued;
 
-			WARN_ON_ONCE(!list_empty(&per_prio->fifo_list[CPQ_READ]));
-			WARN_ON_ONCE(!list_empty(&per_prio->fifo_list[CPQ_WRITE]));
+		if (!list_empty(&pl->dispatch))
+			pr_warn_once("cpq: non-empty dispatch list on exit level %u\n",
+				     level);
+		if (!list_empty(&pl->fifo_list[CPQ_DIR_READ]))
+			pr_warn_once("cpq: non-empty read fifo on exit level %u\n",
+				     level);
+		if (!list_empty(&pl->fifo_list[CPQ_DIR_WRITE]))
+			pr_warn_once("cpq: non-empty write fifo on exit level %u\n",
+				     level);
 
-			spin_lock_irq(&cpqd->lock);
-			queued = cpq_queued(cpqd, &cpqd->per_group[group], prio);
-			spin_unlock_irq(&cpqd->lock);
+		spin_lock_irq(&cpqd->lock);
+		queued = cpq_queued(pl);
+		spin_unlock_irq(&cpqd->lock);
 
-			WARN_ONCE(queued != 0,
-				"statistics for group %s priority %d: i %u m %u d %u c %u\n",
-				group ? "back" : "fore",
-				prio, stats->inserted, stats->merged,
-				stats->dispatched, stats->completed);
-		}
+		if (queued != 0U)
+			pr_warn_once("statistics for level %u: i %u m %u d %u c %u\n",
+				     level, stats->inserted, stats->merged,
+				     stats->dispatched,
+				     (u32)atomic_read(&stats->completed));
 	}
-
-	hrtimer_cancel(&cpqd->idle_slice_timer);
 
 	kfree(cpqd);
 }
 
-/*
- * initialize elevator private data (cpq_data).
- */
-static int cpq_init_sched(struct request_queue *q, struct elevator_type *e)
+static int cpq_init_sched(struct request_queue *q, struct elevator_queue *eq)
 {
 	struct cpq_data *cpqd;
-	struct elevator_queue *eq;
-	enum cpq_prio prio;
-	enum cpq_group group;
-	int ret = -ENOMEM;
-
-	eq = elevator_alloc(q, e);
-	if (!eq)
-		return ret;
+	unsigned int level;
 
 	cpqd = kzalloc_node(sizeof(*cpqd), GFP_KERNEL, q->node);
 	if (!cpqd)
-		goto put_eq;
+		return -ENOMEM;
 
 	eq->elevator_data = cpqd;
+	cpqd->queue = q;
 
-	for (group = 0; group < GROUND_NUM; group++){
-		for (prio = 0; prio <= CPQ_PRIO_MAX; prio++) {
-			struct cpq_per_prio *per_prio = &cpqd->per_group[group].per_prio[prio];
+	for (level = 0U; level < CPQ_LEVEL_COUNT; level++) {
+		struct cpq_per_level *pl = &cpqd->per_level[level];
 
-			INIT_LIST_HEAD(&per_prio->dispatch);
-			INIT_LIST_HEAD(&per_prio->fifo_list[CPQ_READ]);
-			INIT_LIST_HEAD(&per_prio->fifo_list[CPQ_WRITE]);
-			per_prio->sort_list[CPQ_READ] = RB_ROOT;
-			per_prio->sort_list[CPQ_WRITE] = RB_ROOT;
-		}
+		INIT_LIST_HEAD(&pl->dispatch);
+		INIT_LIST_HEAD(&pl->fifo_list[CPQ_DIR_READ]);
+		INIT_LIST_HEAD(&pl->fifo_list[CPQ_DIR_WRITE]);
+		pl->sort_list[CPQ_DIR_READ] = RB_ROOT;
+		pl->sort_list[CPQ_DIR_WRITE] = RB_ROOT;
+		atomic_set(&pl->stats.completed, 0);
+		pl->budget = default_level_budget[level];
+		pl->budget_used = 0U;
+		cpqd->prio_aging_expire[level] = default_prio_aging_expire[level];
+		cpqd->level_depth_pct[level] = default_level_depth_pct[level];
 	}
 
-	hrtimer_setup(&cpqd->idle_slice_timer, cpq_idle_slice_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-
-	cpqd->fifo_expire[CPQ_READ] = read_expire;
-	cpqd->fifo_expire[CPQ_WRITE] = write_expire;
-	cpqd->writes_starved = writes_starved;
+	cpqd->last_dir = CPQ_DIR_WRITE;
+	cpqd->fifo_batch = default_fifo_batch;
+	cpqd->writes_starved = default_writes_starved;
 	cpqd->front_merges = 1;
-	cpqd->last_dir = CPQ_WRITE;
-	cpqd->fifo_batch = fifo_batch;
-	cpqd->prio_aging_expire = prio_aging_expire;
-	cpqd->per_group[FORE_GROUND].time_out = cpq_fore_timeout;
-	cpqd->per_group[BACK_GROUND].time_out = cpq_back_timeout;
-	cpqd->cpq_slice_idle = cpq_slice_idle;
-	cpqd->io_threshold = cpq_io_threshold;
+	cpqd->cpq_log = 0;
 
 	spin_lock_init(&cpqd->lock);
-	spin_lock_init(&cpqd->zone_lock);
 
-	/* We dispatch from request queue wide instead of hw queue */
+	/* We dispatch request-queue wide instead of per hardware queue. */
 	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
 
 	q->elevator = eq;
+	cpq_depth_updated(q);
 	return 0;
-
-put_eq:
-	kobject_put(&eq->kobj);
-	return ret;
 }
 
-/*
- * Try to merge @bio into an existing request. If @bio has been merged into
- * an existing request, store the pointer to that request into *@rq.
- */
 static int cpq_request_merge(struct request_queue *q, struct request **rq,
-			    struct bio *bio)
+			     struct bio *bio)
 {
 	struct cpq_data *cpqd = q->elevator->elevator_data;
-	const u8 ioprio_class = IOPRIO_PRIO_CLASS(bio->bi_ioprio);
-	const enum cpq_prio prio = ioprio_class_to_prio[ioprio_class];
+	unsigned int data_dir = cpq_bio_dir(bio);
 	sector_t sector = bio_end_sector(bio);
-	struct request *__rq;
+	unsigned int level;
 
-	if (!cpqd->front_merges)
+	if (!READ_ONCE(cpqd->front_merges))
 		return ELEVATOR_NO_MERGE;
 
-	__rq = elv_rb_find(&cpqd->per_group[FORE_GROUND].per_prio[prio].sort_list[bio_data_dir(bio)], sector);
-	if (__rq) {
-		BUG_ON(sector != blk_rq_pos(__rq));
+	for (level = 0U; level < CPQ_LEVEL_COUNT; level++) {
+		struct request *cand = elv_rb_find(
+			&cpqd->per_level[level].sort_list[data_dir], sector);
 
-		if (elv_bio_merge_ok(__rq, bio)) {
-			*rq = __rq;
-			if (blk_discard_mergable(__rq))
-				return ELEVATOR_DISCARD_MERGE;
-			return ELEVATOR_FRONT_MERGE;
+		if (!cand)
+			continue;
+		if (unlikely(sector != blk_rq_pos(cand))) {
+			pr_warn_once("cpq: rbtree sector mismatch\n");
+			continue;
 		}
-	}
-
-	__rq = elv_rb_find(&cpqd->per_group[BACK_GROUND].per_prio[prio].sort_list[bio_data_dir(bio)], sector);
-	if (__rq) {
-		BUG_ON(sector != blk_rq_pos(__rq));
-
-		if (elv_bio_merge_ok(__rq, bio)) {
-			*rq = __rq;
-			if (blk_discard_mergable(__rq))
+		if (elv_bio_merge_ok(cand, bio)) {
+			*rq = cand;
+			if (blk_discard_mergable(cand))
 				return ELEVATOR_DISCARD_MERGE;
 			return ELEVATOR_FRONT_MERGE;
 		}
@@ -974,12 +545,8 @@ static int cpq_request_merge(struct request_queue *q, struct request **rq,
 	return ELEVATOR_NO_MERGE;
 }
 
-/*
- * Attempt to merge a bio into an existing request. This function is called
- * before @bio is associated with a request.
- */
 static bool cpq_bio_merge(struct request_queue *q, struct bio *bio,
-		unsigned int nr_segs)
+			  unsigned int nr_segs)
 {
 	struct cpq_data *cpqd = q->elevator->elevator_data;
 	struct request *free = NULL;
@@ -995,300 +562,306 @@ static bool cpq_bio_merge(struct request_queue *q, struct bio *bio,
 	return ret;
 }
 
-/*
- * add rq to rbtree and fifo
- */
-static void cpq_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
-			      blk_insert_t flags)
+static void cpq_insert_requests(struct blk_mq_hw_ctx *hctx,
+				struct list_head *list, blk_insert_t flags)
 {
 	struct request_queue *q = hctx->queue;
 	struct cpq_data *cpqd = q->elevator->elevator_data;
-	const enum cpq_data_dir data_dir = rq_data_dir(rq);
-	u16 ioprio = req_get_ioprio(rq);
-	u8 ioprio_class = IOPRIO_PRIO_CLASS(ioprio);
-	struct cpq_per_prio *per_prio;
-	enum cpq_prio prio;
 	LIST_HEAD(free);
 
 	spin_lock_irq(&cpqd->lock);
-	/*
-	 * This may be a requeue of a write request that has locked its
-	 * target zone. If it is the case, this releases the zone lock.
-	 */
-	blk_req_zone_write_unlock(rq);
+	while (!list_empty(list)) {
+		struct request *rq = list_first_entry(list, struct request,
+						      queuelist);
+		unsigned int data_dir = cpq_rq_dir(rq);
+		unsigned int level;
+		struct cpq_per_level *per_level;
+		struct cpq_per_level *prev_level;
 
-	prio = ioprio_class_to_prio[ioprio_class];
+		list_del_init(&rq->queuelist);
 
-	cpqd->rq_in_driver[rq_is_sync(rq)]++;
+		level = cpq_classify_rq_level(current, rq);
+		rq->elv.priv[1] = (void *)(uintptr_t)level;
+		per_level = &cpqd->per_level[level];
 
-	if(!strncmp(task_css(current, cpuset_cgrp_id)->cgroup->kn->name, "background", 11)){
-		per_prio = &cpqd->per_group[BACK_GROUND].per_prio[prio];
-		//background rq->elv.priv[1] is non empty
-		rq->elv.priv[1] = (void *)(uintptr_t)1;
-		if (!rq->elv.priv[0]) {
-			per_prio->stats.inserted++;
-			rq->elv.priv[0] = (void *)(uintptr_t)1;
-		}
-	}else{
-		per_prio = &cpqd->per_group[FORE_GROUND].per_prio[prio];
-		rq->elv.priv[1] = NULL;
-		if (!rq->elv.priv[0]) {
-			per_prio->stats.inserted++;
-			rq->elv.priv[0] = (void *)(uintptr_t)1;
-		}
-	}
-
-	if (blk_mq_sched_try_insert_merge(q, rq, &free)) {
-		spin_unlock_irq(&cpqd->lock);
-		blk_mq_free_requests(&free);
-		return;
-	}
-
-	trace_block_rq_insert(rq);
-
-	if (flags & BLK_MQ_INSERT_AT_HEAD) {
-		list_add(&rq->queuelist, &per_prio->dispatch);
-		rq->fifo_time = jiffies;
-	} else {
-		cpq_add_rq_rb(per_prio, rq);
-
-		if (rq_mergeable(rq)) {
-			elv_rqhash_add(q, rq);
-			if (!q->last_merge)
-				q->last_merge = rq;
+		prev_level = rq->elv.priv[0];
+		if (prev_level != per_level) {
+			if (prev_level)
+				prev_level->stats.inserted--;
+			per_level->stats.inserted++;
+			rq->elv.priv[0] = per_level;
 		}
 
-		/*
-		 * set expire time and add to fifo list
-		 */
-		rq->fifo_time = jiffies + cpqd->fifo_expire[data_dir];
-		list_add_tail(&rq->queuelist, &per_prio->fifo_list[data_dir]);
+		if (blk_mq_sched_try_insert_merge(q, rq, &free))
+			continue;
+
+		trace_block_rq_insert(rq);
+
+		if (flags & BLK_MQ_INSERT_AT_HEAD) {
+			list_add(&rq->queuelist, &per_level->dispatch);
+			rq->fifo_time = jiffies;
+		} else {
+			elv_rb_add(&per_level->sort_list[data_dir], rq);
+
+			if (rq_mergeable(rq)) {
+				elv_rqhash_add(q, rq);
+				if (!q->last_merge)
+					q->last_merge = rq;
+			}
+
+			rq->fifo_time = jiffies;
+			list_add_tail(&rq->queuelist,
+				      &per_level->fifo_list[data_dir]);
+		}
 	}
 	spin_unlock_irq(&cpqd->lock);
-}
 
-/*
- * Called from blk_mq_sched_insert_request() or blk_mq_sched_insert_requests().
- */
-static void cpq_insert_requests(struct blk_mq_hw_ctx *hctx,
-			       struct list_head *list, blk_insert_t flags)
-{
-	while (!list_empty(list)) {
-		struct request *rq;
+	while (!list_empty(&free)) {
+		struct request *rq = list_first_entry(&free, struct request,
+						      queuelist);
 
-		rq = list_first_entry(list, struct request, queuelist);
 		list_del_init(&rq->queuelist);
-		cpq_insert_request(hctx, rq, flags);
+		blk_mq_free_request(rq);
 	}
 }
 
-/* Callback from inside blk_mq_rq_ctx_init(). */
 static void cpq_prepare_request(struct request *rq)
 {
 	rq->elv.priv[0] = NULL;
 	rq->elv.priv[1] = NULL;
 }
 
-static bool cpq_has_write_work(struct blk_mq_hw_ctx *hctx)
-{
-	struct cpq_data *cpqd = hctx->queue->elevator->elevator_data;
-	enum cpq_prio p;
-	enum cpq_group group;
-
-	for(group =0; group < GROUND_NUM; group++){
-		for (p = 0; p <= CPQ_PRIO_MAX; p++)
-			if (!list_empty_careful(&cpqd->per_group[group].per_prio[p].fifo_list[CPQ_WRITE]))
-				return true;
-	}
-
-	return false;
-}
-
-/*
- * Callback from inside blk_mq_free_request().
- *
- * For zoned block devices, write unlock the target zone of
- * completed write requests. Do this while holding the zone lock
- * spinlock so that the zone is never unlocked while cpq_fifo_request()
- * or cpq_next_request() are executing. This function is called for
- * all requests, whether or not these requests complete successfully.
- *
- * For a zoned block device, __cpq_dispatch_request() may have stopped
- * dispatching requests if all the queued requests are write requests directed
- * at zones that are already locked due to on-going write requests. To ensure
- * write request dispatch progress in this case, mark the queue as needing a
- * restart to ensure that the queue is run again after completion of the
- * request and zones being unlocked.
- */
 static void cpq_finish_request(struct request *rq)
 {
-	struct request_queue *q = rq->q;
-	struct cpq_data *cpqd = q->elevator->elevator_data;
-	const u8 ioprio_class = cpq_rq_ioclass(rq);
-	const enum cpq_prio prio = ioprio_class_to_prio[ioprio_class];
-	struct cpq_per_prio *per_prio;
-	struct cpq_per_group *cpq_group;
-	unsigned long flags;
-	enum cpq_group current_group;
+	struct cpq_per_level *per_level = rq->elv.priv[0];
 
-	/*
-	 * The block layer core may call cpq_finish_request() without having
-	 * called cpq_insert_requests(). Skip requests that bypassed I/O
-	 * scheduling. See also blk_mq_request_bypass_insert().
-	 */
-	if (!rq->elv.priv[0])
+	if (!per_level)
 		return;
 
-	spin_lock_irqsave(&cpqd->lock, flags);
-
-	if(!rq->elv.priv[1]){
-		current_group = FORE_GROUND;
-	}else{
-		current_group = BACK_GROUND;
-	}
-
-	cpq_group = &cpqd->per_group[current_group];
-
-	per_prio = &cpq_group->per_prio[prio];
-
-	per_prio->stats.completed++;
-	cpqd->rq_in_driver[rq_is_sync(rq)]--;
-
-	spin_unlock_irqrestore(&cpqd->lock, flags);
-
-	if (blk_queue_is_zoned(q)) {
-		unsigned long zflags;
-		spin_lock_irqsave(&cpqd->zone_lock, zflags);
-		blk_req_zone_write_unlock(rq);
-		spin_unlock_irqrestore(&cpqd->zone_lock, zflags);
-
-		if (cpq_has_write_work(rq->mq_hctx))
-			blk_mq_sched_mark_restart_hctx(rq->mq_hctx);
-	}
+	atomic_inc(&per_level->stats.completed);
 }
 
-static bool cpq_has_work_for_prio(struct cpq_per_prio *per_prio)
+static bool cpq_has_work_for_level(struct cpq_per_level *per_level)
 {
-	return !list_empty_careful(&per_prio->dispatch) ||
-		!list_empty_careful(&per_prio->fifo_list[CPQ_READ]) ||
-		!list_empty_careful(&per_prio->fifo_list[CPQ_WRITE]);
+	return !list_empty_careful(&per_level->dispatch) ||
+	       !list_empty_careful(&per_level->fifo_list[CPQ_DIR_READ]) ||
+	       !list_empty_careful(&per_level->fifo_list[CPQ_DIR_WRITE]);
 }
 
 static bool cpq_has_work(struct blk_mq_hw_ctx *hctx)
 {
 	struct cpq_data *cpqd = hctx->queue->elevator->elevator_data;
-	enum cpq_prio prio;
-	enum cpq_group group;
+	unsigned int level;
 
-	for(group = 0; group < GROUND_NUM; group++){
-		for (prio = 0; prio <= CPQ_PRIO_MAX; prio++)
-			if (cpq_has_work_for_prio(&cpqd->per_group[group].per_prio[prio]))
-				return true;
+	for (level = 0U; level < CPQ_LEVEL_COUNT; level++) {
+		if (cpq_has_work_for_level(&cpqd->per_level[level]))
+			return true;
 	}
 
 	return false;
 }
 
-/*
- * sysfs parts below
- */
+static int cpq_parse_u32_tuple5(const char *page, size_t count,
+				u32 out[CPQ_LEVEL_COUNT])
+{
+	char buf[CPQ_SYSFS_BUF_MAX];
+	char *p;
+	size_t copy_len;
+	unsigned int i;
+
+	if (!page || count == 0 || count >= sizeof(buf))
+		return -EINVAL;
+
+	for (copy_len = 0; copy_len < count && copy_len < sizeof(buf) - 1; copy_len++) {
+		if (page[copy_len] == '\0')
+			break;
+		buf[copy_len] = page[copy_len];
+	}
+	buf[copy_len] = '\0';
+
+	while (copy_len > 0) {
+		size_t idx = copy_len - 1;
+
+		if (idx >= sizeof(buf) - 1 || !isspace((unsigned char)buf[idx]))
+			break;
+		buf[idx] = '\0';
+		copy_len = idx;
+	}
+
+	p = buf;
+	for (i = 0U; i < CPQ_LEVEL_COUNT; i++) {
+		char *tok = strsep(&p, ",");
+		int ret;
+
+		if (!tok || !*tok)
+			return -EINVAL;
+		ret = kstrtou32(tok, 10, &out[i]);
+		if (ret)
+			return ret;
+	}
+
+	if (p != NULL)
+		return -EINVAL;
+
+	return 0;
+}
+
 #define SHOW_INT(__FUNC, __VAR)						\
 static ssize_t __FUNC(struct elevator_queue *e, char *page)		\
 {									\
 	struct cpq_data *cpqd = e->elevator_data;			\
 									\
-	return sysfs_emit(page, "%d\n", __VAR);				\
+	return sysfs_emit(page, "%d\n", READ_ONCE(__VAR));		\
 }
-#define SHOW_JIFFIES(__FUNC, __VAR) SHOW_INT(__FUNC, jiffies_to_msecs(__VAR))
-SHOW_JIFFIES(cpq_read_expire_show, cpqd->fifo_expire[CPQ_READ]);
-SHOW_JIFFIES(cpq_write_expire_show, cpqd->fifo_expire[CPQ_WRITE]);
-SHOW_JIFFIES(cpq_prio_aging_expire_show, cpqd->prio_aging_expire);
-SHOW_INT(cpq_fore_timeout_show, cpqd->per_group[FORE_GROUND].time_out);
-SHOW_INT(cpq_back_timeout_show, cpqd->per_group[BACK_GROUND].time_out);
+
 SHOW_INT(cpq_writes_starved_show, cpqd->writes_starved);
 SHOW_INT(cpq_front_merges_show, cpqd->front_merges);
 SHOW_INT(cpq_async_depth_show, cpqd->async_depth);
 SHOW_INT(cpq_fifo_batch_show, cpqd->fifo_batch);
 SHOW_INT(cpq_cpq_log_show, cpqd->cpq_log);
-SHOW_INT(cpq_io_threshold_show, cpqd->io_threshold);
 #undef SHOW_INT
-#undef SHOW_JIFFIES
 
-#define STORE_FUNCTION(__FUNC, __PTR, MIN, MAX, __CONV)			\
-static ssize_t __FUNC(struct elevator_queue *e, const char *page, size_t count)	\
+#define STORE_INT(__FUNC, __PTR, MIN, MAX)				\
+static ssize_t __FUNC(struct elevator_queue *e, const char *page,	\
+		      size_t count)					\
 {									\
 	struct cpq_data *cpqd = e->elevator_data;			\
-	int __data, __ret;						\
+	int val, ret;							\
 									\
-	__ret = kstrtoint(page, 0, &__data);				\
-	if (__ret < 0)							\
-		return __ret;						\
-	if (__data < (MIN))						\
-		__data = (MIN);						\
-	else if (__data > (MAX))					\
-		__data = (MAX);						\
-	*(__PTR) = __CONV(__data);					\
+	ret = kstrtoint(page, 0, &val);					\
+	if (ret < 0)							\
+		return ret;						\
+	if (val < (MIN))						\
+		val = (MIN);						\
+	else if (val > (MAX))						\
+		val = (MAX);						\
+	WRITE_ONCE(*(__PTR), val);					\
 	return count;							\
 }
-#define STORE_INT(__FUNC, __PTR, MIN, MAX)				\
-	STORE_FUNCTION(__FUNC, __PTR, MIN, MAX, )
-#define STORE_JIFFIES(__FUNC, __PTR, MIN, MAX)				\
-	STORE_FUNCTION(__FUNC, __PTR, MIN, MAX, msecs_to_jiffies)
-STORE_JIFFIES(cpq_read_expire_store, &cpqd->fifo_expire[CPQ_READ], 0, INT_MAX);
-STORE_JIFFIES(cpq_write_expire_store, &cpqd->fifo_expire[CPQ_WRITE], 0, INT_MAX);
-STORE_JIFFIES(cpq_prio_aging_expire_store, &cpqd->prio_aging_expire, 0, INT_MAX);
-STORE_INT(cpq_fore_timeout_store, &cpqd->per_group[FORE_GROUND].time_out, 0, INT_MAX);
-STORE_INT(cpq_back_timeout_store, &cpqd->per_group[BACK_GROUND].time_out, 0, INT_MAX);
+
 STORE_INT(cpq_writes_starved_store, &cpqd->writes_starved, INT_MIN, INT_MAX);
 STORE_INT(cpq_front_merges_store, &cpqd->front_merges, 0, 1);
 STORE_INT(cpq_async_depth_store, &cpqd->async_depth, 1, INT_MAX);
 STORE_INT(cpq_fifo_batch_store, &cpqd->fifo_batch, 0, INT_MAX);
 STORE_INT(cpq_cpq_log_store, &cpqd->cpq_log, 0, INT_MAX);
-STORE_INT(cpq_io_threshold_store, &cpqd->io_threshold, 0, INT_MAX);
-#undef STORE_FUNCTION
 #undef STORE_INT
-#undef STORE_JIFFIES
 
-static ssize_t cpq_slice_idle_store(struct elevator_queue *e, const char *page, size_t count)	\
-{									\
-	struct cpq_data *cpqd = e->elevator_data;			\
-	int __data, __ret;						\
-									\
-	__ret = kstrtoint(page, 0, &__data);				\
-	if (__ret < 0){							\
-		return __ret;}						\
-	if (__data < 0){					\
-		__data = 0;}				\
-	else if (__data > INT_MAX){		\
-		__data = INT_MAX;}					\
-	cpqd->cpq_slice_idle = (u64)__data * NSEC_PER_MSEC;					\
-	return count;							\
+static ssize_t cpq_prio_aging_expire_show(struct elevator_queue *e, char *page)
+{
+	struct cpq_data *cpqd = e->elevator_data;
+
+	return sysfs_emit(page, "%u,%u,%u,%u,%u\n",
+			  jiffies_to_msecs(READ_ONCE(cpqd->prio_aging_expire[0])),
+			  jiffies_to_msecs(READ_ONCE(cpqd->prio_aging_expire[1])),
+			  jiffies_to_msecs(READ_ONCE(cpqd->prio_aging_expire[2])),
+			  jiffies_to_msecs(READ_ONCE(cpqd->prio_aging_expire[3])),
+			  jiffies_to_msecs(READ_ONCE(cpqd->prio_aging_expire[4])));
 }
 
-static ssize_t cpq_slice_idle_show(struct elevator_queue *e, char *page)	\
-{									\
-	struct cpq_data *cpqd = e->elevator_data;			\
-	u64 __data = cpqd->cpq_slice_idle;		\
-	__data = div_u64(__data, NSEC_PER_MSEC);			\
-	return sprintf(page, "%llu\n", __data);							\
+static ssize_t cpq_prio_aging_expire_store(struct elevator_queue *e,
+					   const char *page, size_t count)
+{
+	struct cpq_data *cpqd = e->elevator_data;
+	u32 vals[CPQ_LEVEL_COUNT];
+	unsigned int i;
+	int ret;
+
+	ret = cpq_parse_u32_tuple5(page, count, vals);
+	if (ret)
+		return ret;
+
+	spin_lock_irq(&cpqd->lock);
+	for (i = 0U; i < CPQ_LEVEL_COUNT; i++)
+		WRITE_ONCE(cpqd->prio_aging_expire[i],
+			   msecs_to_jiffies(vals[i]));
+	spin_unlock_irq(&cpqd->lock);
+	return count;
+}
+
+static ssize_t cpq_level_budget_show(struct elevator_queue *e, char *page)
+{
+	struct cpq_data *cpqd = e->elevator_data;
+
+	return sysfs_emit(page, "%u,%u,%u,%u,%u\n",
+			  READ_ONCE(cpqd->per_level[0].budget),
+			  READ_ONCE(cpqd->per_level[1].budget),
+			  READ_ONCE(cpqd->per_level[2].budget),
+			  READ_ONCE(cpqd->per_level[3].budget),
+			  READ_ONCE(cpqd->per_level[4].budget));
+}
+
+static ssize_t cpq_level_budget_store(struct elevator_queue *e,
+				      const char *page, size_t count)
+{
+	struct cpq_data *cpqd = e->elevator_data;
+	u32 vals[CPQ_LEVEL_COUNT];
+	unsigned int i;
+	int ret;
+
+	ret = cpq_parse_u32_tuple5(page, count, vals);
+	if (ret)
+		return ret;
+
+	for (i = 0U; i < CPQ_LEVEL_COUNT; i++) {
+		if (vals[i] == 0U)
+			return -EINVAL;
+	}
+
+	spin_lock_irq(&cpqd->lock);
+	for (i = 0U; i < CPQ_LEVEL_COUNT; i++)
+		WRITE_ONCE(cpqd->per_level[i].budget, vals[i]);
+	spin_unlock_irq(&cpqd->lock);
+	return count;
+}
+
+static ssize_t cpq_level_depth_pct_show(struct elevator_queue *e, char *page)
+{
+	struct cpq_data *cpqd = e->elevator_data;
+
+	return sysfs_emit(page, "%u,%u,%u,%u,%u\n",
+			  READ_ONCE(cpqd->level_depth_pct[0]),
+			  READ_ONCE(cpqd->level_depth_pct[1]),
+			  READ_ONCE(cpqd->level_depth_pct[2]),
+			  READ_ONCE(cpqd->level_depth_pct[3]),
+			  READ_ONCE(cpqd->level_depth_pct[4]));
+}
+
+static ssize_t cpq_level_depth_pct_store(struct elevator_queue *e,
+					 const char *page, size_t count)
+{
+	struct cpq_data *cpqd = e->elevator_data;
+	u32 vals[CPQ_LEVEL_COUNT];
+	unsigned int i;
+	int ret;
+
+	ret = cpq_parse_u32_tuple5(page, count, vals);
+	if (ret)
+		return ret;
+
+	for (i = 0U; i < CPQ_LEVEL_COUNT; i++) {
+		if (vals[i] > 100U)
+			return -EINVAL;
+	}
+
+	spin_lock_irq(&cpqd->lock);
+	for (i = 0U; i < CPQ_LEVEL_COUNT; i++)
+		WRITE_ONCE(cpqd->level_depth_pct[i], vals[i]);
+	spin_unlock_irq(&cpqd->lock);
+	return count;
 }
 
 #define CPQ_ATTR(name) \
 	__ATTR(name, 0644, cpq_##name##_show, cpq_##name##_store)
 
-static struct elv_fs_entry cpq_attrs[] = {
-	CPQ_ATTR(read_expire),
-	CPQ_ATTR(write_expire),
+static const struct elv_fs_entry cpq_attrs[] = {
 	CPQ_ATTR(writes_starved),
 	CPQ_ATTR(front_merges),
 	CPQ_ATTR(async_depth),
 	CPQ_ATTR(fifo_batch),
 	CPQ_ATTR(prio_aging_expire),
-	CPQ_ATTR(fore_timeout),
-	CPQ_ATTR(back_timeout),
+	CPQ_ATTR(level_budget),
+	CPQ_ATTR(level_depth_pct),
 	CPQ_ATTR(cpq_log),
-	CPQ_ATTR(slice_idle),
-	CPQ_ATTR(io_threshold),
 	__ATTR_NULL
 };
 
@@ -1309,13 +882,10 @@ static struct elevator_type iosched_cpq_mq = {
 		.has_work		= cpq_has_work,
 		.init_sched		= cpq_init_sched,
 		.exit_sched		= cpq_exit_sched,
-		.init_hctx		= cpq_init_hctx,
 	},
-
 	.elevator_attrs = cpq_attrs,
 	.elevator_name = "cpq",
 	.elevator_alias = "cpq",
-	.elevator_features = ELEVATOR_F_ZBD_SEQ_WRITE,
 	.elevator_owner = THIS_MODULE,
 };
 MODULE_ALIAS("cpq-iosched");
@@ -1335,4 +905,4 @@ module_exit(cpq_exit);
 
 MODULE_AUTHOR("wangshuai12@xiaomi.com");
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("COQ IO scheduler");
+MODULE_DESCRIPTION("CPQ IO scheduler");

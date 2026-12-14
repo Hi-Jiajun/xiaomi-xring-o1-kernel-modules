@@ -418,26 +418,60 @@ static int sc8577_get_adc_data(struct sc8577_device *sc,
 {
 	uint8_t val[2] = {0};
 	int ret;
+	int unfreeze_ret;
+	int dis_ret;
+	int adc_val = 0;
+	bool adc_enabled = false;
+	bool frozen = false;
 
-	if(channel >= ADC_MAX_NUM)
+	if (!sc || !result || channel < 0 || channel >= ADC_MAX_NUM)
 		return -EINVAL;
 
-	sc8577_enable_adc(sc, true);
-	msleep(50);
-	sc8577_field_write(sc, ADC_FREEZE, 1);
-
-	ret = sc8577_read_block(sc, SC8577_REG25 + (channel << 1), val, 2);
+	ret = sc8577_enable_adc(sc, true);
 	if (ret < 0) {
+		mca_log_err("%s enable adc failed for ch %d: %d\n", sc->log_tag, channel, ret);
 		return ret;
 	}
+	adc_enabled = true;
 
-	*result = (val[1] | (val[0] << 8)) *
+	msleep(50);
+	ret = sc8577_field_write(sc, ADC_FREEZE, 1);
+	if (ret < 0) {
+		mca_log_err("%s freeze adc failed for ch %d: %d\n", sc->log_tag, channel, ret);
+		goto out;
+	}
+	frozen = true;
+
+	ret = sc8577_read_block(sc, SC8577_REG25 + (channel << 1), val, 2);
+	if (ret < 0)
+		goto out;
+
+	adc_val = (val[1] | (val[0] << 8)) *
 				sc8577_adc_m[channel] / sc8577_adc_l[channel];
+	mca_log_info("channel:%d data:%d", channel, adc_val);
 
-	mca_log_info("channel:%d data:%d", channel, *result);
+out:
+	if (frozen) {
+		unfreeze_ret = sc8577_field_write(sc, ADC_FREEZE, 0);
+		if (unfreeze_ret < 0) {
+			mca_log_err("%s unfreeze adc failed for ch %d: %d\n",
+				sc->log_tag, channel, unfreeze_ret);
+			if (ret == 0)
+				ret = unfreeze_ret;
+		}
+	}
+	if (adc_enabled) {
+		dis_ret = sc8577_enable_adc(sc, false);
+		if (dis_ret < 0) {
+			mca_log_err("%s disable adc failed for ch %d: %d\n",
+				sc->log_tag, channel, dis_ret);
+			if (ret == 0)
+				ret = dis_ret;
+		}
+	}
 
-	sc8577_field_write(sc, ADC_FREEZE, 0);
-	sc8577_enable_adc(sc, false);
+	if (ret == 0)
+		*result = adc_val;
 
 	return ret;
 }
@@ -569,13 +603,17 @@ static int cp_write_block(struct i2c_client *client, u8 reg, u8 *buf, int len)
 
 __maybe_unused static int cp_update_bits(struct i2c_client *client, u8 reg, u8 mask, u8 val)
 {
+	int ret;
 	u8 tmp;
 
-	cp_read_byte(client, reg, &tmp);
+	ret = cp_read_byte(client, reg, &tmp);
+	if (ret < 0) {
+		mca_log_err("cp_update_bits read reg 0x%02X failed: %d\n", reg, ret);
+		return ret;
+	}
 	tmp &= ~mask;
 	tmp |= val & mask;
-	cp_write_byte(client, reg, tmp);
-	return 0;
+	return cp_write_byte(client, reg, tmp);
 }
 /***********************end **********************/
 
@@ -685,6 +723,8 @@ struct mca_debugfs_attr_info cp_debugfs_field_tbl[] = {
 /*******end debugfs******************************/
 
 static int sc8577_init_protection(struct sc8577_device *cp, int forward_work_mode);
+static int sc8577_enable_charge(struct sc8577_device *sc, bool enable);
+static int sc8577_get_operation_mode(struct sc8577_device *sc, int *operation_mode);
 /* SC8577_ADC */
 #ifdef DEBUG_CODE
 static int sc8577_check_adc_enabled(struct sc8577_device *sc, bool *enabled)
@@ -925,6 +965,7 @@ static int sc8577_enable_parallel_func(struct sc8577_device *sc, bool enable)
 /* SC8577_REG_RST */
 static int sc8577_set_reg_reset(struct sc8577_device *sc)
 {
+	sc->protection_ready = false;
 	return sc8577_field_write(sc, REG_RST, true);
 }
 
@@ -933,33 +974,55 @@ static int sc8577_set_operation_mode(struct sc8577_device *sc, int operation_mod
 {
 	int ret = 0;
 	u8 val;
+	int target_work_mode;
+	int prev_work_mode = sc->work_mode;
+	int prev_operation_mode = sc->operation_mode;
+	int readback_mode = -1;
 	int mode = MCA_EVENT_CP_MODE_DEFAULT;
 
 	switch (operation_mode) {
 	case CP_MODE_FORWARD_2_1:
 		val = SC8577_SET_2_1_MODE;
-		sc->work_mode = CP_MODE_DIV2;
+		target_work_mode = CP_MODE_DIV2;
 		break;
 	case CP_MODE_FORWARD_1_1:
-		val = SC8577_SET_1_1_MODE;
-		sc->work_mode = CP_MODE_DIV1;
-		break;
 	case CP_MODE_REVERSE_1_1:
 		val = SC8577_SET_1_1_MODE;
-		sc->work_mode = CP_MODE_DIV1;
+		target_work_mode = CP_MODE_DIV1;
 		break;
 	default:
-		mca_log_info("%s operation mode error%d\n", sc->log_tag, operation_mode);
-		return -1;
-	break;
+		mca_log_err("%s operation mode error %d\n", sc->log_tag, operation_mode);
+		return -EINVAL;
 	}
-	sc->operation_mode = val;
 
-	ret = sc8577_init_protection(sc, sc->work_mode);
-	if(ret < 0) {
-		mca_log_err("%s init protection fail\n", sc->log_tag);
+	sc->protection_ready = false;
+	sc->work_mode = target_work_mode;
+
+	ret = sc8577_init_protection(sc, target_work_mode);
+	if (ret < 0) {
+		mca_log_err("%s init protection fail: %d\n", sc->log_tag, ret);
+		goto err_fail_closed;
 	}
-	mca_log_info("%s set operation mode %d regval %d work_mode %d\n", sc->log_tag, operation_mode, val, sc->work_mode);
+	mca_log_info("%s set operation mode %d regval %u work_mode %d\n",
+		sc->log_tag, operation_mode, val, target_work_mode);
+
+	ret = sc8577_field_write(sc, MODE, val);
+	if (ret < 0) {
+		mca_log_err("%s set operation mode[%s] fail: %d\n",
+			sc->log_tag, val == SC8577_SET_2_1_MODE ? "2_1" : "1_1", ret);
+		goto err_fail_closed;
+	}
+
+	ret = sc8577_get_operation_mode(sc, &readback_mode);
+	if (ret < 0 || readback_mode != (int)val) {
+		mca_log_err("%s verify operation mode failed: ret=%d expect=%u got=%d\n",
+			sc->log_tag, ret, val, readback_mode);
+		ret = ret < 0 ? ret : -EIO;
+		goto err_fail_closed;
+	}
+
+	sc->operation_mode = val;
+	sc->protection_ready = true;
 
 	switch (sc->work_mode) {
 	case CP_MODE_DIV2:
@@ -971,11 +1034,13 @@ static int sc8577_set_operation_mode(struct sc8577_device *sc, int operation_mod
 	}
 
 	mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO, MCA_EVENT_CP_MODE_CHANGE, &mode);
-	ret = sc8577_field_write(sc, MODE, val);
-	if(ret < 0) {
-		mca_log_err("%s set operation mode[%s] fail\n",
-			sc->log_tag, val == SC8577_SET_2_1_MODE ? "2_1" : "1_1");
-	}
+	return 0;
+
+err_fail_closed:
+	sc->work_mode = prev_work_mode;
+	sc->operation_mode = prev_operation_mode;
+	sc->protection_ready = false;
+	(void)sc8577_enable_charge(sc, false);
 	return ret;
 }
 
@@ -1308,42 +1373,86 @@ static int sc8577_enable_charge(struct sc8577_device *sc, bool enable)
 	int ret = 0;
 	int vbus_value = 0, vout_value = 0, value = 0;
 	int vbus_hi = 0, vbus_low = 0;
-	mca_log_info("%d\n",enable);
 
-	if (!enable) {
-		ret |= sc8577_field_write(sc, CHG_EN, !!enable);
+	if (!sc)
+		return -EINVAL;
 
-		return ret;
-	} else {
-		ret = sc8577_get_adc_data(sc, ADC_VBUS, &vbus_value);
-		ret |= sc8577_get_adc_data(sc, ADC_VOUT, &vout_value);
-		if(vout_value != 0) {
-			mca_log_info("vbus/vout:%d / %d = %d \n", vbus_value, vout_value, vbus_value*100/vout_value);
-		}
+	mca_log_info("%d\n", enable);
 
-		ret |= sc8577_field_read(sc, MODE, &value);
-		mca_log_info("mode:%d %s \n", value, (value == 0 ?"2:1":(value == 1 ?"1:1":"else")));
+	if (!enable)
+		return sc8577_field_write(sc, CHG_EN, 0);
 
-		ret |= sc8577_field_read(sc, VBUS_ERRORLO_STAT, &vbus_low);
-		ret |= sc8577_field_read(sc, VBUS_ERRORHI_STAT, &vbus_hi);
-		mca_log_info("high:%d  low:%d \n", vbus_hi, vbus_low);
-
-		ret |= sc8577_field_write(sc, CHG_EN, !!enable);
-
-		disable_irq(sc->irq);
-
-		mdelay(300);
-
-		ret |= sc8577_field_read(sc, CP_SWITCHING_STAT, &value);
-		if (!value) {
-			mca_log_info("enable fail\n");
-			sc8577_dump_important_regs(sc, NULL);
-		} else {
-			mca_log_info("enable success\n");
-		}
-
-		enable_irq(sc->irq);
+	if (!sc->protection_ready) {
+		mca_log_err("%s refuse to enable cp charge: protection not ready\n", sc->log_tag);
+		return -EIO;
 	}
+
+	ret = sc8577_get_adc_data(sc, ADC_VBUS, &vbus_value);
+	if (ret < 0) {
+		mca_log_err("%s refuse to enable cp charge: read VBUS ADC failed: %d\n",
+			sc->log_tag, ret);
+		return ret;
+	}
+	ret = sc8577_get_adc_data(sc, ADC_VOUT, &vout_value);
+	if (ret < 0) {
+		mca_log_err("%s refuse to enable cp charge: read VOUT ADC failed: %d\n",
+			sc->log_tag, ret);
+		return ret;
+	}
+	if (vout_value != 0) {
+		mca_log_info("vbus/vout:%d / %d = %d \n", vbus_value, vout_value, vbus_value * 100 / vout_value);
+	}
+
+	ret = sc8577_field_read(sc, MODE, &value);
+	if (ret < 0) {
+		mca_log_err("%s refuse to enable cp charge: read MODE failed: %d\n",
+			sc->log_tag, ret);
+		return ret;
+	}
+	mca_log_info("mode:%d %s \n", value, (value == 0 ? "2:1" : (value == 1 ? "1:1" : "else")));
+	if (value != sc->operation_mode) {
+		mca_log_err("%s refuse to enable cp charge: MODE mismatch got=%d expect=%d\n",
+			sc->log_tag, value, sc->operation_mode);
+		sc->protection_ready = false;
+		return -EIO;
+	}
+
+	ret = sc8577_field_read(sc, VBUS_ERRORLO_STAT, &vbus_low);
+	if (ret < 0) {
+		mca_log_err("%s refuse to enable cp charge: read VBUS_ERRORLO_STAT failed: %d\n",
+			sc->log_tag, ret);
+		return ret;
+	}
+	ret = sc8577_field_read(sc, VBUS_ERRORHI_STAT, &vbus_hi);
+	if (ret < 0) {
+		mca_log_err("%s refuse to enable cp charge: read VBUS_ERRORHI_STAT failed: %d\n",
+			sc->log_tag, ret);
+		return ret;
+	}
+	mca_log_info("high:%d  low:%d \n", vbus_hi, vbus_low);
+
+	ret = sc8577_field_write(sc, CHG_EN, 1);
+	if (ret < 0) {
+		mca_log_err("%s write CHG_EN=1 failed: %d\n", sc->log_tag, ret);
+		return ret;
+	}
+
+	disable_irq(sc->irq);
+
+	mdelay(300);
+
+	ret = sc8577_field_read(sc, CP_SWITCHING_STAT, &value);
+	if (ret < 0) {
+		mca_log_err("%s read CP_SWITCHING_STAT failed: %d\n", sc->log_tag, ret);
+		sc8577_dump_important_regs(sc, NULL);
+	} else if (!value) {
+		mca_log_info("enable fail\n");
+		sc8577_dump_important_regs(sc, NULL);
+	} else {
+		mca_log_info("enable success\n");
+	}
+
+	enable_irq(sc->irq);
 
 	return ret;
 }
@@ -1366,48 +1475,64 @@ static int sc8577_init_int_src(struct sc8577_device *sc)
 	return ret;
 }
 
+#define SC8577_CHECK_FIRST_ERR(tag, first_err, expr) do { \
+	int __ret = (expr); \
+	if (__ret < 0) { \
+		mca_log_err("%s %s failed: %d\n", (tag), #expr, __ret); \
+		if (!(first_err)) \
+			(first_err) = __ret; \
+	} \
+} while (0)
+
 static int sc8577_init_protection(struct sc8577_device *cp, int work_mode)
 {
-	int ret = 0;
+	int first_err = 0;
 
-	ret = sc8577_enable_batovp(cp, true);
-	ret = sc8577_enable_batocp(cp, false);
-	ret = sc8577_enable_busocp(cp, true);
-	ret = sc8577_enable_busucp(cp, true);
-	ret = sc8577_enable_pmid2outovp(cp, true);
-	ret = sc8577_enable_pmid2outuvp(cp, true);
-	ret = sc8577_enable_batovp_alarm(cp, true);
-	ret = sc8577_enable_busocp_alarm(cp, true);
-	ret = sc8577_set_batovp_th(cp, cp->cfg.bat_ovp_th);
-	ret = sc8577_set_batocp_th(cp, BAT_OCP_TH);
-	ret = sc8577_set_batovp_alarm_th(cp, cp->cfg.bat_ovp_alarm_th);
-	ret = sc8577_set_busovp_th(cp, cp->cfg.bus_ovp_th[work_mode]);
-	ret = sc8577_set_usbovp_th(cp, cp->cfg.usb_ovp_th[work_mode]);
-	ret = sc8577_set_busocp_th(cp, cp->cfg.bus_ocp_th[work_mode]);
-	ret = sc8577_set_tdie_alm_th(cp, cp->cfg.tdie_alm_th);
+	if (!cp || work_mode < 0 || work_mode >= CP_MODE_DIV_MAX)
+		return -EINVAL;
 
-	ret = sc8577_set_wpcovp_th(cp, cp->cfg.wpc_ovp_th);
-	ret = sc8577_set_outovp_th(cp, cp->cfg.out_ovp_th);
-	ret = sc8577_set_pmid2outuvp_th(cp, cp->cfg.pmid2out_uvp_th);
-	ret = sc8577_set_pmid2outovp_th(cp, cp->cfg.pmid2out_ovp_th);
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_batovp(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_batocp(cp, false));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_busocp(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_busucp(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_pmid2outovp(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_pmid2outuvp(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_batovp_alarm(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_busocp_alarm(cp, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_batovp_th(cp, cp->cfg.bat_ovp_th));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_batocp_th(cp, BAT_OCP_TH));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_batovp_alarm_th(cp, cp->cfg.bat_ovp_alarm_th));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_busovp_th(cp, cp->cfg.bus_ovp_th[work_mode]));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_usbovp_th(cp, cp->cfg.usb_ovp_th[work_mode]));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_busocp_th(cp, cp->cfg.bus_ocp_th[work_mode]));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_tdie_alm_th(cp, cp->cfg.tdie_alm_th));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_wpcovp_th(cp, cp->cfg.wpc_ovp_th));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_outovp_th(cp, cp->cfg.out_ovp_th));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_pmid2outuvp_th(cp, cp->cfg.pmid2out_uvp_th));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_pmid2outovp_th(cp, cp->cfg.pmid2out_ovp_th));
 
-	return ret;
+	return first_err;
 }
 
 static int sc8577_init_adc(struct sc8577_device *cp)
 {
-	sc8577_set_adc_scanrate(cp, false);
-	sc8577_set_adc_scan(cp, ADC_IBUS, true);
-	sc8577_set_adc_scan(cp, ADC_VBUS, true);
-	sc8577_set_adc_scan(cp, ADC_VAC1, true);
-	sc8577_set_adc_scan(cp, ADC_VAC2, true);
-	sc8577_set_adc_scan(cp, ADC_VOUT, true);
-	sc8577_set_adc_scan(cp, ADC_VBAT, true);
-	sc8577_set_adc_scan(cp, ADC_TSBAT, true);
-	sc8577_set_adc_scan(cp, ADC_TDIE, true);
-	sc8577_enable_adc(cp, false);
+	int first_err = 0;
 
-	return 0;
+	if (!cp)
+		return -EINVAL;
+
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scanrate(cp, false));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_IBUS, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_VBUS, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_VAC1, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_VAC2, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_VOUT, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_VBAT, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_TSBAT, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_set_adc_scan(cp, ADC_TDIE, true));
+	SC8577_CHECK_FIRST_ERR(cp->log_tag, first_err, sc8577_enable_adc(cp, false));
+
+	return first_err;
 }
 
 static int sc8577_init_device(struct sc8577_device *cp)
@@ -1415,27 +1540,36 @@ static int sc8577_init_device(struct sc8577_device *cp)
 	int ret = 0;
 	int retry_cnt = 0;
 
-	while (retry_cnt < ERROR_RECOVERY_COUNT)	{
-		sc8577_enable_acdrv_manual_ovpgate_wpcgate(cp, false);
-		ret |= sc8577_set_ss_timeout(cp, SC8577_SS_TIMEOUT_10000MS);
-		ret |= sc8577_set_ucp_fall_dg(cp, SC8577_BUS_UCP_FALL_DG_5MS);
-		ret |= sc8577_init_adc(cp);
-		ret |= sc8577_init_int_src(cp);
-		ret |= sc8577_set_operation_mode(cp, CP_MODE_FORWARD_1_1);
-		ret |= sc8577_tsbat_flt_dis(cp, true);
+	cp->protection_ready = false;
 
-		switch (cp->cp_role) {
-		case SC8577_MASTER:
-			sc8577_set_switch_freq(cp, SC8577_SW_FREQ_500KHZ);
-			break;
-		case SC8577_SLAVE:
-			sc8577_set_switch_freq(cp, SC8577_SW_FREQ_600KHZ);
-			break;
-		default:
-			break;
+	while (retry_cnt < ERROR_RECOVERY_COUNT) {
+		ret = 0;
+		SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_enable_acdrv_manual_ovpgate_wpcgate(cp, false));
+		SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_set_ss_timeout(cp, SC8577_SS_TIMEOUT_10000MS));
+		SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_set_ucp_fall_dg(cp, SC8577_BUS_UCP_FALL_DG_5MS));
+		SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_init_adc(cp));
+		SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_init_int_src(cp));
+		if (ret == 0)
+			SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_set_operation_mode(cp, CP_MODE_FORWARD_1_1));
+		if (ret == 0)
+			SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_tsbat_flt_dis(cp, true));
+
+		if (ret == 0) {
+			switch (cp->cp_role) {
+			case SC8577_MASTER:
+				SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_set_switch_freq(cp, SC8577_SW_FREQ_500KHZ));
+				break;
+			case SC8577_SLAVE:
+				SC8577_CHECK_FIRST_ERR(cp->log_tag, ret, sc8577_set_switch_freq(cp, SC8577_SW_FREQ_600KHZ));
+				break;
+			default:
+				break;
+			}
 		}
 
 		if (ret < 0) {
+			cp->protection_ready = false;
+			(void)sc8577_enable_charge(cp, false);
 			retry_cnt++;
 		} else {
 			mca_log_err("%s success to init CP device\n", cp->log_tag);

@@ -8,10 +8,10 @@
 #ifndef __DT_BINDINGS_XR_USB_RESET_H__
 #define __DT_BINDINGS_XR_USB_RESET_H__
 
-#define USB_RESET_IDX_USBSYS_APB 0
-#define USB_IDX_VBUS_VALID 1
-#define USB_RESET_IDX_USB_CONTROLLER 2
-#define USB_RESET_IDX_MAX 3
+#define USB_RESET_IDX_USBSYS_APB        1
+#define USB_IDX_VBUS_VALID              2
+#define USB_RESET_IDX_USB_CONTROLLER    3
+#define USB_RESET_IDX_MAX               5
 
 
 #endif /* __DT_BINDINGS_XR_USB_RESET_H__ */

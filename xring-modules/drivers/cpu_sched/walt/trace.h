@@ -784,7 +784,7 @@ TRACE_EVENT(walt_nohz_balance_kick,
 	TP_fast_assign(
 		__entry->cpu		= rq->cpu;
 		__entry->nr_running	= rq->nr_running;
-		__entry->nr_cfs_running	= rq->cfs.h_nr_running;
+		__entry->nr_cfs_running	= rq->cfs.h_nr_runnable;
 	),
 
 	TP_printk("cpu=%d nr_running=%u nr_cfs_running=%u",
@@ -821,7 +821,7 @@ TRACE_EVENT(walt_newidle_balance,
 		__entry->nr_iowait	= atomic_read(&(cpu_rq(this_cpu)->nr_iowait));
 		__entry->avg_idle	= cpu_rq(this_cpu)->avg_idle;
 		__entry->enough_idle	= enough_idle;
-		__entry->overload	= cpu_rq(this_cpu)->rd->overload;
+		__entry->overload	= get_rd_overloaded(cpu_rq(this_cpu)->rd);
 		__entry->pid		= p ? p->pid : -1;
 	),
 
@@ -940,7 +940,7 @@ TRACE_EVENT(walt_lb_cpu_util,
 	TP_fast_assign(
 		__entry->cpu			= cpu;
 		__entry->nr_running		= cpu_rq(cpu)->nr_running;
-		__entry->cfs_nr_running		= cpu_rq(cpu)->cfs.h_nr_running;
+		__entry->cfs_nr_running		= cpu_rq(cpu)->cfs.h_nr_runnable;
 		__entry->nr_big			= wrq->walt_stats.nr_big_tasks;
 		__entry->nr_rtg_high_prio_tasks	= walt_nr_rtg_high_prio(cpu);
 		__entry->cpu_util		= cpu_util(cpu);
@@ -1000,7 +1000,7 @@ TRACE_EVENT(sched_cpu_util,
 		__entry->nr_rtg_high_prio_tasks	= walt_nr_rtg_high_prio(cpu);
 		__entry->prs_gprs	= wrq->prev_runnable_sum + wrq->grp_time.prev_runnable_sum;
 		__entry->lowest_mask	= lowest_mask ? cpumask_bits(lowest_mask)[0] : 0;
-		__entry->thermal_pressure	= arch_scale_thermal_pressure(cpu);
+		__entry->thermal_pressure	= walt_thermal_pressure(cpu);
 	),
 
 	TP_printk("cpu=%d nr_running=%d cpu_util=%ld cpu_util_cum=%ld capacity_curr=%lu capacity=%lu capacity_orig=%lu idle_exit_latency=%u irqload=%llu online=%u, inactive=%u, halted=%u, reserved=%u, high_irq_load=%u nr_rtg_hp=%u prs_gprs=%llu lowest_mask=0x%x thermal_pressure=%lu",
@@ -1194,13 +1194,13 @@ TRACE_EVENT(sched_task_util,
 		__entry->rtg_skip_min		= walt_get_rtg_status(p);
 		__entry->start_cpu		= start_cpu;
 		__entry->unfilter		=
-			((struct walt_task_struct *) p->android_vendor_data1)->unfilter;
+			((struct walt_task_struct *) xr_task_vendor_data(p))->unfilter;
 		__entry->cpus_allowed		= cpumask_bits(p->cpus_ptr)[0];
 		__entry->task_boost		= per_task_boost(p);
 		__entry->iowaited		=
-			((struct walt_task_struct *) p->android_vendor_data1)->iowaited;
+			((struct walt_task_struct *) xr_task_vendor_data(p))->iowaited;
 		__entry->load_boost		=
-			((struct walt_task_struct *) p->android_vendor_data1)->load_boost;
+			((struct walt_task_struct *) xr_task_vendor_data(p))->load_boost;
 		__entry->sync_state		= !is_state1();
 	),
 
@@ -1307,9 +1307,9 @@ TRACE_EVENT(sched_enq_deq_task,
 		__entry->cpus_allowed	= cpus_allowed;
 		__entry->demand		= task_load(p);
 		__entry->pred_demand_scaled	=
-			((struct walt_task_struct *) p->android_vendor_data1)->pred_demand_scaled;
+			((struct walt_task_struct *) xr_task_vendor_data(p))->pred_demand_scaled;
 		__entry->misfit		=
-			((struct walt_task_struct *) p->android_vendor_data1)->misfit;
+			((struct walt_task_struct *) xr_task_vendor_data(p))->misfit;
 	),
 
 	TP_printk("cpu=%d %s comm=%s pid=%d prio=%d nr_running=%u rt_nr_running=%u affine=%x demand=%u pred_demand_scaled=%u misfit=%d",
@@ -1529,7 +1529,7 @@ TRACE_EVENT(update_cpu_capacity,
 		__entry->rq_cpu_capacity_orig = rq_cpu_capacity_orig;
 		__entry->arch_capacity = arch_scale_cpu_capacity(cpu);
 		__entry->thermal_cap = arch_scale_cpu_capacity(cpu) -
-					arch_scale_thermal_pressure(cpu);
+					walt_thermal_pressure(cpu);
 		__entry->max_freq = cluster->max_freq;
 		__entry->max_possible_freq = cluster->max_possible_freq;
 	),
@@ -1865,10 +1865,35 @@ TRACE_EVENT(xr_ed_run_task,
 		 __entry->last_wake_ts,
 		 __entry->last_enqueued_ts)
 );
+
+TRACE_EVENT(task_next_arrival,
+
+	TP_PROTO(int cpu, int pid, u64 interval, u64 next_arrival),
+
+	TP_ARGS(cpu, pid, interval, next_arrival),
+
+	TP_STRUCT__entry(
+		__field(int, cpu)
+		__field(int, pid)
+		__field(u64, interval)
+		__field(u64, next_arrival)
+	),
+
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->pid = pid;
+		__entry->interval = interval;
+		__entry->next_arrival = next_arrival;
+	),
+
+	TP_printk("cpu=%d pid=%d interval=%llu next_arrival=%llu",
+		  __entry->cpu, __entry->pid,
+		  __entry->interval, __entry->next_arrival)
+);
 #endif /* _TRACE_WALT_H */
 
 #undef TRACE_INCLUDE_PATH
-#define TRACE_INCLUDE_PATH ../../../xring-modules/drivers/cpu_sched/walt
+#define TRACE_INCLUDE_PATH .
 #define TRACE_INCLUDE_FILE trace
 
 #include <trace/define_trace.h>

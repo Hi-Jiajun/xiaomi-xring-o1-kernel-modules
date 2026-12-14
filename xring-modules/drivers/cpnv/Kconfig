@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config XRING_CPNV
+	tristate "X-Ring CPNV CPU/GPU DIY OPP NV persistence driver"
+	depends on OF && PM_OPP
+	help
+	  Say Y or M here to enable the X-Ring O1 CPNV driver, which loads
+	  CPU/GPU OPP tables, recovers and persists DIY frequency and voltage
+	  offset profiles via xr_nv items 0x2c..0x30, and exposes /dev/xr_cpnv.

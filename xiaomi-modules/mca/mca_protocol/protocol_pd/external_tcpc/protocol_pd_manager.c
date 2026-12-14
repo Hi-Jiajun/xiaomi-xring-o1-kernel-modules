@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/spinlock.h>
 #include <linux/usb/typec.h>
 #include <linux/extcon-provider.h>
 #include <linux/platform_device.h>
@@ -44,6 +45,8 @@
 /* 10ms * 100 = 1000ms = 1s */
 #define USB_TYPE_POLLING_INTERVAL	20
 #define USB_TYPE_POLLING_CNT_MAX	200
+#define TYPEC_READY_RETRY_INTERVAL_MS	50
+#define TYPEC_READY_RETRY_MAX		60
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "sc6601a_pd_protocal_manager"
@@ -59,10 +62,18 @@ struct protocol_pd_manager {
 	bool shutdown_flag;
 	bool quirk_pr_limit;
 	struct delayed_work usb_dwork;
+	spinlock_t typec_ready_lock;
+	struct delayed_work typec_ready_dwork;
+	bool typec_attached;
+	bool typec_orientation_ready_pending;
+	int typec_polarity;
+	int typec_ready_retry_cnt;
+	u64 typec_ready_gen;
 	struct tcpc_device *tcpc;
 	struct notifier_block pd_nb;
 	enum dr usb_dr;
 	int usb_type_polling_cnt;
+	int bc12_wait_cnt;
 	int sink_mv_pd;
 	int sink_ma_pd;
 	uint8_t pd_connect_state;
@@ -161,6 +172,100 @@ static inline void start_usb_peripheral(struct protocol_pd_manager *ppm)
 	extcon_set_state_sync(ppm->extcon, EXTCON_USB, true);
 }
 
+static void typec_ready_dwork_handler(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct protocol_pd_manager *ppm =
+		container_of(dwork, struct protocol_pd_manager, typec_ready_dwork);
+	unsigned long flags;
+	bool synced = false;
+	bool timed_out = false;
+	int polarity = 0;
+	int retries = 0;
+	u64 gen = 0;
+	int ret = 0;
+
+	spin_lock_irqsave(&ppm->typec_ready_lock, flags);
+	if (!ppm->shutdown_flag && ppm->typec_attached &&
+	    ppm->typec_orientation_ready_pending) {
+		polarity = ppm->typec_polarity;
+		gen = ppm->typec_ready_gen;
+		ret = platform_class_buckchg_set_typec_orientation_ready(
+			MAIN_BUCK_CHARGER, true);
+		if (ret == 0) {
+			ppm->typec_orientation_ready_pending = false;
+			retries = ppm->typec_ready_retry_cnt;
+			synced = true;
+		} else if (++ppm->typec_ready_retry_cnt < TYPEC_READY_RETRY_MAX) {
+			schedule_delayed_work(&ppm->typec_ready_dwork,
+					      msecs_to_jiffies(TYPEC_READY_RETRY_INTERVAL_MS));
+		} else {
+			ppm->typec_orientation_ready_pending = false;
+			retries = ppm->typec_ready_retry_cnt;
+			timed_out = true;
+		}
+	}
+	spin_unlock_irqrestore(&ppm->typec_ready_lock, flags);
+
+	if (synced) {
+		mca_log_info("%s synced typec_orientation_ready=true (polarity=%d, retries=%d, gen=%llu)\n",
+			     __func__, polarity, retries, gen);
+		return;
+	}
+
+	if (timed_out)
+		mca_log_err("%s timed out syncing typec_orientation_ready (polarity=%d, retries=%d, gen=%llu, ret=%d)\n",
+			    __func__, polarity, retries, gen, ret);
+}
+
+static void ppm_sync_typec_orientation_ready(struct protocol_pd_manager *ppm,
+					     bool attached, int polarity)
+{
+	unsigned long flags;
+	bool scheduled = false;
+	u64 gen = 0;
+	int ret = 0;
+
+	if (attached) {
+		spin_lock_irqsave(&ppm->typec_ready_lock, flags);
+		if (!ppm->shutdown_flag) {
+			ppm->typec_attached = true;
+			ppm->typec_polarity = polarity;
+			ppm->typec_orientation_ready_pending = true;
+			ppm->typec_ready_retry_cnt = 0;
+			gen = ++ppm->typec_ready_gen;
+			ret = platform_class_buckchg_set_typec_orientation_ready(
+				MAIN_BUCK_CHARGER, true);
+			if (ret == 0) {
+				ppm->typec_orientation_ready_pending = false;
+				cancel_delayed_work(&ppm->typec_ready_dwork);
+			} else {
+				scheduled = true;
+				schedule_delayed_work(&ppm->typec_ready_dwork,
+						      msecs_to_jiffies(TYPEC_READY_RETRY_INTERVAL_MS));
+			}
+		}
+		spin_unlock_irqrestore(&ppm->typec_ready_lock, flags);
+
+		if (scheduled)
+			mca_log_info("%s MAIN_BUCK not ready yet (ret=%d, polarity=%d, gen=%llu), scheduling sync\n",
+				     __func__, ret, polarity, gen);
+	} else {
+		spin_lock_irqsave(&ppm->typec_ready_lock, flags);
+		ppm->typec_attached = false;
+		ppm->typec_orientation_ready_pending = false;
+		ppm->typec_polarity = 0;
+		ppm->typec_ready_retry_cnt = 0;
+		ppm->typec_ready_gen++;
+		(void)platform_class_buckchg_set_typec_orientation_ready(
+			MAIN_BUCK_CHARGER, false);
+		cancel_delayed_work(&ppm->typec_ready_dwork);
+		spin_unlock_irqrestore(&ppm->typec_ready_lock, flags);
+
+		cancel_delayed_work_sync(&ppm->typec_ready_dwork);
+	}
+}
+
 static void usb_dwork_handler(struct work_struct *work)
 {
 	int ret = 0;
@@ -187,8 +292,61 @@ static void usb_dwork_handler(struct work_struct *work)
 	case DR_MAX:
 		stop_usb_peripheral(ppm);
 		stop_usb_host(ppm);
+		{
+			struct mca_xring_usb *xr_ppm = READ_ONCE(ppm_global);
+
+			if (xr_ppm && xr_ppm->xr_usb) {
+				xr_ppm->usb_dr = DR_IDLE;
+				ret = xr_usb_queue_off(xr_ppm->xr_usb);
+				mca_log_err("queue off ret %d\n", ret);
+			}
+		}
 		break;
 	case DR_DEVICE:
+		{
+			struct mca_xring_usb *xr_ppm = READ_ONCE(ppm_global);
+			int bc12_type = XM_CHARGER_TYPE_UNKNOW;
+			int bc12_ret;
+
+			mca_log_err("case DR_DEVICE\n");
+			bc12_ret = protocol_class_get_adapter_type(ADAPTER_PROTOCOL_BC12,
+								   &bc12_type);
+			if (bc12_ret < 0 || bc12_type == XM_CHARGER_TYPE_UNKNOW) {
+				mca_log_err("wait bc1.2\n");
+				if (++ppm->bc12_wait_cnt < 50) {
+					schedule_delayed_work(&ppm->usb_dwork,
+							      msecs_to_jiffies(USB_TYPE_POLLING_INTERVAL));
+				} else {
+					ppm->bc12_wait_cnt = 0;
+					break;
+				}
+			} else if (bc12_type == XM_CHARGER_TYPE_SDP ||
+				   bc12_type == XM_CHARGER_TYPE_CDP) {
+				int cc_orientation = 0;
+
+				mca_log_err("switch usb data role to device\n");
+				ppm->bc12_wait_cnt = 0;
+				ret = protocol_class_pd_get_typec_cc_orientation(
+					TYPEC_PORT_0, &cc_orientation);
+				if (ret)
+					mca_log_err("failed to get cc orientation\n");
+				if (cc_orientation != 0) {
+					cc_orientation--;
+					mca_log_err("cc_orientation = %d\n", cc_orientation);
+				}
+				if (xr_ppm && xr_ppm->xr_usb) {
+					xr_ppm->usb_dr = DR_DEVICE;
+					ret = xr_usb_queue_device_on(xr_ppm->xr_usb,
+								     cc_orientation,
+								     USB_MODE,
+								     DP_HPD_EVENT_PLUG_OUT);
+					if (ret)
+						mca_log_err("failed to queue device on\n");
+					else
+						mca_log_err("queue device on\n");
+				}
+			}
+		}
 		ret = protocol_class_pd_get_pd_active(TYPEC_PORT_0, &pd_active);
 		if (pd_active) {
 			if (pd_active == QTI_POWER_SUPPLY_PD_ACTIVE)
@@ -348,6 +506,8 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 		     new_state == TYPEC_ATTACHED_DBGACC_SNK)) {
 			mca_log_info("%s Charger plug in, polarity = %d\n",
 				 __func__, noti->typec_state.polarity);
+			ppm_sync_typec_orientation_ready(ppm, true,
+							 noti->typec_state.polarity);
 			/*
 			 * start charger type detection,
 			 * and enable device connection
@@ -355,6 +515,7 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			cancel_delayed_work_sync(&ppm->usb_dwork);
 			ppm->usb_dr = DR_DEVICE;
 			ppm->usb_type_polling_cnt = 0;
+			ppm->bc12_wait_cnt = 0;
 			schedule_delayed_work(&ppm->usb_dwork,
 					      msecs_to_jiffies(
 					      USB_TYPE_POLLING_INTERVAL));
@@ -374,12 +535,14 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			    old_state == TYPEC_ATTACHED_DBGACC_SNK) &&
 			    new_state == TYPEC_UNATTACHED) {
 			mca_log_info("%s Charger plug out\n", __func__);
+			ppm_sync_typec_orientation_ready(ppm, false, 0);
 			/*
 			 * report charger plug-out,
 			 * and disable device connection
 			 */
 			cancel_delayed_work_sync(&ppm->usb_dwork);
 			ppm->usb_dr = DR_IDLE;
+			ppm->bc12_wait_cnt = 0;
 			schedule_delayed_work(&ppm->usb_dwork, 0);
 		} else if (old_state == TYPEC_UNATTACHED &&
 			   (new_state == TYPEC_ATTACHED_SRC ||
@@ -994,6 +1157,7 @@ static int tcpc_class_complete_init(void)
 static int protocol_pd_manager_probe(struct platform_device *pdev)
 {
 	int ret = 0;
+	int err = 0;
 	static int probe_cnt = 0;
 	struct protocol_pd_manager *ppm = NULL;
 
@@ -1012,28 +1176,35 @@ static int protocol_pd_manager_probe(struct platform_device *pdev)
 
 	ppm->dev = &pdev->dev;
 	ppm->quirk_pr_limit = of_property_present(pdev->dev.of_node, "xr,quirk-print-limit");
+	spin_lock_init(&ppm->typec_ready_lock);
 	INIT_DELAYED_WORK(&ppm->usb_dwork, usb_dwork_handler);
+	INIT_DELAYED_WORK(&ppm->typec_ready_dwork, typec_ready_dwork_handler);
 
 	ret = extcon_init(ppm);
 	if (ret) {
-		mca_log_err("%s init extcon fail(%d)\n", __func__, ret);
-		ret = -EPROBE_DEFER;
-		msleep(100);
-		if (probe_cnt >= PROBE_CNT_MAX)
-			goto out;
-		else
-			goto err_init_extcon;
+		err = ret < 0 ? ret : -EINVAL;
+		mca_log_err("%s init extcon fail(%d), probe_cnt=%d\n",
+			    __func__, err, probe_cnt);
+		if (probe_cnt < PROBE_CNT_MAX) {
+			msleep(100);
+			ret = -EPROBE_DEFER;
+		} else {
+			ret = err;
+		}
+		goto err_init_extcon;
 	}
 
 	ppm->tcpc = tcpc_dev_get_by_name("type_c_port0");
 	if (!ppm->tcpc) {
-		mca_log_err("%s get tcpc dev fail\n", __func__);
-		ret = -EPROBE_DEFER;
-		msleep(100);
-		if (probe_cnt >= PROBE_CNT_MAX)
-			goto out;
-		else
-			goto err_get_tcpc_dev;
+		mca_log_err("%s get tcpc dev fail, probe_cnt=%d\n",
+			    __func__, probe_cnt);
+		if (probe_cnt < PROBE_CNT_MAX) {
+			msleep(100);
+			ret = -EPROBE_DEFER;
+		} else {
+			ret = -ENODEV;
+		}
+		goto err_get_tcpc_dev;
 	}
 
 	ppm->usb_dr = DR_IDLE;
@@ -1043,39 +1214,40 @@ static int protocol_pd_manager_probe(struct platform_device *pdev)
 
 	ret = typec_init(ppm);
 	if (ret < 0) {
-		mca_log_err("%s init typec fail(%d)\n", __func__, ret);
-		ret = -EPROBE_DEFER;
-		msleep(100);
-		if (probe_cnt >= PROBE_CNT_MAX)
-			goto out;
-		else
-			goto err_init_typec;
+		err = ret;
+		mca_log_err("%s init typec fail(%d), probe_cnt=%d\n",
+			    __func__, err, probe_cnt);
+		if (probe_cnt < PROBE_CNT_MAX) {
+			msleep(100);
+			ret = -EPROBE_DEFER;
+		} else {
+			ret = err;
+		}
+		goto err_init_typec;
 	}
 
 	ppm->pd_nb.notifier_call = pd_tcp_notifier_call;
 	ret = register_tcp_dev_notifier(ppm->tcpc, &ppm->pd_nb,
 					TCP_NOTIFY_TYPE_ALL);
 	if (ret < 0) {
+		err = ret;
 		ppm->pd_nb.notifier_call = NULL;
-		mca_log_err("%s register tcpc notifier fail(%d)\n",
-				   __func__, ret);
-		ret = -EPROBE_DEFER;
-		msleep(100);
-		if (probe_cnt >= PROBE_CNT_MAX)
-			goto out;
-		else
-			goto err_reg_tcpc_notifier;
+		mca_log_err("%s register tcpc notifier fail(%d), probe_cnt=%d\n",
+			    __func__, err, probe_cnt);
+		if (probe_cnt < PROBE_CNT_MAX) {
+			msleep(100);
+			ret = -EPROBE_DEFER;
+		} else {
+			ret = err;
+		}
+		goto err_reg_tcpc_notifier;
 	}
 #ifdef CONFIG_TCPC_NOTIFIER_LATE_SYNC
 	tcpc_class_complete_init();
 #endif /* CONFIG_TCPC_NOTIFIER_LATE_SYNC */
 	typec_set_pwr_opmode(ppm->typec_port, TYPEC_PWR_MODE_USB);
-	mca_log_err("%s: End!\n", __func__);
-
-out:
 	platform_set_drvdata(pdev, ppm);
-	mca_log_err("%s %s!!\n", __func__, ret == -EPROBE_DEFER ?
-			    "Over probe cnt max" : "OK");
+	mca_log_err("%s OK!!\n", __func__);
 	return 0;
 
 err_reg_tcpc_notifier:
@@ -1084,18 +1256,41 @@ err_reg_tcpc_notifier:
 		ppm->typec_port = NULL;
 	}
 err_init_typec:
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&ppm->typec_ready_lock, flags);
+		ppm->shutdown_flag = true;
+		ppm->typec_orientation_ready_pending = false;
+		cancel_delayed_work(&ppm->typec_ready_dwork);
+		spin_unlock_irqrestore(&ppm->typec_ready_lock, flags);
+	}
+	cancel_delayed_work_sync(&ppm->typec_ready_dwork);
+	cancel_delayed_work_sync(&ppm->usb_dwork);
+	if (ppm->tcpc) {
+		put_device(&ppm->tcpc->dev);
+		ppm->tcpc = NULL;
+	}
 err_get_tcpc_dev:
 err_init_extcon:
+	platform_set_drvdata(pdev, NULL);
 	return ret;
 }
 
 static void protocol_pd_manager_remove(struct platform_device *pdev)
 {
 	int ret = 0;
+	unsigned long flags;
 	struct protocol_pd_manager *ppm = platform_get_drvdata(pdev);
 
 	if (!ppm)
 		return;
+
+	spin_lock_irqsave(&ppm->typec_ready_lock, flags);
+	ppm->shutdown_flag = true;
+	ppm->typec_orientation_ready_pending = false;
+	cancel_delayed_work(&ppm->typec_ready_dwork);
+	spin_unlock_irqrestore(&ppm->typec_ready_lock, flags);
 
 	if (ppm->tcpc && ppm->pd_nb.notifier_call) {
 		ret = unregister_tcp_dev_notifier(ppm->tcpc, &ppm->pd_nb,
@@ -1103,24 +1298,37 @@ static void protocol_pd_manager_remove(struct platform_device *pdev)
 		if (ret < 0)
 			mca_log_err("%s unregister tcpc notifier fail(%d)\n",
 					   __func__, ret);
+		ppm->pd_nb.notifier_call = NULL;
 	}
+	cancel_delayed_work_sync(&ppm->typec_ready_dwork);
 	cancel_delayed_work_sync(&ppm->usb_dwork);
 	if (!IS_ERR_OR_NULL(ppm->typec_port)) {
 		typec_unregister_port(ppm->typec_port);
 		ppm->typec_port = NULL;
 	}
+	if (ppm->tcpc) {
+		put_device(&ppm->tcpc->dev);
+		ppm->tcpc = NULL;
+	}
+	platform_set_drvdata(pdev, NULL);
 }
 
 static void protocol_pd_manager_shutdown(struct platform_device *pdev)
 {
 	struct protocol_pd_manager *ppm = platform_get_drvdata(pdev);
+	unsigned long flags;
 
 	mca_log_info("%s protocol_pd_manager_shutdown 11\n",
 				   __func__);
 	if (!ppm)
 		return;
 
+	spin_lock_irqsave(&ppm->typec_ready_lock, flags);
 	ppm->shutdown_flag = true;
+	ppm->typec_orientation_ready_pending = false;
+	cancel_delayed_work(&ppm->typec_ready_dwork);
+	spin_unlock_irqrestore(&ppm->typec_ready_lock, flags);
+	cancel_delayed_work_sync(&ppm->typec_ready_dwork);
 
 	return;
 }

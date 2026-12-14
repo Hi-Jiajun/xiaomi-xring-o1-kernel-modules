@@ -16,11 +16,14 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/errno.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <mca/strategy/strategy_fg_class.h>
 
 static struct strategy_fg_class_info g_stg_fg_class_info;
+static const struct strategy_fg_class_strict_ops *g_stg_fg_strict_ops;
+static void *g_stg_fg_strict_data;
 
 #define is_invalid_ops(name) (!g_stg_fg_class_info.ops || !(g_stg_fg_class_info.ops->name))
 #define strategy_fg_class_ops_no_para(name) (g_stg_fg_class_info.ops->name(g_stg_fg_class_info.data))
@@ -44,6 +47,77 @@ int strategy_class_fg_ops_register(void *data, struct strategy_fg_class_ops *ops
 	return 0;
 }
 EXPORT_SYMBOL(strategy_class_fg_ops_register);
+
+int strategy_class_fg_strict_ops_register(void *data,
+	const struct strategy_fg_class_strict_ops *ops)
+{
+	if (!data && !ops) {
+		WRITE_ONCE(g_stg_fg_strict_ops, NULL);
+		smp_wmb();
+		WRITE_ONCE(g_stg_fg_strict_data, NULL);
+		return 0;
+	}
+	if (!ops)
+		return -EINVAL;
+
+	WRITE_ONCE(g_stg_fg_strict_data, data);
+	smp_wmb();
+	WRITE_ONCE(g_stg_fg_strict_ops, ops);
+
+	return 0;
+}
+EXPORT_SYMBOL(strategy_class_fg_strict_ops_register);
+
+int strategy_class_fg_ops_get_temperature_strict(int *temp)
+{
+	const struct strategy_fg_class_strict_ops *ops;
+	void *data;
+
+	if (!temp)
+		return -EINVAL;
+
+	ops = READ_ONCE(g_stg_fg_strict_ops);
+	smp_rmb();
+	data = READ_ONCE(g_stg_fg_strict_data);
+	if (!ops || !ops->strategy_fg_get_temp_strict)
+		return -ENODEV;
+
+	return ops->strategy_fg_get_temp_strict(data, temp);
+}
+EXPORT_SYMBOL(strategy_class_fg_ops_get_temperature_strict);
+
+int strategy_class_fg_ops_get_voltage_strict(int *volt)
+{
+	const struct strategy_fg_class_strict_ops *ops;
+	void *data;
+
+	if (!volt)
+		return -EINVAL;
+
+	ops = READ_ONCE(g_stg_fg_strict_ops);
+	smp_rmb();
+	data = READ_ONCE(g_stg_fg_strict_data);
+	if (!ops || !ops->strategy_fg_get_voltage_strict)
+		return -ENODEV;
+
+	return ops->strategy_fg_get_voltage_strict(data, volt);
+}
+EXPORT_SYMBOL(strategy_class_fg_ops_get_voltage_strict);
+
+int strategy_class_fg_get_fastcharge_strict(void)
+{
+	const struct strategy_fg_class_strict_ops *ops;
+	void *data;
+
+	ops = READ_ONCE(g_stg_fg_strict_ops);
+	smp_rmb();
+	data = READ_ONCE(g_stg_fg_strict_data);
+	if (!ops || !ops->strategy_fg_get_fastcharge_strict)
+		return -ENODEV;
+
+	return ops->strategy_fg_get_fastcharge_strict(data);
+}
+EXPORT_SYMBOL(strategy_class_fg_get_fastcharge_strict);
 
 int strategy_class_fg_ops_is_init_ok(void)
 {

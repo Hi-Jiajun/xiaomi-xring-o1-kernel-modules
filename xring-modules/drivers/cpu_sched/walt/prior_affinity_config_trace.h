@@ -69,7 +69,7 @@ TRACE_EVENT(setaffinity_show,
 #endif /* _PRIOR_AFFINITY_CONFIG_TRACE_H */
 
 #undef TRACE_INCLUDE_PATH
-#define TRACE_INCLUDE_PATH ../../../xring-modules/drivers/cpu_sched/walt
+#define TRACE_INCLUDE_PATH .
 #undef TRACE_INCLUDE_FILE
 #define TRACE_INCLUDE_FILE prior_affinity_config_trace
 

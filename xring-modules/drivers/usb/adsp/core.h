@@ -20,7 +20,7 @@
 #undef pr_fmt
 #undef dev_fmt
 #define pr_fmt(fmt) "[%s]: %s:%d: " fmt, KBUILD_MODNAME, __func__, __LINE__
-#define dev_fmt(fmt) ": %s:%d: " fmt, __func__, __LINE__
+#define dev_fmt(fmt) "[%s]: %s:%d: " fmt, KBUILD_MODNAME, __func__, __LINE__
 
 #define XR_USB_TRACE_MSG_MAX 500
 
@@ -73,6 +73,17 @@ struct xring_usb_adsp {
 	struct recovery_ops adsp_recovery_ops;
 	struct adsp_ssr_action *adsp_recovery_action;
 };
+
+#ifndef __ASSEMBLY__
+_Static_assert(offsetof(struct xring_usb_adsp, ops) == 0x20,
+	       "xring_usb_adsp.ops offset must be 0x20");
+_Static_assert(offsetof(struct xring_usb_adsp, xr_usb) == 0x50,
+	       "xring_usb_adsp.xr_usb offset must be 0x50");
+_Static_assert(offsetof(struct xring_usb_adsp, adsp_recovery_action) == 0x1e0,
+	       "xring_usb_adsp.adsp_recovery_action offset must be 0x1e0");
+_Static_assert(sizeof(struct xring_usb_adsp) == 0x1e8,
+	       "sizeof(struct xring_usb_adsp) must be 0x1e8");
+#endif
 
 /* switch.c */
 int xr_usb_adsp_switch_on(struct xring_usb_adsp *usb_adsp, struct platform_device *xhci);

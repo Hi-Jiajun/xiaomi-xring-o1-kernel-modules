@@ -73,3 +73,7 @@ xring_audio_asoc-y := $(AUDIO_OBJS)
 ifneq ($(XRING_AUDIO_SKIP_THIRD),1)
 obj-y += asoc/codec/
 endif
+
+ifneq ($(XRING_AUDIO_SKIP_HW_SOC),1)
+obj-y += hw_soc/
+endif

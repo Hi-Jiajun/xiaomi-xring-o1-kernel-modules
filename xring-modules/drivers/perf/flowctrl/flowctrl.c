@@ -48,6 +48,16 @@ const u32 base_reg_arr[BASE_REG_NUM] = {
 	ACPU_M2_SC_TPC, ACPU_M2_CRG, ACPU_USB_SUBSYS_XCTRL
 };
 
+/*
+ * Exact non-overlapping MMIO spans matching flowctrl_reg.h max offsets:
+ *   ACPU_PCTRL (max 0x13B4 -> 0x2000), ACPU_DPU_TOP (max 0x200E98 -> 0x201000),
+ *   ACPU_MEDIA1_TPC / GPU_CTRL / M2_SC_TPC / M2_CRG / USB_SUBSYS_XCTRL (<= 0x19C -> 0x1000).
+ */
+static const u32 base_reg_size_arr[BASE_REG_NUM] = {
+	0x2000, 0x201000, 0x1000, 0x1000,
+	0x1000, 0x1000, 0x1000
+};
+
 struct reg_addr_ioremap {
 	u32 pa;
 	void __iomem *va;
@@ -304,6 +314,8 @@ static void xring_flowctrl_media1_tcu_tpc_cfg(void)
 ///////////////////////////////////// KERNEL RESUME CFG
 static void xring_flowctrl_fc_qos_cfg(void)
 {
+	if (!g_pa_va_remap[ACPU_PCTRL_ID].va)
+		return;
 	FLOWCTRL_REG_WRITE(g_pa_va_remap[ACPU_PCTRL_ID].va, FC_QOS_OFFSET, FLOWCTRL_FC_QOS_VAL);
 }
 
@@ -899,20 +911,43 @@ static int xring_flowctrl_device_resume(struct device *dev)
 static int xring_flowctrl_pdev_probe(struct platform_device *pdev)
 {
 	u32 i = 0;
+	int ret = 0;
 
 	for (i = ACPU_PCTRL_ID; i < BASE_REG_NUM; i++) {
 		g_pa_va_remap[i].pa = base_reg_arr[i];
-		g_pa_va_remap[i].va = ioremap(base_reg_arr[i], 0xFF0000);
+		g_pa_va_remap[i].va = ioremap(base_reg_arr[i], base_reg_size_arr[i]);
+		if (!g_pa_va_remap[i].va) {
+			pr_err("ioremap failed for base_reg[%u]=0x%x size=0x%x\n",
+				i, base_reg_arr[i], base_reg_size_arr[i]);
+			ret = -ENOMEM;
+			goto err_unmap;
+		}
 	}
 	gp_tpc_common_cfg_table =
 		(struct tpc_common_cfg_map *)xring_flowctrl_get_cfg_table(MST_TPC_COMMON_TABLE_ID);
 	gp_tpc_cfg_table =
 		(struct tpc_cfg_map *)xring_flowctrl_get_cfg_table(MST_TPC_TABLE_ID);
+	if (!gp_tpc_common_cfg_table || !gp_tpc_cfg_table) {
+		pr_err("get flowctrl cfg table failed\n");
+		ret = -ENODEV;
+		i = BASE_REG_NUM;
+		goto err_unmap;
+	}
 
 	xring_flowctrl_fc_qos_cfg();
 
 	pr_notice("ioremap and get cfg table done! enable flowctrl\n");
 	return 0;
+
+err_unmap:
+	while (i > ACPU_PCTRL_ID) {
+		i--;
+		if (g_pa_va_remap[i].va) {
+			iounmap(g_pa_va_remap[i].va);
+			g_pa_va_remap[i].va = NULL;
+		}
+	}
+	return ret;
 }
 
 static void xring_flowctrl_pdev_remove(struct platform_device *pdev)

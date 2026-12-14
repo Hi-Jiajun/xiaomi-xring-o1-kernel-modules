@@ -62,33 +62,46 @@ extern int xring_pcie_remove_port_by_port(int port);
 int mtk_pwrctl_request_to_controller(struct pwrctl_mdev *mdev, int type)
 {
 	struct pci_bus *bus;
+	int ret = 0;
 
-	bus = pci_find_bus(0, 0);
-	switch(type) {
-		case PWRCTL_CONTROLLER_REQUEST_SOFT_OFF:
-			if (bus)
-				xring_pcie_soft_off(bus);
-			else
-				pr_err("pwrctl: not found pcie bus of port 1\n");
-			break;
-		case PWRCTL_CONTROLLER_REQUEST_SOFT_ON:
-			if (bus)
-				xring_pcie_soft_on(bus);
-			else
-				pr_err("pwrctl: not found pcie bus of port 1\n");
-			break;
-		case PWRCTL_CONTROLLER_REQUEST_SCAN_PORT:
-			xring_pcie_probe_port_by_port(0);
+	switch (type) {
+	case PWRCTL_CONTROLLER_REQUEST_SOFT_OFF:
+		bus = pci_find_bus(0, 0);
+		if (bus) {
+			ret = xring_pcie_soft_off(bus);
+		} else {
+			pr_err("pwrctl: not found pcie bus of port 0\n");
+			ret = -ENODEV;
+		}
+		break;
+	case PWRCTL_CONTROLLER_REQUEST_SOFT_ON:
+		bus = pci_find_bus(0, 0);
+		if (bus) {
+			ret = xring_pcie_soft_on(bus);
+		} else {
+			pr_err("pwrctl: not found pcie bus of port 0\n");
+			ret = -ENODEV;
+		}
+		break;
+	case PWRCTL_CONTROLLER_REQUEST_SCAN_PORT:
+		ret = xring_pcie_probe_port_by_port(0);
+		if (ret < 0)
+			pr_err("pwrctl: trigger controller probe device failed: %d\n", ret);
+		else
 			pr_info("pwrctl: trigger controller probe device done\n");
-			break;
-		case PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT:
-			xring_pcie_remove_port_by_port(0);
+		break;
+	case PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT:
+		ret = xring_pcie_remove_port_by_port(0);
+		if (ret < 0)
+			pr_err("pwrctl: trigger controller remove device failed: %d\n", ret);
+		else
 			pr_info("pwrctl: trigger controller remove device done\n");
-			break;
-		default:
-			break;
+		break;
+	default:
+		ret = -EINVAL;
+		break;
 	}
-	return 0;
+	return ret;
 }
 
 /*

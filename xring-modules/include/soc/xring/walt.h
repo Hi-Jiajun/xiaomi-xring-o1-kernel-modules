@@ -9,12 +9,15 @@
 #include <linux/types.h>
 #include <linux/spinlock_types.h>
 #include <linux/cpumask.h>
+#include <linux/ktime.h>
+#include <linux/sched/task.h>
 
 enum pause_client {
 	PAUSE_CORE_CTL	= 0x01,
 	PAUSE_THERMAL	= 0x02,
 	PAUSE_HYP		= 0x04,
 	PAUSE_SBT		= 0x08,
+	PAUSE_TEST		= 0x10,
 };
 
 #define NO_BOOST						0
@@ -151,6 +154,7 @@ struct walt_task_struct {
 	u32				unfilter;
 	u64				last_wake_ts;
 	u64				last_enqueued_ts;
+	u64				last_preempt_ts;
 	struct walt_related_thread_group __rcu	*grp;
 	struct list_head		grp_list;
 	u64				cpu_cycles;
@@ -183,21 +187,35 @@ enum walt_flags {
 	MAX_WALT_FLAGS
 };
 
+static inline void *xr_task_vendor_data(struct task_struct *p)
+{
+#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
+	return android_task_vendor_data(p);
+#else
+#error "CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE is required for walt_task_struct"
+#endif
+}
+
+#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
 #define wts_to_ts(wts) ({ \
 		void *__mptr = (void *)(wts); \
-		((struct task_struct *)(__mptr - \
-			offsetof(struct task_struct, android_vendor_data1))); })
+		(__mptr == (void *)&vendor_data_pad[0]) ? &init_task : \
+			((struct task_struct *)((char *)__mptr - \
+				sizeof(struct task_struct))); })
+#else
+#error "CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE is required for wts_to_ts"
+#endif
 
 static inline bool sched_get_wake_up_idle(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 
 	return wts->wake_up_idle;
 }
 
 static inline int sched_set_wake_up_idle(struct task_struct *p, bool wake_up_idle)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 
 	wts->wake_up_idle = wake_up_idle;
 	return 0;
@@ -205,7 +223,7 @@ static inline int sched_set_wake_up_idle(struct task_struct *p, bool wake_up_idl
 
 static inline void set_wake_up_idle(bool wake_up_idle)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) current->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(current);
 
 	wts->wake_up_idle = wake_up_idle;
 }
@@ -237,6 +255,11 @@ extern void xr_get_task_running_sum(struct task_struct *p, u64 *load_sum, u64 *e
 extern int sched_set_group_id(struct task_struct *p, unsigned int group_id);
 extern unsigned int sched_get_group_id(struct task_struct *p);
 extern bool xr_is_rtg_freq_locked(const struct cpumask *query_cpus);
+extern unsigned int get_walt_window_size(void);
+extern ktime_t walt_get_next_arrival_cpu(int cpu, ktime_t now);
+typedef bool (*is_qi_task_fn)(struct task_struct *p);
+extern int register_is_qi_task(is_qi_task_fn fn);
+extern void walt_cpu_waking_up(unsigned int cpu_id, unsigned int interval);
 
 #if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
 #define VIP_PRIO_RESERVED	(5)
@@ -250,7 +273,7 @@ static inline void inherit_vip_prio(struct task_struct *src_p, struct task_struc
 }
 
 static inline void restore_vip_prio(struct task_struct *p) { }
-static inline int set_vip_prio(struct task_struct *p, int prio, bool set_orig) { }
+static inline int set_vip_prio(struct task_struct *p, int prio, bool set_orig) { return 0; }
 #endif
 
 #if IS_ENABLED(CONFIG_XRING_DYN_EM)
@@ -364,6 +387,26 @@ static inline unsigned int sched_get_group_id(struct task_struct *p)
 static inline bool xr_is_rtg_freq_locked(const struct cpumask *query_cpus)
 {
 	return false;
+}
+
+static inline unsigned int get_walt_window_size(void)
+{
+	return 0;
+}
+
+static inline ktime_t walt_get_next_arrival_cpu(int cpu, ktime_t now)
+{
+	return now;
+}
+
+typedef bool (*is_qi_task_fn)(struct task_struct *p);
+static inline int register_is_qi_task(is_qi_task_fn fn)
+{
+	return 0;
+}
+
+static inline void walt_cpu_waking_up(unsigned int cpu_id, unsigned int interval)
+{
 }
 #endif
 

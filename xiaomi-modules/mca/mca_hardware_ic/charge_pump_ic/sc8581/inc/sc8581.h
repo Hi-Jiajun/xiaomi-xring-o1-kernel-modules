@@ -137,6 +137,7 @@ struct sc8581_device {
 	int nlpm_gpio;
 	bool ovpgate_en;
 	bool i2c_is_working;
+	bool protection_ready;
 };
 
 union cp_propval {

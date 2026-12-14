@@ -18,19 +18,19 @@ void set_pingpong_flag(int type)
 {
 	atomic_or(BIT(type), &pingpong_flag);
 }
-EXPORT_SYMBOL_GPL(set_pingpong_flag);
+EXPORT_SYMBOL(set_pingpong_flag);
 
 void clear_pingpong_flag(int type)
 {
 	atomic_andnot(BIT(type), &pingpong_flag);
 }
-EXPORT_SYMBOL_GPL(clear_pingpong_flag);
+EXPORT_SYMBOL(clear_pingpong_flag);
 
 int get_pingpong_flag(void)
 {
 	return atomic_read(&pingpong_flag);
 }
-EXPORT_SYMBOL_GPL(get_pingpong_flag);
+EXPORT_SYMBOL(get_pingpong_flag);
 #endif
 
 static void walt_kick_cpu(int cpu)
@@ -63,18 +63,23 @@ static inline unsigned long walt_lb_cpu_util(int cpu)
 	return wrq->walt_stats.cumulative_runnable_avg_scaled;
 }
 
-static void walt_detach_task(struct task_struct *p, struct rq *src_rq,
+static bool walt_detach_task(struct task_struct *p, struct rq *src_rq,
 			     struct rq *dst_rq)
 {
-	//TODO can we just replace with detach_task in fair.c??
+	if (unlikely(p->se.sched_delayed)) {
+		pr_warn_ratelimited("Dequeuing when task:%d is delayed: src_cpu=%d dst_cpu=%d\n",
+				    p->pid, cpu_of(src_rq), cpu_of(dst_rq));
+		return false;
+	}
 	deactivate_task(src_rq, p, 0);
 	set_task_cpu(p, dst_rq->cpu);
+	return true;
 }
 
 static void walt_attach_task(struct task_struct *p, struct rq *rq)
 {
 	activate_task(rq, p, 0);
-	check_preempt_curr(rq, p, 0);
+	wakeup_preempt(rq, p, 0);
 }
 
 static int stop_walt_lb_active_migration(void *data)
@@ -105,13 +110,13 @@ static int stop_walt_lb_active_migration(void *data)
 
 	WARN_ON(busiest_rq == target_rq);
 
-	if (task_on_rq_queued(push_task) &&
+	if (walt_task_on_rq_queued(push_task) &&
 			READ_ONCE(push_task->__state) == TASK_RUNNING &&
 			task_cpu(push_task) == busiest_cpu &&
 			cpu_active(target_cpu) &&
 			cpumask_test_cpu(target_cpu, push_task->cpus_ptr)) {
-		walt_detach_task(push_task, busiest_rq, target_rq);
-		push_task_detached = 1;
+		if (walt_detach_task(push_task, busiest_rq, target_rq))
+			push_task_detached = 1;
 	}
 
 out_unlock: /* called with busiest_rq lock */
@@ -220,7 +225,7 @@ static void rq_rotate_check(struct rq *this_rq)
 		if (!rq->misfit_task_load || !walt_fair_task(rq->curr))
 			continue;
 
-		wts = (struct walt_task_struct *)rq->curr->android_vendor_data1;
+		wts = (struct walt_task_struct *)xr_task_vendor_data(rq->curr);
 		wait = wallclock - wts->last_enqueued_ts;
 		if (wait > max_wait) {
 			max_wait = wait;
@@ -253,7 +258,7 @@ static void rq_rotate_check(struct rq *this_rq)
 		if (rq->nr_running > 1)
 			continue;
 
-		wts = (struct walt_task_struct *)rq->curr->android_vendor_data1;
+		wts = (struct walt_task_struct *)xr_task_vendor_data(rq->curr);
 		run = wallclock - wts->last_enqueued_ts;
 		if (run < ROTATE_THRES)
 			continue;
@@ -304,7 +309,11 @@ static inline bool __walt_can_migrate_task(struct task_struct *p, int dst_cpu,
 					  bool to_lower, bool to_higher, bool force)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, task_cpu(p));
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
+
+	/* EEVDF: never pull a sleeping delayed-dequeue task */
+	if (p->se.sched_delayed)
+		return false;
 
 #if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
 	/* Don't migrate the vip task which is running on prefer-cpu */
@@ -352,7 +361,12 @@ static inline bool __walt_can_migrate_task(struct task_struct *p, int dst_cpu,
 static inline bool need_active_lb(struct task_struct *p, int dst_cpu,
 				  int src_cpu)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
+
+#if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
+	if (is_vip_task(p))
+		return false;
+#endif
 
 	if (!xr_can_migrate_task(p, src_cpu, dst_cpu))
 		return false;
@@ -424,8 +438,8 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 			break;
 	}
 	if (pull_me) {
-		walt_detach_task(pull_me, src_rq, dst_rq);
-		*pulled_p = pull_me;
+		if (walt_detach_task(pull_me, src_rq, dst_rq))
+			*pulled_p = pull_me;
 		goto unlock;
 	}
 
@@ -459,8 +473,8 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 			break;
 	}
 	if (pull_me) {
-		walt_detach_task(pull_me, src_rq, dst_rq);
-		*pulled_p = pull_me;
+		if (walt_detach_task(pull_me, src_rq, dst_rq))
+			*pulled_p = pull_me;
 		goto unlock;
 	}
 
@@ -486,13 +500,21 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 				 * Using our custom active load balance callback so that
 				 * the push_task is really pulled onto this CPU.
 				 */
-				wts = (struct walt_task_struct *)p->android_vendor_data1;
+				wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 				trace_walt_active_load_balance(p, src_cpu, dst_cpu, wts, false);
 				success = stop_one_cpu_nowait(src_cpu,
 						stop_walt_lb_active_migration,
 						src_rq, &src_rq->active_balance_work);
-				if (!success)
+				if (!success) {
+					raw_spin_lock_irqsave(&src_rq->__lock, flags);
+					if (src_wrq->push_task == p) {
+						src_rq->active_balance = 0;
+						src_wrq->push_task = NULL;
+					}
+					raw_spin_unlock_irqrestore(&src_rq->__lock, flags);
+					put_task_struct(p);
 					clear_reserved(dst_cpu);
+				}
 
 				return 0; /* we did not pull any task here */
 			}
@@ -583,7 +605,7 @@ static int find_busiest_from_sibling(int dst_cpu, const cpumask_t *src_mask,
 		wrq = &per_cpu(walt_rq, i);
 		trace_walt_lb_cpu_util(i, wrq);
 
-		if (cpu_rq(i)->nr_running < 2 || !cpu_rq(i)->cfs.h_nr_running)
+		if (cpu_rq(i)->nr_running < 2 || !cpu_rq(i)->cfs.h_nr_runnable)
 			continue;
 
 		if (cpu_partial_halted(dst_cpu) && !cpu_partial_halted(i))
@@ -626,12 +648,12 @@ static int find_busiest_from_higher(int dst_cpu, const cpumask_t *src_mask,
 		total_cpus += 1;
 		total_util += util;
 		total_capacity += capacity_orig_of(i);
-		total_nr += cpu_rq(i)->cfs.h_nr_running;
+		total_nr += cpu_rq(i)->cfs.h_nr_runnable;
 
-		if (cpu_rq(i)->cfs.h_nr_running < 2)
+		if (cpu_rq(i)->cfs.h_nr_runnable < 2)
 			continue;
 
-		if (cpu_rq(i)->cfs.h_nr_running == 2 &&
+		if (cpu_rq(i)->cfs.h_nr_runnable == 2 &&
 			task_util(cpu_rq(i)->curr) < SMALL_TASK_THRESHOLD)
 			continue;
 
@@ -696,7 +718,7 @@ static int find_busiest_from_lower(int dst_cpu, const cpumask_t *src_mask,
 		total_cpus += 1;
 		total_util += util;
 		total_capacity += capacity_orig_of(i);
-		total_nr += cpu_rq(i)->cfs.h_nr_running;
+		total_nr += cpu_rq(i)->cfs.h_nr_runnable;
 
 		/*
 		 * no point in selecting this CPU as busy, as
@@ -706,7 +728,7 @@ static int find_busiest_from_lower(int dst_cpu, const cpumask_t *src_mask,
 			continue;
 
 		/* active migration is allowed only to idle cpu */
-		if (cpu_rq(i)->cfs.h_nr_running < 2 &&
+		if (cpu_rq(i)->cfs.h_nr_runnable < 2 &&
 			(!wrq->walt_stats.nr_big_tasks || !treat_dst_idle))
 			continue;
 
@@ -803,7 +825,7 @@ void walt_lb_tick(struct rq *rq)
 	struct task_struct *p = rq->curr;
 	unsigned long flags;
 	struct walt_rq *prev_wrq = &per_cpu(walt_rq, cpu_of(rq));
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	bool pingpong_lb = false;
 	int sibling = -1;
 
@@ -936,7 +958,7 @@ static bool walt_balance_rt(struct rq *this_rq)
 	if (!cpumask_test_cpu(this_cpu, p->cpus_ptr))
 		goto unlock;
 
-	wts = (struct walt_task_struct *)p->android_vendor_data1;
+	wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 
 	/*
 	 * Use rq->clock directly instead of rq_clock() since
@@ -1039,7 +1061,7 @@ void check_for_rt_migration(struct rq *rq, struct task_struct *p)
 		return;
 
 	raw_spin_rq_lock(rq);
-	wts = (struct walt_task_struct *)p->android_vendor_data1;
+	wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	old_misfit = wts->misfit;
 	misfit = !task_fits_max(p, cpu);
 
@@ -1131,7 +1153,7 @@ static void walt_newidle_balance(struct rq *this_rq,
 	if (walt_balance_rt(this_rq) || this_rq->nr_running)
 		goto rt_pulled;
 
-	if (!force_overload && !READ_ONCE(this_rq->rd->overload))
+	if (!force_overload && !get_rd_overloaded(this_rq->rd))
 		goto repin;
 
 	if (atomic_read(&this_rq->nr_iowait) && !enough_idle)
@@ -1208,11 +1230,11 @@ found_busy_cpu:
 unlock:
 	raw_spin_lock(&this_rq->__lock);
 rt_pulled:
-	if (this_rq->cfs.h_nr_running && !*pulled_task)
+	if (this_rq->cfs.h_nr_queued && !*pulled_task)
 		*pulled_task = 1;
 
 	/* Is there a task of a high priority class? */
-	if (this_rq->nr_running != this_rq->cfs.h_nr_running)
+	if (this_rq->nr_running != this_rq->cfs.h_nr_queued)
 		*pulled_task = -1;
 
 	/* reset the idle time stamp if we pulled any task */
@@ -1227,7 +1249,7 @@ repin:
 }
 
 /* Run newidle balance to make an unhalted cpu busy */
-void walt_ilb_csd(void *info)
+static void walt_ilb_csd(void *info)
 {
 	int cpu = raw_smp_processor_id();
 	struct rq *rq = cpu_rq(cpu);

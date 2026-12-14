@@ -1,4 +1,5 @@
 ccflags-y += -I$(abspath $(src))
+CFLAGS_cpufreq_xres.o += -I$(srctree)
 
 # Cpufreq Driver
 obj-$(CONFIG_XRING_CPUFREQ_DRV) := xr_cpufreq.o

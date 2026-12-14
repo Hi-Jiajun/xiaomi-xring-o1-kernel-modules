@@ -6,12 +6,15 @@
 #ifndef __PERF_ACTUATOR_H__
 #define __PERF_ACTUATOR_H__
 
+#include <linux/types.h>
+
 #define PERF_ACTUATOR_MAGIC 'x'
 #define PERF_R_CMD(idx, struct)  _IOR(PERF_ACTUATOR_MAGIC, idx, struct)
 #define PERF_W_CMD(idx, struct)  _IOW(PERF_ACTUATOR_MAGIC, idx, struct)
 #define PERF_RW_CMD(idx, struct)  _IOWR(PERF_ACTUATOR_MAGIC, idx, struct)
 
 typedef int (*PERF_ACTUATOR_FUNC) (void __user *uarg);
+typedef int (*XR_FBT_FUNC) (void __user *uarg);
 
 enum {
 	GET_SCHED_STAT = 1,
@@ -46,12 +49,17 @@ enum {
 	GET_REGULATE_RES,
 	GET_DISCOUNT_COEF,
 	SET_PERI_RATE,
-	PERF_ACTUATOR_MAX_NR,
+	PERF_ACTUATOR_MAX_NR = 45,
 };
+
+#define XR_FBT_MAX_NR 12
 
 #if IS_ENABLED(CONFIG_XRING_PERF_ACTUATOR)
 extern int register_perf_actuator(unsigned int cmd, PERF_ACTUATOR_FUNC func);
 extern int unregister_perf_actuator(unsigned int cmd);
+extern int register_xr_fbt(unsigned int cmd, XR_FBT_FUNC func);
+extern int unregister_xr_fbt(unsigned int cmd);
+extern void on_hwc_fence_signal(int64_t timestamp, int index);
 #else
 static inline int register_perf_actuator(unsigned int cmd, PERF_ACTUATOR_FUNC func)
 {
@@ -60,6 +68,17 @@ static inline int register_perf_actuator(unsigned int cmd, PERF_ACTUATOR_FUNC fu
 static inline int unregister_perf_actuator(unsigned int cmd)
 {
 	return 0;
+}
+static inline int register_xr_fbt(unsigned int cmd, XR_FBT_FUNC func)
+{
+	return 0;
+}
+static inline int unregister_xr_fbt(unsigned int cmd)
+{
+	return 0;
+}
+static inline void on_hwc_fence_signal(int64_t timestamp, int index)
+{
 }
 #endif
 
