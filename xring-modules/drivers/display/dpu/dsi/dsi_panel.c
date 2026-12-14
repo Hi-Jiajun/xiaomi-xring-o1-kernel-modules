@@ -4022,7 +4022,7 @@ static int dsi_panel_err_irq_parse(int *gpio_num, int *flags,
 		*err_irq = gpio_to_irq(*gpio_num);
 		gpio_direction_input(*gpio_num);
 	} else {
-		return ret;
+		return ret ? ret : (*gpio_num < 0 ? *gpio_num : -EINVAL);
 	}
 
 	DSI_DEBUG("get error irq gpio: %d, flag: 0x%x\n", *gpio_num, *flags);
@@ -4032,35 +4032,55 @@ static int dsi_panel_err_irq_parse(int *gpio_num, int *flags,
 int dsi_panel_esd_irq_parse(struct dsi_panel_esd_info *esd_info,
 		struct device_node *np)
 {
+	const char *os4_gpio_0_name = "dsi-panel-esd-err-irq-0-gpio";
+	const char *os4_gpio_1_name = "dsi-panel-esd-err-irq-1-gpio";
+	const char *os4_gpio_0_flag_name = "dsi-panel-esd-err-irq-0-flag";
+	const char *os4_gpio_1_flag_name = "dsi-panel-esd-err-irq-1-flag";
 	const char *gpio_0_name = "dsi-panel-esd-err-irq-gpio-0";
 	const char *gpio_1_name = "dsi-panel-esd-err-irq-gpio-1";
 	const char *gpio_0_flag_name = "dsi-panel-erd-err-irq-gpio-0-flag";
 	const char *gpio_1_flag_name = "dsi-panel-esd-err-irq-gpio-1-flag";
+	const char *matched_name = os4_gpio_0_name;
 	int index = 0;
 	int ret;
 
 	ret = dsi_panel_err_irq_parse(&esd_info->err_irq_gpio[index],
 			&esd_info->err_irq_gpio_flag[index],
 			&esd_info->err_irq[index],
-			gpio_0_name, gpio_0_flag_name, np);
+			os4_gpio_0_name, os4_gpio_0_flag_name, np);
 	if (ret) {
-		DSI_ERROR("fialed to parse %s err irq gpio\n", gpio_0_name);
+		matched_name = gpio_0_name;
+		ret = dsi_panel_err_irq_parse(&esd_info->err_irq_gpio[index],
+				&esd_info->err_irq_gpio_flag[index],
+				&esd_info->err_irq[index],
+				gpio_0_name, gpio_0_flag_name, np);
+	}
+	if (ret) {
+		DSI_ERROR("fialed to parse %s err irq gpio\n", matched_name);
 		goto error;
 	}
 
-	esd_info->err_irq_gpio_name[index] = gpio_0_name;
+	esd_info->err_irq_gpio_name[index] = matched_name;
 	++index;
+	matched_name = os4_gpio_1_name;
 	ret = dsi_panel_err_irq_parse(&esd_info->err_irq_gpio[index],
 			&esd_info->err_irq_gpio_flag[index],
 			&esd_info->err_irq[index],
-			gpio_1_name, gpio_1_flag_name, np);
+			os4_gpio_1_name, os4_gpio_1_flag_name, np);
 	if (ret) {
-		DSI_DEBUG("%s err irq gpio no used\n", gpio_1_name);
+		matched_name = gpio_1_name;
+		ret = dsi_panel_err_irq_parse(&esd_info->err_irq_gpio[index],
+				&esd_info->err_irq_gpio_flag[index],
+				&esd_info->err_irq[index],
+				gpio_1_name, gpio_1_flag_name, np);
+	}
+	if (ret) {
+		DSI_DEBUG("%s err irq gpio no used\n", matched_name);
 		ret = 0;
 		goto error;
 	}
 
-	esd_info->err_irq_gpio_name[index] = gpio_1_name;
+	esd_info->err_irq_gpio_name[index] = matched_name;
 	++index;
 	DSI_DEBUG("get %d err irq config success\n", index);
 error:

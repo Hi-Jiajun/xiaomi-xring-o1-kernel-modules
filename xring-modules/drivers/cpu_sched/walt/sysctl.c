@@ -73,6 +73,18 @@ unsigned int sysctl_sched_many_wakeup_threshold = WALT_MANY_WAKEUP_DEFAULT;
 const int sched_user_hint_max = 1000;
 unsigned int sysctl_walt_rtg_cfs_boost_prio = 99; /* disabled by default */
 unsigned int sysctl_sched_sync_hint_enable = 1;
+unsigned int sysctl_sched_rt_sync_hint_enable = 1;
+unsigned int __read_mostly sysctl_rsv_task[WALT_MAX_RSV_TASKS];
+unsigned int __read_mostly sysctl_rsv_track_rt = 1;
+unsigned int sysctl_vote_freq[MAX_CLUSTERS];
+
+static int vote_freq_handler(const struct ctl_table *table, int write,
+			     void *buffer, size_t *lenp, loff_t *ppos)
+{
+	if (write)
+		return -EPERM;
+	return proc_dointvec(table, write, buffer, lenp, ppos);
+}
 unsigned int sysctl_panic_on_walt_bug;
 unsigned int sysctl_sched_hyst_min_coloc_ns = 80000000;
 unsigned int sysctl_sched_asymcap_boost;
@@ -328,7 +340,7 @@ static int sched_task_handler(const struct ctl_table *table, int write,
 			ret = -ENOENT;
 			goto unlock_mutex;
 		}
-		wts = (struct walt_task_struct *) task->android_vendor_data1;
+		wts = (struct walt_task_struct *) xr_task_vendor_data(task);
 		pid_and_val[0] = sysctl_task_read_pid;
 		param = (unsigned long)table->data;
 		switch (param) {
@@ -354,7 +366,7 @@ static int sched_task_handler(const struct ctl_table *table, int write,
 			break;
 		//MIUI ADD: Performance_BoostFramework
 		case LEADER_TASK_PREFER_CLUSTER:
-			wts_gleader = (struct walt_task_struct *) task->group_leader->android_vendor_data1;
+			wts_gleader = (struct walt_task_struct *) xr_task_vendor_data(task->group_leader);
 			pid_and_val[1] = wts_gleader->prefer_cluster_index;
 			break;
 		//END Performance_BoostFramework
@@ -381,7 +393,7 @@ static int sched_task_handler(const struct ctl_table *table, int write,
 		ret = -ENOENT;
 		goto unlock_mutex;
 	}
-	wts = (struct walt_task_struct *)task->android_vendor_data1;
+	wts = (struct walt_task_struct *)xr_task_vendor_data(task);
 	param = (unsigned long)table->data;
 	val = pid_and_val[1];
 	if (param != LOAD_BOOST && val < 0) {
@@ -434,7 +446,7 @@ static int sched_task_handler(const struct ctl_table *table, int write,
 		break;
 	// MIUI ADD: Performance_BoostFramework
 	case LEADER_TASK_PREFER_CLUSTER:
-		wts_gleader = (struct walt_task_struct *)task->group_leader->android_vendor_data1;
+		wts_gleader = (struct walt_task_struct *)xr_task_vendor_data(task->group_leader);
 		if (val >= 0) {
 			int end_index = val & 0xF;
 			int order_index = val >> 4;
@@ -486,7 +498,7 @@ static void sched_update_updown_migrate_values(bool up)
 	}
 }
 
-int sched_updown_migrate_handler(const struct ctl_table *table, int write,
+static int sched_updown_migrate_handler(const struct ctl_table *table, int write,
 				void *buffer, size_t *lenp,
 				loff_t *ppos)
 {
@@ -574,7 +586,7 @@ static void sched_update_cpu_migrate_values(void)
 	}
 }
 
-int sched_cpu_migrate_handler(const struct ctl_table *table, int write,
+static int sched_cpu_migrate_handler(const struct ctl_table *table, int write,
 				void *buffer, size_t *lenp,
 				loff_t *ppos)
 {
@@ -647,7 +659,7 @@ static void sched_update_updown_early_migrate_values(bool up)
 	}
 }
 
-int sched_updown_early_migrate_handler(const struct ctl_table *table, int write,
+static int sched_updown_early_migrate_handler(const struct ctl_table *table, int write,
 				void *buffer, size_t *lenp,
 				loff_t *ppos)
 {
@@ -712,7 +724,7 @@ unlock_mutex:
 	return ret;
 }
 
-int sched_fmax_cap_handler(const struct ctl_table *table, int write,
+static int sched_fmax_cap_handler(const struct ctl_table *table, int write,
 		void *buffer, size_t *lenp,
 		loff_t *ppos)
 {
@@ -1303,6 +1315,40 @@ static const struct ctl_table walt_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 	},
 #endif
+	{
+		.procname	= "sched_rt_sync_hint_enable",
+		.data		= &sysctl_sched_rt_sync_hint_enable,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "sched_reserve_task",
+		.data		= &sysctl_rsv_task,
+		.maxlen		= sizeof(sysctl_rsv_task),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_INT_MAX,
+	},
+	{
+		.procname	= "sched_reserve_rt_cpu",
+		.data		= &sysctl_rsv_track_rt,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "vote_freq",
+		.data		= &sysctl_vote_freq,
+		.maxlen		= sizeof(sysctl_vote_freq),
+		.mode		= 0444,
+		.proc_handler	= vote_freq_handler,
+	},
 };
 
 void walt_tunables(void)

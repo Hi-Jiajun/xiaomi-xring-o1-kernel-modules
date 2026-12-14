@@ -79,6 +79,10 @@ int dvs_get_base(const struct device_node *const np, void __iomem **base)
 		return -EINVAL;
 	}
 	*base = get_xr_clk_base(clk_base_id);
+	if (!*base) {
+		clkerr("%s clk base %u is null\n", np->name, clk_base_id);
+		return -ENODEV;
+	}
 
 	return 0;
 }

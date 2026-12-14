@@ -508,6 +508,7 @@ static int xr_usb_hsphy_probe(struct platform_device *pdev)
 	struct phy_provider *phy_provider = NULL;
 	struct xr_usb_hsphy_priv *priv = NULL;
 	struct usb_repeater *usb_repeater;
+	int ret;
 
 	dev_info(dev, "probe enter\n");
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
@@ -581,15 +582,30 @@ static int xr_usb_hsphy_probe(struct platform_device *pdev)
 
 	dev_set_drvdata(dev, priv);
 	phy_provider = devm_of_phy_provider_register(dev, xr_usb_hsphy_of_xlate);
-	return PTR_ERR_OR_ZERO(phy_provider);
+	if (IS_ERR(phy_provider)) {
+		ret = PTR_ERR(phy_provider);
+		goto err_put_repeater;
+	}
+
+	return 0;
+
+err_put_repeater:
+	dev_set_drvdata(dev, NULL);
+	if (priv->repeater) {
+		usb_put_repeater(priv->repeater);
+		priv->repeater = NULL;
+	}
+	return ret;
 }
 
 static void xr_usb_hsphy_remove(struct platform_device *pdev)
 {
 	struct xr_usb_hsphy_priv *priv = dev_get_drvdata(&pdev->dev);
 
-	if (priv && priv->repeater)
+	if (priv && priv->repeater) {
 		usb_put_repeater(priv->repeater);
+		priv->repeater = NULL;
+	}
 }
 
 static const struct of_device_id xr_usb_hsphy_of_match[] = {

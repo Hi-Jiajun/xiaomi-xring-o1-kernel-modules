@@ -65,6 +65,23 @@ struct mca_votable {
 	int default_value;
 };
 
+/*
+ * Keep struct mca_votable layout completely unchanged for exported symbol
+ * CRC stability, while storing desired-vs-applied hardware state privately.
+ */
+struct mca_votable_ext {
+	struct mca_votable	votable;
+	bool			applied;
+	bool			pending_retry;
+	int			applied_result;
+	int			applied_client_id;
+};
+
+static inline struct mca_votable_ext *mca_votable_to_ext(struct mca_votable *v)
+{
+	return container_of(v, struct mca_votable_ext, votable);
+}
+
 /**
  * mca_vote_and()
  * @votable:	votable object
@@ -488,15 +505,18 @@ EXPORT_SYMBOL(mca_get_effective_client);
  */
 int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled, int val)
 {
+	struct mca_votable_ext *ext;
 	int effective_id = -EINVAL;
 	int effective_result;
 	int client_id;
 	int rc = 0;
 	bool similar_vote = false;
+	bool need_apply = false;
 
 	if (!votable || !client_str)
 		return -EINVAL;
 
+	ext = mca_votable_to_ext(votable);
 	mca_lock_votable(votable);
 
 	client_id = mca_get_client_id(votable, client_str);
@@ -519,7 +539,7 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled, 
 	votable->votes[client_id].enabled = enabled;
 	votable->votes[client_id].value = val;
 
-	if (similar_vote && votable->voted_on) {
+	if (similar_vote && votable->voted_on && ext->applied && !ext->pending_retry) {
 		mca_log_debug("%s: %s,%d Ignoring similar vote %s of val=%d\n",
 			votable->name,
 			client_str, client_id, enabled ? "on" : "off", val);
@@ -551,11 +571,19 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled, 
 
 	/*
 	 * Note that the callback is called with a NULL string and -EINVAL
-	 * result when there are no enabled votes
+	 * result when there are no enabled votes. Separate desired election
+	 * state from hardware-applied state so a failed callback stays pending
+	 * and is retried on subsequent identical votes.
 	 */
-	if (!votable->voted_on
+	need_apply = !votable->voted_on
+			|| !ext->applied
+			|| ext->pending_retry
 			|| (effective_result != votable->effective_result)
-			|| (effective_id != votable->effective_client_id)) {
+			|| (effective_id != votable->effective_client_id)
+			|| (effective_result != ext->applied_result)
+			|| (effective_id != ext->applied_client_id);
+
+	if (need_apply) {
 		votable->effective_client_id = effective_id;
 		votable->effective_result = effective_result;
 		mca_log_info("%s: effective vote is now %d voted by %s,%d\n",
@@ -563,10 +591,33 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled, 
 			mca_get_client_str(votable, effective_id),
 			effective_id);
 		if (votable->callback && !votable->force_active
-				&& (votable->override_result == -EINVAL))
+				&& (votable->override_result == -EINVAL)) {
 			rc = votable->callback(votable, votable->data,
 					effective_result,
 					mca_get_client_str(votable, effective_id));
+			if (rc == 0) {
+				ext->applied = true;
+				ext->pending_retry = false;
+				ext->applied_result = effective_result;
+				ext->applied_client_id = effective_id;
+				votable->voted_on = true;
+			} else {
+				ext->applied = false;
+				ext->pending_retry = true;
+				mca_log_err("%s: callback failed (rc=%d) for val=%d client=%s, keeping retry pending\n",
+					votable->name, rc, effective_result,
+					mca_get_client_str(votable, effective_id) ?: "none");
+			}
+		} else if (!votable->callback) {
+			ext->applied = true;
+			ext->pending_retry = false;
+			ext->applied_result = effective_result;
+			ext->applied_client_id = effective_id;
+			votable->voted_on = true;
+		} else {
+			/* Callback currently masked by force_active or override */
+			ext->applied = false;
+		}
 	}
 
 #ifdef VOTER_DEBUG
@@ -584,7 +635,6 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled, 
 	}
 #endif
 
-	votable->voted_on = true;
 out:
 	mca_unlock_votable(votable);
 	return rc;
@@ -615,32 +665,55 @@ EXPORT_SYMBOL(mca_vote);
 int mca_vote_override(struct mca_votable *votable, const char *override_client,
 		  bool enabled, int val)
 {
+	struct mca_votable_ext *ext;
 	int rc = 0;
 
 	if (!votable || !override_client)
 		return -EINVAL;
 
+	ext = mca_votable_to_ext(votable);
 	mca_lock_votable(votable);
 	if (votable->force_active) {
 		votable->override_result = enabled ? val : -EINVAL;
+		ext->applied = false;
 		goto out;
 	}
 
 	if (enabled) {
-		rc = votable->callback(votable, votable->data,
-					val, override_client);
+		if (votable->callback)
+			rc = votable->callback(votable, votable->data,
+						val, override_client);
 		if (!rc) {
-			memcpy(votable->override_client, override_client,
-				max(strlen(override_client) + 1, CLIENT_MAX_LEN));
+			strscpy(votable->override_client, override_client,
+				sizeof(votable->override_client));
 			votable->override_result = val;
+			ext->applied = false;
+			ext->pending_retry = false;
 			mca_log_err("%s ovrried vote %d",
 				override_client, votable->override_result);
+		} else {
+			ext->applied = false;
+			ext->pending_retry = true;
 		}
 	} else {
-		rc = votable->callback(votable, votable->data,
-			votable->effective_result,
-			mca_get_client_str(votable, votable->effective_client_id));
 		votable->override_result = -EINVAL;
+		if (votable->callback) {
+			rc = votable->callback(votable, votable->data,
+				votable->effective_result,
+				mca_get_client_str(votable, votable->effective_client_id));
+			if (rc == 0) {
+				ext->applied = true;
+				ext->pending_retry = false;
+				ext->applied_result = votable->effective_result;
+				ext->applied_client_id = votable->effective_client_id;
+			} else {
+				ext->applied = false;
+				ext->pending_retry = true;
+			}
+		} else {
+			ext->applied = true;
+			ext->pending_retry = false;
+		}
 		mca_log_err("%s cleared ovrried vote %d",
 			override_client, votable->override_result);
 	}
@@ -653,19 +726,34 @@ EXPORT_SYMBOL(mca_vote_override);
 
 int mca_rerun_election(struct mca_votable *votable)
 {
+	struct mca_votable_ext *ext;
 	int rc = 0;
 	int effective_result;
 
 	if (!votable)
 		return -EINVAL;
 
+	ext = mca_votable_to_ext(votable);
 	mca_lock_votable(votable);
 	effective_result = mca_get_effective_result_locked(votable);
-	if (votable->callback)
+	if (votable->callback) {
 		rc = votable->callback(votable,
 			votable->data,
 			effective_result,
 			mca_get_client_str(votable, votable->effective_client_id));
+		if (!votable->force_active && votable->override_result == -EINVAL) {
+			if (rc == 0) {
+				ext->applied = true;
+				ext->pending_retry = false;
+				ext->applied_result = effective_result;
+				ext->applied_client_id = votable->effective_client_id;
+				votable->voted_on = true;
+			} else {
+				ext->applied = false;
+				ext->pending_retry = true;
+			}
+		}
+	}
 	mca_unlock_votable(votable);
 	return rc;
 }
@@ -712,6 +800,7 @@ static int mca_force_active_get(void *data, u64 *val)
 static int mca_force_active_set(void *data, u64 val)
 {
 	struct mca_votable *votable = data;
+	struct mca_votable_ext *ext = mca_votable_to_ext(votable);
 	int rc = 0;
 	int effective_result;
 	const char *client;
@@ -723,6 +812,7 @@ static int mca_force_active_set(void *data, u64 val)
 		goto out;
 
 	if (votable->force_active) {
+		ext->applied = false;
 		rc = votable->callback(votable, votable->data,
 			votable->force_val,
 			DEBUG_FORCE_CLIENT);
@@ -737,6 +827,17 @@ static int mca_force_active_set(void *data, u64 val)
 		}
 		rc = votable->callback(votable, votable->data, effective_result,
 					client);
+		if (votable->override_result == -EINVAL) {
+			if (rc == 0) {
+				ext->applied = true;
+				ext->pending_retry = false;
+				ext->applied_result = effective_result;
+				ext->applied_client_id = votable->effective_client_id;
+			} else {
+				ext->applied = false;
+				ext->pending_retry = true;
+			}
+		}
 	}
 out:
 	mca_unlock_votable(votable);
@@ -813,6 +914,7 @@ struct mca_votable *mca_create_votable(const char *name,
 				int default_value,
 				void *data)
 {
+	struct mca_votable_ext *ext;
 	struct mca_votable *votable;
 	unsigned long flags;
 
@@ -837,13 +939,18 @@ struct mca_votable *mca_create_votable(const char *name,
 		return ERR_PTR(-EINVAL);
 	}
 
-	votable = kzalloc(sizeof(struct mca_votable), GFP_KERNEL);
-	if (!votable)
+	ext = kzalloc(sizeof(*ext), GFP_KERNEL);
+	if (!ext)
 		return ERR_PTR(-ENOMEM);
+	votable = &ext->votable;
+	ext->applied = false;
+	ext->pending_retry = false;
+	ext->applied_result = -EINVAL;
+	ext->applied_client_id = -EINVAL;
 
 	votable->name = kstrdup(name, GFP_KERNEL);
 	if (!votable->name) {
-		kfree(votable);
+		kfree(ext);
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -874,7 +981,7 @@ struct mca_votable *mca_create_votable(const char *name,
 		list_del(&votable->list);
 		spin_unlock_irqrestore(&votable_list_slock, flags);
 		kfree(votable->name);
-		kfree(votable);
+		kfree(ext);
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -888,7 +995,7 @@ struct mca_votable *mca_create_votable(const char *name,
 		spin_unlock_irqrestore(&votable_list_slock, flags);
 		debugfs_remove_recursive(votable->root);
 		kfree(votable->name);
-		kfree(votable);
+		kfree(ext);
 		return ERR_PTR(-EEXIST);
 	}
 
@@ -908,7 +1015,7 @@ struct mca_votable *mca_create_votable(const char *name,
 		spin_unlock_irqrestore(&votable_list_slock, flags);
 		debugfs_remove_recursive(votable->root);
 		kfree(votable->name);
-		kfree(votable);
+		kfree(ext);
 		return ERR_PTR(-EEXIST);
 	}
 
@@ -936,7 +1043,7 @@ void mca_destroy_votable(struct mca_votable *votable)
 		kfree(votable->client_strs[i]);
 
 	kfree(votable->name);
-	kfree(votable);
+	kfree(mca_votable_to_ext(votable));
 }
 EXPORT_SYMBOL(mca_destroy_votable);
 

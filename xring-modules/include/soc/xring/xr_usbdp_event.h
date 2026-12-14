@@ -8,17 +8,19 @@
 
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/stddef.h>
 
 #define USB_MODE_UNPLUG	    0u
 #define USB_MODE_PERIPEHRAL 1u
 #define USB_MODE_HOST	    2u
 
-#define XR_USB_EVENT_TYPE_MASK	0x03
-#define USBDP_EVENT_TYPE(n)	((u32)(n)&XR_USB_EVENT_TYPE_MASK)
+#define XR_USB_EVENT_TYPE_MASK	0x07u
+#define USBDP_EVENT_TYPE(n)	((u32)(n) & XR_USB_EVENT_TYPE_MASK)
 #define XR_USB_EVENT_TYPE_USBDP		0u
 #define XR_USB_EVENT_TYPE_DP		1u
 #define XR_USB_EVENT_TYPE_DYNAMIC	2u
 #define XR_USB_EVENT_TYPE_ADSP		3u
+#define XR_USB_EVENT_TYPE_RESTART	4u
 
 #define ORIG_NORMAL 0u
 #define ORIG_FLIP   1u
@@ -36,30 +38,30 @@
  * @typec_orig:         typec direction(ORIG_NORMAL/ORIG_FLIP)
  * @usbdp_mode:         usbdp mode
  * @dp_hpd:             dp_hpd feature set
- * @reserved31_9:       wait for extend
+ * @reserved31_10:      wait for extend
  */
 struct usb_event_info {
-	unsigned int type : 2;
+	unsigned int type : 3;
 	unsigned int mode : 2; /* USB_MODE:UNPLUG/PERIPEHRAL/HOST/ADSP_HOST */
 	/* property */
 	unsigned int typec_orig : 1; /* normal side or flip side*/
 	unsigned int usbdp_mode : 2;
 	unsigned int dp_hpd : 2;
 
-	unsigned int reserved31_9 : 23;
+	unsigned int reserved31_10 : 22;
 } __packed;
 
 /*
  * struct dp_event_info - dp only event
  * @type:               For dp event, type must set to XR_USB_EVENT_TYPE_DP(1u)
  * @dp_hpd:             dp_hpd feature set
- * @reserved31_4:       wait for extend
+ * @reserved31_5:       wait for extend
  */
 struct dp_event_info {
-	unsigned type : 2;
-	unsigned dp_hpd : 2;
+	unsigned int type : 3;
+	unsigned int dp_hpd : 2;
 
-	unsigned int reserved31_4 : 28;
+	unsigned int reserved31_5 : 27;
 } __packed;
 
 enum dp_hpd_event {
@@ -84,37 +86,54 @@ enum dp_combo_mode {
  * struct dynamic_event_info - dynamic event
  * @type:               For dynamic event, type must set to XR_USB_EVENT_TYPE_DYNAMIC(2u)
  * @enable:             0 or 1
- * @reserved31_3:       wait for extend
+ * @reserved31_4:       wait for extend
  */
 struct dynamic_event_info {
-	unsigned type : 2;
-	unsigned enable : 1;
+	unsigned int type : 3;
+	unsigned int enable : 1;
 
-	unsigned int reserved31_3 : 29;
+	unsigned int reserved31_4 : 28;
 } __packed;
 
 /*
  * struct adsp_event_info - usb adsp event
  * @type:               For adsp event, type must set to XR_USB_EVENT_TYPE_ADSP(3u)
- * @start:             0 or 1
- * @reserved31_3:       wait for extend
+ * @start:              0 or 1
+ * @exception:          0 or 1
+ * @restart:            0 or 1
+ * @reserved31_6:       wait for extend
  */
 struct adsp_event_info {
-	unsigned type : 2;
-	unsigned start : 1;
-	unsigned exception : 1;
+	unsigned int type : 3;
+	unsigned int start : 1;
+	unsigned int exception : 1;
+	unsigned int restart : 1;
+
+	unsigned int reserved31_6 : 26;
+} __packed;
+
+/*
+ * struct restart_event_info - usb host controller restart event
+ * @type:               For restart event, type must set to XR_USB_EVENT_TYPE_RESTART(4u)
+ * @reserved31_3:       wait for extend
+ */
+struct restart_event_info {
+	unsigned int type : 3;
 
 	unsigned int reserved31_3 : 29;
 } __packed;
 
 /**
- * struct xr_usbdp_event - event to usb_dp setting
+ * union xr_usbdp_event - event to usb_dp setting
  * @data:               Data specific to the event
- * @field:              Event structure for usb event or usbdp event
- * @dp_field:           Event structure for only dp event
+ * @usb:                Event structure for usb event or usbdp event
+ * @dp:                 Event structure for only dp event
+ * @dynamic:            Event structure for dynamic mode event
+ * @adsp:               Event structure for usb adsp event
+ * @restart:            Event structure for host controller restart event
  *
  * @description:        Event for a system to invoke usbdp_function
- *                      always use bit[0:1] to descript event type
+ *                      always use bit[0:2] to describe event type
  */
 union xr_usbdp_event {
 	unsigned int data;
@@ -122,6 +141,7 @@ union xr_usbdp_event {
 	struct dp_event_info dp;
 	struct dynamic_event_info dynamic;
 	struct adsp_event_info adsp;
+	struct restart_event_info restart;
 };
 
 struct xr_dp_ops {
@@ -134,8 +154,33 @@ struct xr_usb_adsp_ops {
 	int (*start)(void *context, struct platform_device *xhci);
 	int (*stop)(void *context);
 	void (*state_update_notify)(void *context);
+	int (*xhci_suspend)(void *context);
+	int (*xhci_resume)(void *context);
 	void *context;
 };
+
+#ifndef __ASSEMBLY__
+_Static_assert(sizeof(struct usb_event_info) == 4,
+	       "usb_event_info must be 4 bytes");
+_Static_assert(sizeof(struct dp_event_info) == 4,
+	       "dp_event_info must be 4 bytes");
+_Static_assert(sizeof(struct dynamic_event_info) == 4,
+	       "dynamic_event_info must be 4 bytes");
+_Static_assert(sizeof(struct adsp_event_info) == 4,
+	       "adsp_event_info must be 4 bytes");
+_Static_assert(sizeof(struct restart_event_info) == 4,
+	       "restart_event_info must be 4 bytes");
+_Static_assert(sizeof(union xr_usbdp_event) == 4,
+	       "xr_usbdp_event must be 4 bytes");
+_Static_assert(offsetof(struct xr_usb_adsp_ops, xhci_suspend) == 0x18,
+	       "xr_usb_adsp_ops.xhci_suspend offset must be 0x18");
+_Static_assert(offsetof(struct xr_usb_adsp_ops, xhci_resume) == 0x20,
+	       "xr_usb_adsp_ops.xhci_resume offset must be 0x20");
+_Static_assert(offsetof(struct xr_usb_adsp_ops, context) == 0x28,
+	       "xr_usb_adsp_ops.context offset must be 0x28");
+_Static_assert(sizeof(struct xr_usb_adsp_ops) == 0x30,
+	       "sizeof(struct xr_usb_adsp_ops) must be 0x30");
+#endif
 
 struct xring_usb;
 /* find device node by funciton of_parse_phandle */
@@ -148,6 +193,22 @@ int xr_usbdp_ops_unregister(struct xring_usb *xr_usb);
 int xr_usb_adsp_ops_register(struct xring_usb *xr_usb,
 			     const struct xr_usb_adsp_ops *ops);
 void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
+void xr_usb_adsp_irq_open(struct xring_usb *xr_usb);
+void xr_usb_adsp_irq_close(struct xring_usb *xr_usb);
+
+enum xr_usbdp_voter {
+	XR_USBDP_VOTER_USB = 0,
+	XR_USBDP_VOTER_DP,
+	XR_USBDP_VOTER_MAX,
+};
+
+int usbdp_global_setting_vote(struct xring_usb *xr_usb,
+			      enum xr_usbdp_voter voter);
+int usbdp_global_setting_unvote(struct xring_usb *xr_usb,
+				enum xr_usbdp_voter voter);
+int combophy_init_for_dp(struct xring_usb *xr_usb,
+			 enum dp_orientation orientation);
+int combophy_exit_for_dp(struct xring_usb *xr_usb);
 
 #define xr_usb_queue_device_on(port, orig, _usbdp_mode, _dp_hpd)               \
 	({                                                                     \
@@ -155,9 +216,9 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.usb.type = XR_USB_EVENT_TYPE_USBDP;                    \
 		__event.usb.mode = USB_MODE_PERIPEHRAL;                        \
-		__event.usb.typec_orig = !!orig;                               \
-		__event.usb.usbdp_mode = _usbdp_mode & USBDP_MODE_MASK;        \
-		__event.usb.dp_hpd = _dp_hpd;                                  \
+		__event.usb.typec_orig = !!(orig);                             \
+		__event.usb.usbdp_mode = (_usbdp_mode) & USBDP_MODE_MASK;      \
+		__event.usb.dp_hpd = (_dp_hpd) & 0x03u;                        \
 		__ret = xr_usb_queue_event(port, __event);                     \
 		__ret;                                                         \
 	})
@@ -165,12 +226,12 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 #define xr_usb_queue_host_on(port, orig, _usbdp_mode, _dp_hpd)                 \
 	({                                                                     \
 		int __ret;                                                     \
-		union xr_usbdp_event __event;                                  \
+		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.usb.type = XR_USB_EVENT_TYPE_USBDP;                    \
 		__event.usb.mode = USB_MODE_HOST;                              \
-		__event.usb.typec_orig = !!orig;                               \
-		__event.usb.usbdp_mode = _usbdp_mode & USBDP_MODE_MASK;        \
-		__event.usb.dp_hpd = _dp_hpd;                                  \
+		__event.usb.typec_orig = !!(orig);                             \
+		__event.usb.usbdp_mode = (_usbdp_mode) & USBDP_MODE_MASK;      \
+		__event.usb.dp_hpd = (_dp_hpd) & 0x03u;                        \
 		__ret = xr_usb_queue_event(port, __event);                     \
 		__ret;                                                         \
 	})
@@ -178,7 +239,7 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 #define xr_usb_queue_off(port)                                                 \
 	({                                                                     \
 		int __ret;                                                     \
-		union xr_usbdp_event __event;                                  \
+		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.usb.type = XR_USB_EVENT_TYPE_USBDP;                    \
 		__event.usb.mode = USB_MODE_UNPLUG;                            \
 		__event.usb.typec_orig = 0;                                    \
@@ -191,9 +252,9 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 #define xr_usb_queue_dp_hpd(port, _dp_hpd)                                     \
 	({                                                                     \
 		int __ret;                                                     \
-		union xr_usbdp_event __event;                                  \
+		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.dp.type = XR_USB_EVENT_TYPE_DP;                        \
-		__event.dp.dp_hpd = _dp_hpd;                                   \
+		__event.dp.dp_hpd = (_dp_hpd) & 0x03u;                         \
 		__ret = xr_usb_queue_event(port, __event);                     \
 		__ret;                                                         \
 	})
@@ -203,7 +264,7 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 		int __ret;                                                     \
 		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.adsp.type = XR_USB_EVENT_TYPE_ADSP;                    \
-		__event.adsp.start = on;                                       \
+		__event.adsp.start = !!(on);                                   \
 		__ret = xr_usb_queue_event(port, __event);                     \
 		__ret;                                                         \
 	})
@@ -213,8 +274,8 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 		int __ret;                                                     \
 		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.adsp.type = XR_USB_EVENT_TYPE_ADSP;                    \
-		__event.adsp.start = true;                                     \
-		__event.adsp.exception = true;                                 \
+		__event.adsp.start = 1u;                                       \
+		__event.adsp.exception = 1u;                                   \
 		__ret = xr_usb_queue_event(port, __event);                     \
 		__ret;                                                         \
 	})
@@ -222,9 +283,18 @@ void xr_usb_adsp_ops_unregister(struct xring_usb *xr_usb);
 #define xr_usb_queue_dynamic_event(port, en)                                   \
 	({                                                                     \
 		int __ret;                                                     \
-		union xr_usbdp_event __event;                                  \
+		union xr_usbdp_event __event = { .data = 0 };                  \
 		__event.dynamic.type = XR_USB_EVENT_TYPE_DYNAMIC;              \
-		__event.dynamic.enable = en;                                   \
+		__event.dynamic.enable = !!(en);                               \
+		__ret = xr_usb_queue_event(port, __event);                     \
+		__ret;                                                         \
+	})
+
+#define xr_usb_queue_restart(port)                                             \
+	({                                                                     \
+		int __ret;                                                     \
+		union xr_usbdp_event __event = { .data = 0 };                  \
+		__event.restart.type = XR_USB_EVENT_TYPE_RESTART;              \
 		__ret = xr_usb_queue_event(port, __event);                     \
 		__ret;                                                         \
 	})

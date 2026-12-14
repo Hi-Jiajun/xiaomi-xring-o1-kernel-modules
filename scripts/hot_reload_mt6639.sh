@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-2.0-only
 # Safe MT6639 R2 hot-reload helper for HarmonyOS NEXT 7.0 (toybox /bin/sh).
 #
 # Dual-copy loader precedence note (dijun_kmod_loader.c:357):

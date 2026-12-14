@@ -98,29 +98,6 @@ struct dvfs_volt_vote *dvfs_vote_get(unsigned int dev_id, const char *name)
 }
 EXPORT_SYMBOL_GPL(dvfs_vote_get);
 
-/*
- * dvfs_get_volt - return the volt of dvfs
- * @vote_inst: the dvfs_volt_vote whose volt is being returned.
- */
-unsigned int dvfs_get_volt(struct dvfs_volt_vote *vote_inst);
-unsigned int dvfs_get_volt(struct dvfs_volt_vote *vote_inst)
-{
-	unsigned int volt = 0;
-
-	if (vote_inst == NULL)
-		return (unsigned int)(-EINVAL);
-
-	dvfs_vote_lock();
-
-	if (vote_inst->ops && vote_inst->ops->get_volt)
-		volt = vote_inst->ops->get_volt(vote_inst);
-
-	dvfs_vote_unlock();
-
-	return volt;
-}
-EXPORT_SYMBOL_GPL(dvfs_get_volt);
-
 unsigned int dvfs_get_volt_by_level(struct dvfs_volt_vote *vote_inst,
 		unsigned int volt_level)
 {

@@ -41,6 +41,10 @@
 
 #define BLOCK_LENGTH_MAX	64
 #define REG_BLOCK_LENGTH	32
+#define FG_MAC_HEADER_LEN	2
+#define FG_MAC_DATA_MAX_LEN	32
+#define FG_MAC_TRAILER_LEN	2
+#define FG_MAC_FRAME_LEN	(FG_MAC_HEADER_LEN + FG_MAC_DATA_MAX_LEN + FG_MAC_TRAILER_LEN)
 #define FG_IC_SOH_TH_DEFAUL 92
 #define FG_IC_CYCLE_TH_DEFAUL 400
 #define FG_IC_CYCLE_STEP_DEFAUL 50
@@ -61,8 +65,10 @@
 	((u16)((bytes)[0] | ((bytes)[1] << 8)))
 
 static int fg_convert_bytes_to_volt(struct bq_fg_chip *fg, u8 *bytes);
+static int fg_convert_bytes_to_volt_strict(struct bq_fg_chip *fg, const u8 *bytes, int *volt_out);
 static int fg_convert_bytes_to_curr(struct bq_fg_chip *fg, u8 *bytes);
 static int fg_convert_bytes_to_temp(struct bq_fg_chip *fg, u8 *bytes);
+static int fg_convert_bytes_to_temp_strict(struct bq_fg_chip *fg, const u8 *bytes, int *temp_out);
 static int fg_convert_bytes_to_rm(struct bq_fg_chip *fg, u8 *bytes);
 static int fg_convert_bytes_to_fcc(struct bq_fg_chip *fg, u8 *bytes);
 static int fg_convert_bytes_to_cycle_count(struct bq_fg_chip *fg, u8 *bytes);
@@ -170,6 +176,9 @@ static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	struct i2c_msg msgs[2];
 	int cnt = 0, retry_cnt = 1;
 
+	if (!client || !client->adapter)
+		return -ENODEV;
+
 	/* write reg addr */
 	msgs[0].addr = client->addr;
 	msgs[0].flags = 0;
@@ -183,23 +192,29 @@ static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	msgs[1].buf = buf;
 
 	/* i2c_transfer may retry by itself or not. We should do it again*/
-	while(retry_cnt <= FG_I2C_RETRY_CNT ) {
+	while (retry_cnt <= FG_I2C_RETRY_CNT) {
 		ret = i2c_transfer(client->adapter, msgs, 2);
-		if (ret < 0) {
-			mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
-
-			/* print block data */
-			cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
-			for(i = 0; i < len; i++) {
-				cnt = scnprintf(tmp + cnt, sizeof(tmp), "0x%02X ", buf[i]);
-			}
-			scnprintf(tmp + cnt, sizeof(tmp), "\n");
-			mca_log_err("%s", tmp);
-			usleep_range(4000, 4100);
-			retry_cnt++;
-		} else {
+		if (ret == 2) {
 			return ret;
 		}
+		if (ret >= 0) {
+			mca_log_err("i2c read block reg 0x%02X short xfer: got=%d expected=2, cnt:%d\n",
+				    reg, ret, retry_cnt);
+			ret = -EIO;
+		} else {
+			mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt:%d\n",
+				    reg, ret, retry_cnt);
+		}
+
+		/* print block data */
+		cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
+		for (i = 0; i < len && cnt < (int)sizeof(tmp) - 1; i++) {
+			cnt += scnprintf(tmp + cnt, sizeof(tmp) - cnt, "0x%02X ", buf[i]);
+		}
+		scnprintf(tmp + cnt, sizeof(tmp) - cnt, "\n");
+		mca_log_err("%s", tmp);
+		usleep_range(4000, 4100);
+		retry_cnt++;
 	}
 
 	mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt max:%d\n", reg, ret, FG_I2C_RETRY_CNT);
@@ -217,8 +232,11 @@ static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	int retry_cnt = 1;
 	char *wbuf = NULL;
 
+	if (!client || !client->adapter)
+		return -ENODEV;
+
 	wbuf = kzalloc(len + 1, GFP_KERNEL);
-	if(!wbuf) {
+	if (!wbuf) {
 		return -ENOMEM;
 	}
 
@@ -232,23 +250,29 @@ static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	msgs[0].buf = wbuf;
 
 	/* i2c_transfer may retry by itself or not. We should do it again*/
-	while(retry_cnt <= FG_I2C_RETRY_CNT ) {
+	while (retry_cnt <= FG_I2C_RETRY_CNT) {
 		ret = i2c_transfer(client->adapter, msgs, 1);
-		if(ret < 0) {
-			mca_log_err("i2c write block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
-
-			/* print block data */
-			cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
-			for(i = 0; i < len + 1; i++) {
-				cnt = scnprintf(tmp + cnt, sizeof(tmp), "0x%02X ", wbuf[i]);
-			}
-			scnprintf(tmp + cnt, sizeof(tmp),"\n");
-			mca_log_err("%s", tmp);
-			usleep_range(4000, 4100);
-			retry_cnt++;
-		} else {
+		if (ret == 1) {
 			goto out;
 		}
+		if (ret >= 0) {
+			mca_log_err("i2c write block reg 0x%02X short xfer: got=%d expected=1, cnt:%d\n",
+				    reg, ret, retry_cnt);
+			ret = -EIO;
+		} else {
+			mca_log_err("i2c write block reg 0x%02X faild, ret:%d, cnt:%d\n",
+				    reg, ret, retry_cnt);
+		}
+
+		/* print block data */
+		cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
+		for (i = 0; i < len + 1 && cnt < (int)sizeof(tmp) - 1; i++) {
+			cnt += scnprintf(tmp + cnt, sizeof(tmp) - cnt, "0x%02X ", (u8)wbuf[i]);
+		}
+		scnprintf(tmp + cnt, sizeof(tmp) - cnt, "\n");
+		mca_log_err("%s", tmp);
+		usleep_range(4000, 4100);
+		retry_cnt++;
 	}
 
 	mca_log_err("i2c write block reg 0x%02X faild, ret:%d, cnt max:%d\n", reg, ret, FG_I2C_RETRY_CNT);
@@ -448,13 +472,15 @@ static int fg_write_read_block(struct bq_fg_chip *bq, u8 reg, u8 *data, u8 len, 
 	int ret;
 
 	ret = __fg_write_block(bq->client, reg, data, len);
-	if (ret < 0)
-		return ret;
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
 
 	usleep_range(4000, 4100);
 	ret = __fg_read_block(bq->client, reg, data, lens);
+	if (ret != 2)
+		return ret < 0 ? ret : -EIO;
 
-	return ret;
+	return 0;
 }
 
 static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
@@ -495,6 +521,64 @@ static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 
 	for (i = 0; i < len; i++)
 		buf[i] = t_buf[i+2];
+
+out:
+	mutex_unlock(&bq->data_lock);
+	return ret;
+}
+
+static noinline int fg_mac_read_block_strict(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
+{
+	int ret;
+	u8 cksum_calc, cksum;
+	u8 t_buf[FG_MAC_FRAME_LEN];
+	u8 t_len;
+	u16 echo_cmd;
+
+	if (!bq || !buf || len == 0 || len > FG_MAC_DATA_MAX_LEN)
+		return -EINVAL;
+
+	memset(t_buf, 0, sizeof(t_buf));
+	t_buf[0] = (u8)(cmd & 0xFF);
+	t_buf[1] = (u8)((cmd >> 8) & 0xFF);
+
+	mutex_lock(&bq->data_lock);
+	mutex_lock(&bq->i2c_rw_lock);
+	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf,
+				  FG_MAC_HEADER_LEN, FG_MAC_FRAME_LEN);
+	mutex_unlock(&bq->i2c_rw_lock);
+	if (ret < 0)
+		goto out;
+
+	echo_cmd = BYTES_TO_U16(t_buf);
+	if (echo_cmd != cmd) {
+		mca_log_err("strict mac cmd mismatch: req=0x%04X echo=0x%04X\n",
+			    cmd, echo_cmd);
+		ret = -EBADMSG;
+		goto out;
+	}
+
+	cksum = t_buf[FG_MAC_HEADER_LEN + FG_MAC_DATA_MAX_LEN];
+	t_len = t_buf[FG_MAC_HEADER_LEN + FG_MAC_DATA_MAX_LEN + 1];
+
+	if (t_len < (u8)(FG_MAC_HEADER_LEN + FG_MAC_TRAILER_LEN + len) ||
+	    t_len > FG_MAC_FRAME_LEN) {
+		mca_log_err("strict mac invalid t_len=%u for cmd=0x%04X req_len=%u\n",
+			    t_len, cmd, len);
+		ret = -EBADMSG;
+		goto out;
+	}
+
+	cksum_calc = checksum(t_buf, t_len - FG_MAC_TRAILER_LEN);
+	if (cksum_calc != cksum) {
+		mca_log_err("strict mac cksum mismatch: cmd=0x%04X calc=0x%02X got=0x%02X t_len=%u\n",
+			    cmd, cksum_calc, cksum, t_len);
+		ret = -EBADMSG;
+		goto out;
+	}
+
+	memcpy(buf, &t_buf[FG_MAC_HEADER_LEN], len);
+	ret = 0;
 
 out:
 	mutex_unlock(&bq->data_lock);
@@ -676,6 +760,63 @@ static int fg_get_fastcharge_mode(struct bq_fg_chip *bq, int *ffc)
 	*ffc = bq->fast_mode;
 	return 0;
 
+}
+
+static int fg_get_fastcharge_mode_strict(struct bq_fg_chip *bq, int *ffc)
+{
+	u8 data[3] = { 0 };
+	int ffc_val;
+	int ret;
+
+	if (!bq || !ffc)
+		return -EINVAL;
+
+	if (!bq->chip_ok) {
+		mca_log_err("strict fastcharge rejected: fg chip not ready\n");
+		return -ENODATA;
+	}
+
+	if (!bq->vendor_identified || bq->fg_vendor == VENDOR_INVALID) {
+		mca_log_err("strict fastcharge rejected: fg vendor not identified\n");
+		return -ENODATA;
+	}
+
+	if (bq->fg_error) {
+		mca_log_err("strict fastcharge rejected: fg_error active\n");
+		return -EIO;
+	}
+
+	if (atomic_read(&bq->digest_in_process)) {
+		mca_log_info("strict fastcharge deferred: fg auth in process\n");
+		return -EBUSY;
+	}
+
+	ret = fg_mac_read_block_strict(bq, FG_MAC_CMD_CHARGING_STATUS, data, sizeof(data));
+	if (ret < 0) {
+		mca_log_err("strict fastcharge read failed: %d\n", ret);
+		return ret;
+	}
+
+	switch (bq->fg_vendor) {
+	case MPC7021:
+		ffc_val = (data[0] & BIT(7)) >> 7;
+		break;
+	case BQ27Z561:
+	case NFG1000A:
+	case NFG1000B:
+	case MPC8011B:
+	case MPC7012:
+		ffc_val = (data[2] & FG_FLAGS_FASTCHAGE) >> 5;
+		break;
+	default:
+		mca_log_err("strict fastcharge rejected: unsupported fg_vendor=%d\n",
+			    bq->fg_vendor);
+		return -ENODATA;
+	}
+
+	bq->fast_mode = !!ffc_val;
+	*ffc = ffc_val;
+	return 0;
 }
 
 static int fg_get_gague_mode(struct bq_fg_chip *bq)
@@ -898,6 +1039,42 @@ static int fg_read_temperature(struct bq_fg_chip *bq, int *temp)
 	return 0;
 }
 
+static int fg_read_temperature_strict(struct bq_fg_chip *bq, int *temp)
+{
+	int ret;
+	u16 temp_now = 0;
+	u8 raw_bytes[2];
+
+	if (!bq || !temp)
+		return -EINVAL;
+
+	if (!bq->chip_ok) {
+		mca_log_err("strict temp rejected: fg chip not ready\n");
+		return -ENODATA;
+	}
+
+	if (bq->fake_temp != FG_FAKE_TEMP_NONE) {
+		mca_log_err("strict temp rejected: fake_temp=%d active\n", bq->fake_temp);
+		return -EINVAL;
+	}
+
+	if (bq->fg_error) {
+		mca_log_err("strict temp rejected: fg_error active (refuse fake %d)\n",
+			FG_ERROR_FAKE_TEMP);
+		return -EIO;
+	}
+
+	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_TEMP], &temp_now);
+	if (ret < 0) {
+		mca_log_err("strict temp i2c read failed: %d\n", ret);
+		return ret;
+	}
+
+	raw_bytes[0] = (u8)(temp_now & 0xFF);
+	raw_bytes[1] = (u8)((temp_now >> 8) & 0xFF);
+	return fg_convert_bytes_to_temp_strict(bq, raw_bytes, temp);
+}
+
 static int fg_set_temperature(void *data, int value)
 {
 	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
@@ -925,6 +1102,58 @@ static int fg_read_volt(struct bq_fg_chip *bq, int *vbat)
 	}
 
 	*vbat = fg_convert_bytes_to_volt(bq, (u8 *)&volt);
+	return 0;
+}
+
+static int fg_read_volt_strict(struct bq_fg_chip *bq, int *vbat)
+{
+	int ret;
+	u16 volt = 0;
+	u8 raw_bytes[2];
+
+	if (!bq || !vbat)
+		return -EINVAL;
+
+	if (!bq->chip_ok) {
+		mca_log_err("strict volt rejected: fg chip not ready\n");
+		return -ENODATA;
+	}
+
+	if (bq->fg_error) {
+		mca_log_err("strict volt rejected: fg_error active\n");
+		return -EIO;
+	}
+
+	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_VOLT], &volt);
+	if (ret < 0) {
+		mca_log_err("strict volt i2c read failed: %d\n", ret);
+		return ret;
+	}
+
+	raw_bytes[0] = (u8)(volt & 0xFF);
+	raw_bytes[1] = (u8)((volt >> 8) & 0xFF);
+	return fg_convert_bytes_to_volt_strict(bq, raw_bytes, vbat);
+}
+
+static int fg_convert_bytes_to_volt_strict(struct bq_fg_chip *fg, const u8 *bytes, int *volt_out)
+{
+	u16 value;
+	int volt;
+
+	if (!fg || !bytes || !volt_out)
+		return -EINVAL;
+
+	value = BYTES_TO_U16(bytes);
+	volt = value;
+
+	if (volt == 0 || volt < FG_VOLT_LOW_TH || volt > FG_VOLT_HIGH_TH) {
+		mca_log_err("strict volt out of range or zero: %d\n", volt);
+		return -ERANGE;
+	}
+
+	fg->batt_volt = volt;
+	*volt_out = volt;
+	mca_log_debug("strict volt: %d\n", fg->batt_volt);
 	return 0;
 }
 
@@ -981,6 +1210,32 @@ static int fg_convert_bytes_to_temp(struct bq_fg_chip *fg, u8 *bytes)
 
 	fg->batt_temp = temp;
 	return fg->batt_temp;
+}
+
+static int fg_convert_bytes_to_temp_strict(struct bq_fg_chip *fg, const u8 *bytes, int *temp_out)
+{
+	u16 value;
+	int temp;
+
+	if (!fg || !bytes || !temp_out)
+		return -EINVAL;
+
+	if (fg->fake_temp != FG_FAKE_TEMP_NONE) {
+		mca_log_err("strict temp rejected: fake_temp=%d active\n", fg->fake_temp);
+		return -EINVAL;
+	}
+
+	value = BYTES_TO_U16(bytes);
+	temp = (int)value - 2730;
+
+	if (temp < FG_TEMP_LOW_TH || temp > FG_TEMP_HIGH_TH) {
+		mca_log_err("strict temperature out of range: %d\n", temp);
+		return -ERANGE;
+	}
+
+	fg->batt_temp = temp;
+	*temp_out = temp;
+	return 0;
 }
 
 static int fg_convert_bytes_to_rm(struct bq_fg_chip *fg, u8 *bytes)
@@ -3232,15 +3487,30 @@ static int fg_read_pack_vendor(struct bq_fg_chip *bq)
 
 static int fg_read_vendor(struct bq_fg_chip *bq)
 {
-	int ret = 0;
-	u8 t_buf[REG_BLOCK_LENGTH];
+	int ret;
+	u8 t_buf[3] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_MANU_NAME, t_buf, REG_BLOCK_LENGTH);
-	if (ret < 0)
+	if (!bq)
+		return -EINVAL;
+
+	bq->vendor_identified = false;
+	bq->fg_vendor = VENDOR_INVALID;
+
+	ret = fg_mac_read_block_strict(bq, FG_MAC_CMD_MANU_NAME, t_buf, sizeof(t_buf));
+	if (ret < 0) {
+		mca_log_err("failed to identify fg_vendor: %d\n", ret);
 		return ret;
+	}
 
 	mca_log_info("fg_vendor = %d", t_buf[2]);
 
+	/*
+	 * Strict hardware vendor whitelist for MANU_NAME byte[2]:
+	 *   '4' -> NFG1000B, '5' -> NFG1000A, '6' -> MPC8011B,
+	 *   '7' -> MPC7012,  'C' -> BQ27Z561 (TI): FFC flag at data[2] BIT(5);
+	 *   '8' -> MPC7021:                        FFC flag at data[0] BIT(7).
+	 * Any unrecognized vendor code must fail closed (never alias to MPC8011B).
+	 */
 	switch (t_buf[2]) {
 	case '4':
 		bq->fg_vendor = NFG1000B;
@@ -3261,10 +3531,13 @@ static int fg_read_vendor(struct bq_fg_chip *bq)
 		bq->fg_vendor = MPC7021;
 		break;
 	default:
-		bq->fg_vendor = MPC8011B;
-		break;
+		bq->fg_vendor = VENDOR_INVALID;
+		bq->vendor_identified = false;
+		mca_log_err("unknown fg_vendor code: 0x%02X\n", t_buf[2]);
+		return -ENODEV;
 	}
-	return ret;
+	bq->vendor_identified = true;
+	return 0;
 }
 
 #define FG_FW_R0	0x0001
@@ -4013,6 +4286,13 @@ static int fg_read_one_volt(void *data, int *volt)
 	return fg_read_volt(info, volt);
 }
 
+static int fg_read_one_volt_strict(void *data, int *volt)
+{
+	struct bq_fg_chip *info = (struct bq_fg_chip *)data;
+
+	return fg_read_volt_strict(info, volt);
+}
+
 
 static int fg_get_one_max_cell_volt(void *data, int *max_vcell)
 {
@@ -4029,6 +4309,13 @@ static int fg_read_one_temperature(void *data, int *temp)
 	rc = fg_read_temperature(info, temp);
 
 	return rc;
+}
+
+static int fg_read_one_temperature_strict(void *data, int *temp)
+{
+	struct bq_fg_chip *info = (struct bq_fg_chip *)data;
+
+	return fg_read_temperature_strict(info, temp);
 }
 
 static int fg_read_one_status(void *data)
@@ -4050,6 +4337,13 @@ static int fg_get_one_fastcharge_mode(void *data, int *ffc)
 	struct bq_fg_chip *info = (struct bq_fg_chip *)data;
 
 	return fg_get_fastcharge_mode(info, ffc);
+}
+
+static int fg_get_one_fastcharge_mode_strict(void *data, int *ffc)
+{
+	struct bq_fg_chip *info = (struct bq_fg_chip *)data;
+
+	return fg_get_fastcharge_mode_strict(info, ffc);
 }
 
 static int fg_set_one_fastcharge_mode(void *data, bool en)
@@ -5196,6 +5490,12 @@ static struct fuelguage_ic_ops g_bq_fg_ops = {
 	.fg_ic_get_calc_rvalue = fg_get_one_calc_rvalue,
 };
 
+static const struct fuelguage_ic_strict_ops g_bq_fg_strict_ops = {
+	.fg_ic_get_volt_strict = fg_read_one_volt_strict,
+	.fg_ic_get_temp_strict = fg_read_one_temperature_strict,
+	.fg_ic_get_fastcharge_strict = fg_get_one_fastcharge_mode_strict,
+};
+
 static int bq27z561_dump_log_head(void *data, char *buf, int size)
 {
 	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
@@ -5259,6 +5559,8 @@ static int bq_fg_probe(struct i2c_client *client)
 	bq->client = client;
 	bq->ui_soh = 100;
 	bq->fake_temp = FG_FAKE_TEMP_NONE;
+	bq->fg_vendor = VENDOR_INVALID;
+	bq->vendor_identified = false;
 	bq->batt_fcc = FG_RM_FCC_DEFAULT_TH * 1000;
 	i2c_set_clientdata(client, bq);
 	mutex_init(&bq->i2c_rw_lock);
@@ -5275,12 +5577,28 @@ static int bq_fg_probe(struct i2c_client *client)
 	if (ret < 0) {
 		mca_log_err("fg device found: %d\n", ret);
 		ret = -EPROBE_DEFER;
-		if (probe_cnt >= PROBE_CNT_MAX)
+		if (probe_cnt >= PROBE_CNT_MAX) {
+			bq->chip_ok = 0;
+			bq->fg_error = true;
 			goto out;
-		else
+		} else {
 			return ret;
+		}
 	} else if (ret)
 		mca_log_err("fg cksum_calc failed\n");
+
+	ret = fg_read_vendor(bq);
+	if (ret < 0) {
+		mca_log_err("fg_read_vendor failed: %d\n", ret);
+		ret = -EPROBE_DEFER;
+		if (probe_cnt >= PROBE_CNT_MAX) {
+			bq->chip_ok = 0;
+			bq->fg_error = true;
+			goto out;
+		} else {
+			return ret;
+		}
+	}
 
 	device_init_wakeup(bq->dev, 1);
 	fg_set_term_config(bq);
@@ -5288,13 +5606,23 @@ static int bq_fg_probe(struct i2c_client *client)
 	fg_set_fastcharge_mode(bq, false);
 	fg_read_cell_vendor(bq);
 	fg_read_pack_vendor(bq);
-	fg_read_vendor(bq);
 	fg_read_fw_version(bq);
 	fg_read_eeprom_version(bq);
 
+	bq->fg_error = false;
+	bq->chip_ok = 1;
+
 	ret = platform_fg_ic_ops_register(bq->dev_role, bq, &g_bq_fg_ops);
 	if (ret) {
+		bq->chip_ok = 0;
 		mca_log_err("reg ops fail, role = %u\n", bq->dev_role);
+		goto out;
+	}
+	ret = platform_fg_ic_strict_ops_register(bq->dev_role, bq, &g_bq_fg_strict_ops);
+	if (ret) {
+		platform_fg_ic_ops_register(bq->dev_role, NULL, NULL);
+		bq->chip_ok = 0;
+		mca_log_err("reg strict ops fail, role = %u\n", bq->dev_role);
 		goto out;
 	}
 
@@ -5349,6 +5677,10 @@ static void bq_fg_remove(struct i2c_client *client)
 
 	if (!bq)
 		return;
+	bq->chip_ok = 0;
+	bq->vendor_identified = false;
+	bq->fg_vendor = VENDOR_INVALID;
+	platform_fg_ic_strict_ops_register(bq->dev_role, NULL, NULL);
 	platform_fg_ic_ops_register(bq->dev_role, NULL, NULL);
 	mca_log_charge_log_register(bq->dev_role ?
 		MCA_CHARGE_LOG_ID_FG_MASTER_IC : MCA_CHARGE_LOG_ID_FG_SLAVE_IC,

@@ -32,6 +32,12 @@ struct fuelguage_info {
 };
 static struct fuelguage_info g_fg_ic_ops[FG_IC_MAX];
 
+struct fuelguage_strict_info {
+	void *data;
+	const struct fuelguage_ic_strict_ops *ops;
+};
+static struct fuelguage_strict_info g_fg_ic_strict_ops[FG_IC_MAX];
+
 static inline struct fuelguage_info *platform_get_fg_ic_ops(unsigned int ic_role)
 {
 	if (ic_role >= FG_IC_MAX || g_fg_ic_ops[ic_role].ops == NULL)
@@ -752,6 +758,83 @@ unsigned long platform_fg_ops_get_calc_rvalue(unsigned int ic_role)
 	return temp_info->ops->fg_ic_get_calc_rvalue(temp_info->data);
 }
 EXPORT_SYMBOL(platform_fg_ops_get_calc_rvalue);
+
+int platform_fg_ic_strict_ops_register(unsigned int ic_role, void *data,
+	const struct fuelguage_ic_strict_ops *ops)
+{
+	if (ic_role >= FG_IC_MAX)
+		return -EINVAL;
+
+	if (!data && !ops) {
+		WRITE_ONCE(g_fg_ic_strict_ops[ic_role].ops, NULL);
+		smp_wmb();
+		WRITE_ONCE(g_fg_ic_strict_ops[ic_role].data, NULL);
+		return 0;
+	}
+	if (!data || !ops)
+		return -EINVAL;
+
+	WRITE_ONCE(g_fg_ic_strict_ops[ic_role].data, data);
+	smp_wmb();
+	WRITE_ONCE(g_fg_ic_strict_ops[ic_role].ops, ops);
+
+	return 0;
+}
+EXPORT_SYMBOL(platform_fg_ic_strict_ops_register);
+
+int platform_fg_ops_get_volt_strict(unsigned int ic_role, int *volt)
+{
+	const struct fuelguage_ic_strict_ops *ops;
+	void *data;
+
+	if (ic_role >= FG_IC_MAX || !volt)
+		return -EINVAL;
+
+	ops = READ_ONCE(g_fg_ic_strict_ops[ic_role].ops);
+	smp_rmb();
+	data = READ_ONCE(g_fg_ic_strict_ops[ic_role].data);
+	if (!ops || !ops->fg_ic_get_volt_strict || !data)
+		return -ENODEV;
+
+	return ops->fg_ic_get_volt_strict(data, volt);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_volt_strict);
+
+int platform_fg_ops_get_temp_strict(unsigned int ic_role, int *temp)
+{
+	const struct fuelguage_ic_strict_ops *ops;
+	void *data;
+
+	if (ic_role >= FG_IC_MAX || !temp)
+		return -EINVAL;
+
+	ops = READ_ONCE(g_fg_ic_strict_ops[ic_role].ops);
+	smp_rmb();
+	data = READ_ONCE(g_fg_ic_strict_ops[ic_role].data);
+	if (!ops || !ops->fg_ic_get_temp_strict || !data)
+		return -ENODEV;
+
+	return ops->fg_ic_get_temp_strict(data, temp);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_temp_strict);
+
+int platform_fg_ops_get_fastcharge_strict(unsigned int ic_role, int *ffc)
+{
+	const struct fuelguage_ic_strict_ops *ops;
+	void *data;
+
+	if (ic_role >= FG_IC_MAX || !ffc)
+		return -EINVAL;
+
+	ops = READ_ONCE(g_fg_ic_strict_ops[ic_role].ops);
+	smp_rmb();
+	data = READ_ONCE(g_fg_ic_strict_ops[ic_role].data);
+	if (!ops || !ops->fg_ic_get_fastcharge_strict || !data)
+		return -ENODEV;
+
+	return ops->fg_ic_get_fastcharge_strict(data, ffc);
+}
+EXPORT_SYMBOL(platform_fg_ops_get_fastcharge_strict);
 
 static struct platform_driver platform_fg_ops_driver = {
 	.driver	= {

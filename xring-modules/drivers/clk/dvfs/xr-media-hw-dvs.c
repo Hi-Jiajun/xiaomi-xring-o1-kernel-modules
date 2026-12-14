@@ -17,6 +17,7 @@
 #include "xr-common-hw-dvs.h"
 #include "xr-dvs-ctrl.h"
 #include <dt-bindings/xring/xr-clk-vote.h>
+#include <linux/bitops.h>
 #include <linux/clk-provider.h>
 #include <linux/clk.h>
 #include <linux/debugfs.h>
@@ -57,6 +58,7 @@ static struct dvs_config *g_dvs_cfg;
 static struct clock_mediabus *g_mediabus_cfg[MEDIABUS_MAX];
 static struct dvs_channel *g_dvs_channels[MAX_CHANNEL_NUM];
 static struct dvs_mntn *g_dvs_mntn;
+static unsigned long g_mediabus_deferred_mask;
 
 static unsigned int g_media_volt_table[CLK_MAX_VOTE_ID][MEDIA_DVFS_VOLT_LEVEL] = {
 	[CLK_DPUCORE0_VOTE_ID] = { 600, 650, 750 }, /* dpucore0 mv */
@@ -119,37 +121,6 @@ static int media_dvs_wait_completed(struct dvfs_volt_vote *vote_inst)
 	hw.base = XR_CLK_DVSMEDIA;
 	hw.ch = vote_inst->channel_id;
 	return dvs_wait_ack(&hw);
-}
-
-static unsigned int media_dvs_get_volt(struct dvfs_volt_vote *vote_inst)
-{
-	struct dvs_hw hw = { 0 };
-	uint8_t dac_code;
-	unsigned int volt;
-	int ret;
-
-	if (unlikely(!vote_inst || !g_dvs_mntn))
-		return -EINVAL;
-
-	if (unlikely(g_dvs_mntn->volt_level_fixed != MEDIA_FIXED_VOLT_NONE))
-		return g_dvs_mntn->volt_level_fixed - 1;
-
-	if (vote_inst->channel_id >= MAX_CHANNEL_NUM) {
-		clkerr("dvfs vote channel id %u illegal!\n", vote_inst->channel_id);
-		return -EINVAL;
-	}
-
-	hw.base = XR_CLK_DVSMEDIA;
-	hw.ch = vote_inst->channel_id;
-	ret = dvs_get_cur_volt(&hw, &dac_code);
-	if (ret) {
-		clkerr("media dvs get volt fail %d!", ret);
-		return 0;
-	}
-
-	volt = dac_code;
-
-	return ((volt * CPMIC_DAC_CODE_STEP_MEDIA) + CPMIC_DAC_CODE_BASE_MEDIA);
 }
 
 static int mediabus_freq_update(unsigned int mediabus_id)
@@ -317,7 +288,6 @@ static int media_dvs_set_volt(struct dvfs_volt_vote *vote_inst,
 }
 
 static struct dvfs_vote_ops dvs_ops = {
-	.get_volt = media_dvs_get_volt,
 	.set_volt = media_dvs_set_volt,
 	.wait_completed = media_dvs_wait_completed,
 	.is_low_temperature = media_dvs_is_low_temperature,
@@ -414,6 +384,37 @@ static int media_dvs_vote_init(struct device *dev)
 	const struct device_node *np = dev->of_node;
 	struct device_node *node = NULL;
 	int ret = 0;
+
+	for_each_child_of_node(np, node) {
+		struct dvfs_volt_vote check_inst = { 0 };
+
+		ret = dvfs_vote_dt_parse(node, &check_inst);
+		if (ret) {
+			of_node_put(node);
+			return ret;
+		}
+		if (check_inst.channel_id >= MAX_CHANNEL_NUM) {
+			clkerr("dvfs vote have a invalid channel id %u!\n",
+			       check_inst.channel_id);
+			of_node_put(node);
+			return -EINVAL;
+		}
+		if (!g_dvs_channels[check_inst.channel_id]) {
+			of_node_put(node);
+			return -EPROBE_DEFER;
+		}
+		if (check_inst.mediabus_id >= MEDIABUS_MAX) {
+			clkerr("dvfs vote have a invalid mediabus id %u!\n",
+			       check_inst.mediabus_id);
+			of_node_put(node);
+			return -EINVAL;
+		}
+		if (!g_mediabus_cfg[check_inst.mediabus_id] &&
+		    (g_mediabus_deferred_mask & BIT(check_inst.mediabus_id))) {
+			of_node_put(node);
+			return -EPROBE_DEFER;
+		}
+	}
 
 	for_each_child_of_node(np, node) {
 		ret = dvfs_vote_node_init(dev, node);
@@ -535,8 +536,16 @@ static int link_clock_per_init(struct device *dev, struct clock_mediabus *mediab
 
 	mediabus->bus_clk[clk_id] = devm_clk_get(dev, prot);
 	if (IS_ERR_OR_NULL(mediabus->bus_clk[clk_id])) {
-		clkerr("dev %s can not get %s!\n", dev_name(dev), prot);
-		return -EINVAL;
+		ret = IS_ERR(mediabus->bus_clk[clk_id]) ?
+			(int)PTR_ERR(mediabus->bus_clk[clk_id]) : -EINVAL;
+		mediabus->bus_clk[clk_id] = NULL;
+		if (ret == -EPROBE_DEFER)
+			dev_dbg(dev, "deferring %s probe for %s\n",
+				dev_name(dev), prot);
+		else
+			clkerr("dev %s can not get %s, ret %d!\n",
+			       dev_name(dev), prot, ret);
+		return ret;
 	}
 
 	return 0;
@@ -566,6 +575,11 @@ static int clock_mediabus_init(struct device *dev)
 		clkerr("%s node doesn't have %s\n", np->name, "xring,link_clock_num");
 		return -EINVAL;
 	}
+	if (mediabus->link_clk_num > MEDIA_LINK_CLK_NUM) {
+		clkerr("mediabus link_clock_num %u > max %u\n",
+		       mediabus->link_clk_num, MEDIA_LINK_CLK_NUM);
+		return -EINVAL;
+	}
 
 	if (of_property_read_u32(np, "xring,mediabus-lowtemp-volt-level",
 				 &mediabus->lowtemp_volt_level)) {
@@ -576,10 +590,16 @@ static int clock_mediabus_init(struct device *dev)
 
 	for (i = 0; i < mediabus->link_clk_num; i++) {
 		ret = link_clock_per_init(dev, mediabus, i);
-		if (ret)
+		if (ret) {
+			if (ret == -EPROBE_DEFER)
+				g_mediabus_deferred_mask |= BIT(mediabus_id);
+			else
+				g_mediabus_deferred_mask &= ~BIT(mediabus_id);
 			return ret;
+		}
 	}
 
+	g_mediabus_deferred_mask &= ~BIT(mediabus_id);
 	mediabus->bus_type = mediabus_id;
 	mediabus->volt_level = MEDIA_VOLT_0;
 	INIT_LIST_HEAD(&(mediabus->mediabus_list));
@@ -594,6 +614,10 @@ static int media_dvs_irq_register(struct device *dev)
 	int ret;
 
 	g_dvs_cfg->dvs_timeout_irq = irq_of_parse_and_map(np, 0);
+	if (!g_dvs_cfg->dvs_timeout_irq) {
+		clkerr("failed to map media dvs timeout irq\n");
+		return -EINVAL;
+	}
 
 	ret = devm_request_irq(dev, g_dvs_cfg->dvs_timeout_irq, dvs_timeout_interrupt_handle,
 		IRQF_SHARED, "dvs_media_intr", (void *)(XR_CLK_DVSMEDIA));

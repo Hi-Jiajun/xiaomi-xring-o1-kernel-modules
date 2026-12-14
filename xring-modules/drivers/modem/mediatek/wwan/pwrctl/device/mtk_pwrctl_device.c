@@ -54,30 +54,154 @@ extern void xiaomi_modem_power_irq_unregister(void);
 extern int xring_pcie_disable_data_trans(int port);
 
 static struct pwrctl_dev_mngr * dev_mngr = NULL;
+
+/*
+ * Lock hierarchy (strictly unidirectional, zero lock inversion):
+ *   dev_mngr->notify_lock  (outer: serializes state transitions vs event publication)
+ *     -> dev_mngr->op_lock (inner: protects power state, flags, GPIO & PCIe ops)
+ *
+ * Deadlock-freedom invariants:
+ * 1. Blocking event callbacks (mtk_except_pwrctl_handler -> mtk_fsm_evt_submit
+ *    with EVT_MODE_BLOCKING) are ALWAYS invoked with op_lock RELEASED (only
+ *    notify_lock held).
+ * 2. Re-entrant callers from fsm_evt_thread (mtk_except_fsm_post_handler ->
+ *    mtk_pci_{fldr,pldr} -> mtk_pwrctl_{fldr,pldr}), link-error recovery
+ *    (mtk_pwrctl_fldr_remove_rescan), and syscore suspend/resume
+ *    (mtk_pwrctl_power_{off,on}) acquire notify_lock and op_lock via
+ *    non-blocking mutex_trylock(), so fsm_evt_thread can never block waiting on
+ *    a thread that holds notify_lock while waiting for fsm_evt_thread.
+ * 3. No code path ever acquires notify_lock while holding op_lock.
+ */
+static void mtk_pwrctl_event_notify(enum pwrctl_evt evt, const char *uevent)
+{
+	mtk_pwrctl_uevent_notify_user(uevent);
+
+	mtk_pwrctl_cb_notify_user(evt);
+}
+
+static bool mtk_pwrctl_is_ready_state(struct pwrctl_mdev *mdev)
+{
+	int state;
+
+	if (!mdev)
+		return false;
+
+	state = mtk_pwrctl_get_power_state(mdev);
+	if (state != PWRCTL_STATE_PWRON && state != PWRCTL_STATE_WORKING)
+		return false;
+
+	if (test_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags))
+		return false;
+
+	return true;
+}
+
+static int mtk_pwrctl_get_state_locked(struct pwrctl_mdev *mdev)
+{
+	int state;
+
+	if (!dev_mngr || !mdev)
+		return PWRCTL_STATE_PWROFF;
+
+	mutex_lock(&dev_mngr->op_lock);
+	state = mtk_pwrctl_get_power_state(mdev);
+	mutex_unlock(&dev_mngr->op_lock);
+	return state;
+}
+
+static bool mtk_pwrctl_is_ready_locked(struct pwrctl_mdev *mdev)
+{
+	bool ready;
+
+	if (!dev_mngr || !mdev)
+		return false;
+
+	mutex_lock(&dev_mngr->op_lock);
+	ready = mtk_pwrctl_is_ready_state(mdev);
+	mutex_unlock(&dev_mngr->op_lock);
+	return ready;
+}
+
+/*
+ * Must be called with dev_mngr->notify_lock HELD and dev_mngr->op_lock RELEASED.
+ * Verifies ready state under op_lock, releases op_lock BEFORE emitting any
+ * blocking notification, and keeps notify_lock held across verify+publish so no
+ * asynchronous PWROFF/FAULTB/shutdown path can overtake and invert PWRON order.
+ */
+static noinline int mtk_pwrctl_notify_pwron_if_ready_locked(struct pwrctl_mdev *mdev,
+							    bool notify_cb,
+							    const char *op_name)
+{
+	bool ready;
+	int state;
+	unsigned long flags;
+
+	if (!dev_mngr || !mdev)
+		return -EINVAL;
+
+	mutex_lock(&dev_mngr->op_lock);
+	ready = mtk_pwrctl_is_ready_state(mdev);
+	state = mtk_pwrctl_get_power_state(mdev);
+	flags = mdev->pm.flags;
+	mutex_unlock(&dev_mngr->op_lock);
+
+	if (!ready) {
+		dev_err(&mdev->pdev->dev,
+			"%s returned 0 but device not ready (state=%d flags=0x%lx), suppress PWRON notify\n",
+			op_name, state, flags);
+		return -ECANCELED;
+	}
+
+	if (notify_cb)
+		mtk_pwrctl_event_notify(PWRCTL_EVT_PWRON, PWRCTL_UEVENT_POWER_ON);
+	else
+		mtk_pwrctl_uevent_notify_user(PWRCTL_UEVENT_POWER_ON);
+
+	return 0;
+}
+
 static int xiaomi_pwrctl_power_on(struct pwrctl_mdev *mdev, int nt_rc)
 {
+	int ret = 0;
+
 	if (!dev_mngr) {
 		dev_err(&mdev->pdev->dev, "[Power on] GPIO is not initialized\n");
 		return -EINVAL;
 	}
 
+	if (!mutex_trylock(&dev_mngr->notify_lock)) {
+		return -EBUSY;
+	}
 	//mutex_lock(&dev_mngr->op_lock);
 	if (!mutex_trylock(&dev_mngr->op_lock)) {
-	    return -EINVAL;
+		mutex_unlock(&dev_mngr->notify_lock);
+		return -EBUSY;
 	}
 	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 	msleep(50);
 	dev_info(&mdev->pdev->dev, "Powere on device  1\n");
 	gpio_set_value(dev_mngr->gpio.pmic_en, 1);
 	dev_info(&mdev->pdev->dev, "power on gpio  2\n");
-	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
 
-	if (nt_rc)
-		xring_pcie_probe_port_by_port(0);
+	if (nt_rc) {
+		ret = xring_pcie_probe_port_by_port(0);
+		if (ret < 0) {
+			dev_err(&mdev->pdev->dev, "power on pcie probe failed: %d\n", ret);
+			GPIO_SET_MODE_OFF();
+			gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+			mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+			mutex_unlock(&dev_mngr->op_lock);
+			mutex_unlock(&dev_mngr->notify_lock);
+			return ret;
+		}
+	}
 
+	clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
 	mutex_unlock(&dev_mngr->op_lock);
+	mutex_unlock(&dev_mngr->notify_lock);
 	dev_info(&mdev->pdev->dev, "power on device done\n");
 	return 0;
 }
@@ -115,23 +239,19 @@ void mtk_pwrctl_disable_irqs(void)
 	disable_irq_wake(dev_mngr->irq.reboot);
 }
 
-static void mtk_pwrctl_event_notify(enum pwrctl_evt evt, const char *uevent)
+static int mtk_pwrctl_power_on_locked(struct pwrctl_mdev *mdev, int nt_rc, bool blocking)
 {
-	mtk_pwrctl_uevent_notify_user(uevent);
+	int ret = 0;
 
-	mtk_pwrctl_cb_notify_user(evt);
-}
-
-int mtk_pwrctl_power_on(struct pwrctl_mdev *mdev, int nt_rc)
-{
 	if (!dev_mngr) {
 		dev_err(&mdev->pdev->dev, "[Power on] GPIO is not initialized\n");
 		return -EINVAL;
 	}
 
-	//mutex_lock(&dev_mngr->op_lock);
-	if (!mutex_trylock(&dev_mngr->op_lock)) {
-	    return -EINVAL;
+	if (blocking) {
+		mutex_lock(&dev_mngr->op_lock);
+	} else if (!mutex_trylock(&dev_mngr->op_lock)) {
+		return -EBUSY;
 	}
 	dev_info(&mdev->pdev->dev, "Powere on device\n");
 	gpio_set_value(dev_mngr->gpio.pmic_en, 1);
@@ -139,50 +259,102 @@ int mtk_pwrctl_power_on(struct pwrctl_mdev *mdev, int nt_rc)
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
 
-	if (nt_rc)
-		xring_pcie_probe_port_by_port(0);
+	if (nt_rc) {
+		ret = xring_pcie_probe_port_by_port(0);
+		if (ret < 0) {
+			dev_err(&mdev->pdev->dev, "power on pcie probe failed: %d\n", ret);
+			GPIO_SET_MODE_OFF();
+			gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+			mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+			mutex_unlock(&dev_mngr->op_lock);
+			return ret;
+		}
+	}
 
+	clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
 	mutex_unlock(&dev_mngr->op_lock);
 	dev_info(&mdev->pdev->dev, "power on device done\n");
 	return 0;
 }
 
-int mtk_pwrctl_power_off(struct pwrctl_mdev *mdev, int nt_rc)
+int mtk_pwrctl_power_on(struct pwrctl_mdev *mdev, int nt_rc)
 {
+	int ret;
+
+	if (!dev_mngr) {
+		dev_err(&mdev->pdev->dev, "[Power on] GPIO is not initialized\n");
+		return -EINVAL;
+	}
+
+	if (!mutex_trylock(&dev_mngr->notify_lock))
+		return -EBUSY;
+
+	ret = mtk_pwrctl_power_on_locked(mdev, nt_rc, false);
+	mutex_unlock(&dev_mngr->notify_lock);
+	return ret;
+}
+
+static int mtk_pwrctl_power_off_locked(struct pwrctl_mdev *mdev, int nt_rc, bool blocking)
+{
+	int ret = 0;
+
 	if (!dev_mngr) {
 		dev_err(&mdev->pdev->dev, "[Power off] GPIO is not initialized\n");
 		return -EINVAL;
 	}
 
-	if (mtk_pwrctl_get_power_state(mdev) == PWRCTL_STATE_PWROFF){
+	if (blocking) {
+		mutex_lock(&dev_mngr->op_lock);
+	} else if (!mutex_trylock(&dev_mngr->op_lock)) {
+		return -EBUSY;
+	}
+	if (mtk_pwrctl_get_power_state(mdev) == PWRCTL_STATE_PWROFF) {
 		dev_info(&mdev->pdev->dev, "Device is powered off, ignore the repeated operation\n");
+		mutex_unlock(&dev_mngr->op_lock);
 		return -EINVAL;
 	}
-
-	//mutex_lock(&dev_mngr->op_lock);
-	if (!mutex_trylock(&dev_mngr->op_lock)) {
-	    return -EINVAL;
-	}
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
-	if (nt_rc)
-		xring_pcie_remove_port_by_port(0);
+	if (nt_rc) {
+		ret = xring_pcie_remove_port_by_port(0);
+		if (ret < 0)
+			dev_err(&mdev->pdev->dev, "power off pcie remove failed: %d\n", ret);
+	}
 
-    GPIO_SET_MODE_OFF();
+	GPIO_SET_MODE_OFF();
 	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 
 	mutex_unlock(&dev_mngr->op_lock);
 	msleep(100);
-	dev_info(&mdev->pdev->dev, "power off device done\n");
-	return 0;
+	dev_info(&mdev->pdev->dev, "power off device done (ret=%d)\n", ret);
+	return ret;
 }
 
-int mtk_pwrctl_fldr(void)
+int mtk_pwrctl_power_off(struct pwrctl_mdev *mdev, int nt_rc)
+{
+	int ret;
+
+	if (!dev_mngr) {
+		dev_err(&mdev->pdev->dev, "[Power off] GPIO is not initialized\n");
+		return -EINVAL;
+	}
+
+	if (!mutex_trylock(&dev_mngr->notify_lock))
+		return -EBUSY;
+
+	ret = mtk_pwrctl_power_off_locked(mdev, nt_rc, false);
+	mutex_unlock(&dev_mngr->notify_lock);
+	return ret;
+}
+
+static int mtk_pwrctl_fldr_locked(bool blocking)
 {
 	struct pwrctl_mdev *mdev;
 	int state;
+	int first_err = 0;
+	int ret;
 
-	if (!dev_mngr){
+	if (!dev_mngr) {
 		pr_err("pwrctl: No FLDR method!\n");
 		return -EPERM;
 	}
@@ -190,30 +362,79 @@ int mtk_pwrctl_fldr(void)
 	mdev = dev_mngr->mdev;
 	dev_info(&mdev->pdev->dev, "FLDR in by %ps\n", __builtin_return_address(0));
 
-	state = mtk_pwrctl_get_power_state(mdev);
-	if (state == PWRCTL_STATE_PWROFF) {
-		dev_info(&mdev->pdev->dev, "Device is powered off, ignore the warm reset\n");
-		return 0;
+	if (blocking) {
+		mutex_lock(&dev_mngr->op_lock);
+	} else if (!mutex_trylock(&dev_mngr->op_lock)) {
+		return -EBUSY;
 	}
 
-	//mutex_lock(&dev_mngr->op_lock);
-	if (!mutex_trylock(&dev_mngr->op_lock)) {
-	    return -EINVAL;
+	state = mtk_pwrctl_get_power_state(mdev);
+	if (!mtk_pwrctl_is_ready_state(mdev)) {
+		dev_warn(&mdev->pdev->dev,
+			 "Device is powered off or faulted (state=%d flags=0x%lx), reject warm reset\n",
+			 state, mdev->pm.flags);
+		mutex_unlock(&dev_mngr->op_lock);
+		return -ENODEV;
 	}
+
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+	clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+	if (ret < 0) {
+		first_err = ret;
+		set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+		dev_err(&mdev->pdev->dev, "FLDR soft_off failed: %d\n", ret);
+		goto err_fail_closed;
+	}
 
 	gpio_set_value(dev_mngr->gpio.mode_ctrl, 0);
 	udelay(2000);
 	gpio_set_value(dev_mngr->gpio.mode_ctrl, 1);
 	GPIO_SET_MODE_PREBOOT();
 	msleep(300);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
+	if (ret < 0) {
+		int clean_ret;
+
+		first_err = ret;
+		dev_err(&mdev->pdev->dev, "FLDR soft_on failed: %d\n", ret);
+		clean_ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+		if (clean_ret < 0) {
+			set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+			dev_err(&mdev->pdev->dev, "FLDR fail-closed soft_off cleanup failed: %d\n", clean_ret);
+		}
+		goto err_fail_closed;
+	}
+
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+	goto out_unlock;
+
+err_fail_closed:
+	GPIO_SET_MODE_OFF();
+	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+
+out_unlock:
 	mutex_unlock(&dev_mngr->op_lock);
 
-	dev_info(&mdev->pdev->dev, "FLDR done\n");
-	return 0;
+	dev_info(&mdev->pdev->dev, "FLDR done (ret=%d)\n", first_err);
+	return first_err;
+}
+
+int mtk_pwrctl_fldr(void)
+{
+	int ret;
+
+	if (!dev_mngr) {
+		pr_err("pwrctl: No FLDR method!\n");
+		return -EPERM;
+	}
+
+	if (!mutex_trylock(&dev_mngr->notify_lock))
+		return -EBUSY;
+
+	ret = mtk_pwrctl_fldr_locked(false);
+	mutex_unlock(&dev_mngr->notify_lock);
+	return ret;
 }
 EXPORT_SYMBOL(mtk_pwrctl_fldr);
 
@@ -222,8 +443,10 @@ void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work)
 {
 	struct pwrctl_mdev *mdev;
 	int state;
+	int first_err = 0;
+	int ret;
 
-	if (!dev_mngr){
+	if (!dev_mngr) {
 		pr_err("pwrctl: No FLDR method!\n");
 		return;
 	}
@@ -231,55 +454,107 @@ void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work)
 	mdev = dev_mngr->mdev;
 	dev_info(&mdev->pdev->dev, "FLDR in by %ps\n", __builtin_return_address(0));
 
-	state = mtk_pwrctl_get_power_state(mdev);
-	if (state == PWRCTL_STATE_PWROFF) {
-		dev_info(&mdev->pdev->dev, "Device is powered off, ignore the warm reset\n");
+	if (!mutex_trylock(&dev_mngr->notify_lock)) {
+		return;
+	}
+	//mutex_lock(&dev_mngr->op_lock);
+	if (!mutex_trylock(&dev_mngr->op_lock)) {
+		mutex_unlock(&dev_mngr->notify_lock);
 		return;
 	}
 
-	//mutex_lock(&dev_mngr->op_lock);
-	if (!mutex_trylock(&dev_mngr->op_lock)) {
-	    return;
+	state = mtk_pwrctl_get_power_state(mdev);
+	if (!mtk_pwrctl_is_ready_state(mdev)) {
+		dev_warn(&mdev->pdev->dev,
+			 "Device is powered off or faulted (state=%d flags=0x%lx), reject linkdown warm reset\n",
+			 state, mdev->pm.flags);
+		mutex_unlock(&dev_mngr->op_lock);
+		mutex_unlock(&dev_mngr->notify_lock);
+		return;
 	}
+
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT);
+	clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT);
+	if (ret < 0) {
+		first_err = ret;
+		set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+		dev_err(&mdev->pdev->dev, "FLDR remove_port failed: %d\n", ret);
+		goto err_fail_closed;
+	}
 
 	gpio_set_value(dev_mngr->gpio.mode_ctrl, 0);
 	udelay(2000);
 	gpio_set_value(dev_mngr->gpio.mode_ctrl, 1);
 	GPIO_SET_MODE_PREBOOT();
 	msleep(300);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SCAN_PORT);
-	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
-	mutex_unlock(&dev_mngr->op_lock);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SCAN_PORT);
+	if (ret < 0) {
+		int clean_ret;
 
-	dev_info(&mdev->pdev->dev, "FLDR in linkdown done\n");
+		first_err = ret;
+		dev_err(&mdev->pdev->dev, "FLDR scan port failed: %d\n", ret);
+		clean_ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT);
+		if (clean_ret < 0) {
+			set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+			dev_err(&mdev->pdev->dev, "FLDR fail-closed remove_port cleanup failed: %d\n", clean_ret);
+		}
+		goto err_fail_closed;
+	}
+
+	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+	goto out_unlock;
+
+err_fail_closed:
+	GPIO_SET_MODE_OFF();
+	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+
+out_unlock:
+	mutex_unlock(&dev_mngr->op_lock);
+	mutex_unlock(&dev_mngr->notify_lock);
+
+	dev_info(&mdev->pdev->dev, "FLDR in linkdown done (ret=%d)\n", first_err);
 	return;
 }
 EXPORT_SYMBOL(mtk_pwrctl_fldr_remove_rescan);
 
-int mtk_pwrctl_pldr(void)
+static int mtk_pwrctl_pldr_locked(bool blocking)
 {
 	struct pwrctl_mdev *mdev;
+	int first_err = 0;
+	int ret;
 
-	if (!dev_mngr){
+	if (!dev_mngr) {
 		pr_err("pwrctl: No PLDR method!\n");
 		return -EPERM;
 	}
 
 	mdev = dev_mngr->mdev;
 	dev_info(&mdev->pdev->dev, "PLDR in by %ps\n", __builtin_return_address(0));
-	if (mtk_pwrctl_get_power_state(mdev) == PWRCTL_STATE_PWROFF){
-		dev_info(&mdev->pdev->dev, "Device is powered off, ignore the coldreset\n");
-		return 0;
+
+	if (blocking) {
+		mutex_lock(&dev_mngr->op_lock);
+	} else if (!mutex_trylock(&dev_mngr->op_lock)) {
+		return -EBUSY;
 	}
 
-	//mutex_lock(&dev_mngr->op_lock);
-	if (!mutex_trylock(&dev_mngr->op_lock)) {
-	    return -EINVAL;
+	if (!mtk_pwrctl_is_ready_state(mdev)) {
+		dev_warn(&mdev->pdev->dev,
+			 "Device is powered off or faulted (state=%d flags=0x%lx), reject cold reset\n",
+			 mtk_pwrctl_get_power_state(mdev), mdev->pm.flags);
+		mutex_unlock(&dev_mngr->op_lock);
+		return -ENODEV;
 	}
+
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+	clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+	if (ret < 0) {
+		first_err = ret;
+		set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+		dev_err(&mdev->pdev->dev, "PLDR soft_off failed: %d\n", ret);
+		goto err_fail_closed;
+	}
 
 	GPIO_SET_MODE_OFF();
 	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
@@ -288,12 +563,49 @@ int mtk_pwrctl_pldr(void)
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
 
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
-	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
+	if (ret < 0) {
+		int clean_ret;
 
+		first_err = ret;
+		dev_err(&mdev->pdev->dev, "PLDR soft_on failed: %d\n", ret);
+		clean_ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+		if (clean_ret < 0) {
+			set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+			dev_err(&mdev->pdev->dev, "PLDR fail-closed soft_off cleanup failed: %d\n", clean_ret);
+		}
+		goto err_fail_closed;
+	}
+
+	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+	goto out_unlock;
+
+err_fail_closed:
+	GPIO_SET_MODE_OFF();
+	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+
+out_unlock:
 	mutex_unlock(&dev_mngr->op_lock);
-	dev_info(&mdev->pdev->dev, "PLDR done\n");
-	return 0;
+	dev_info(&mdev->pdev->dev, "PLDR done (ret=%d)\n", first_err);
+	return first_err;
+}
+
+int mtk_pwrctl_pldr(void)
+{
+	int ret;
+
+	if (!dev_mngr) {
+		pr_err("pwrctl: No PLDR method!\n");
+		return -EPERM;
+	}
+
+	if (!mutex_trylock(&dev_mngr->notify_lock))
+		return -EBUSY;
+
+	ret = mtk_pwrctl_pldr_locked(false);
+	mutex_unlock(&dev_mngr->notify_lock);
+	return ret;
 }
 EXPORT_SYMBOL(mtk_pwrctl_pldr);
 
@@ -384,64 +696,126 @@ end:
 
 static void mtk_pwrctl_eint_work(struct work_struct * work)
 {
-	int level = gpio_get_value(dev_mngr->gpio.reboot);
-	struct pwrctl_mdev *mdev = dev_mngr->mdev;
+	int level;
+	struct pwrctl_mdev *mdev;
+
+	if (!dev_mngr || !dev_mngr->mdev)
+		return;
+
+	mdev = dev_mngr->mdev;
+	level = gpio_get_value(dev_mngr->gpio.reboot);
 
 	if (!mtk_pwrctl_gpio_debounce(dev_mngr->gpio.reboot, level & 0x01)) {
-		dev_info(&dev_mngr->mdev->pdev->dev,
+		dev_info(&mdev->pdev->dev,
 			 "Ignore the glitch of reset_out interrupt\n");
 		return;
 	}
 
 	/* Rising Edge*/
 	if (level & 0x01) {
-		dev_info(&dev_mngr->mdev->pdev->dev, "Device is booting to preloader\n");
+		mutex_lock(&dev_mngr->op_lock);
+		if (!mtk_pwrctl_is_ready_state(mdev)) {
+			dev_warn(&mdev->pdev->dev,
+				 "Ignore rising reset_out eint while powered off or faulted (state=%d flags=0x%lx)\n",
+				 mtk_pwrctl_get_power_state(mdev), mdev->pm.flags);
+			mutex_unlock(&dev_mngr->op_lock);
+			return;
+		}
+		dev_info(&mdev->pdev->dev, "Device is booting to preloader\n");
 		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_WORKING);
 		//call GPIO_setting, device is normal working;
 		GPIO_SET_MODE_WORKING();
-	}
-	else {/* Falling Edge*/
+		mutex_unlock(&dev_mngr->op_lock);
+	} else { /* Falling Edge*/
+		int ret;
+		bool notify_reset = false;
+
 		/* delay to avoid conflict with faultb, ensure faultb interrupt runs first*/
 		udelay(2000);
-		if (mtk_pwrctl_get_power_state(mdev) == PWRCTL_STATE_PWROFF) {
-			dev_info(&mdev->pdev->dev,
-				 "Device is powered off, ignore the reset_out interrupt\n");
+
+		mutex_lock(&dev_mngr->notify_lock);
+		mutex_lock(&dev_mngr->op_lock);
+		if (!mtk_pwrctl_is_ready_state(mdev)) {
+			dev_warn(&mdev->pdev->dev,
+				 "Device is powered off or faulted (state=%d flags=0x%lx), ignore falling reset_out interrupt\n",
+				 mtk_pwrctl_get_power_state(mdev), mdev->pm.flags);
+			mutex_unlock(&dev_mngr->op_lock);
+			mutex_unlock(&dev_mngr->notify_lock);
 			return;
 		}
 
-		dev_info(&dev_mngr->mdev->pdev->dev, "Device is rebooting\n");
+		dev_info(&mdev->pdev->dev, "Device is rebooting\n");
 		// Workaround: Jira-4889, delay 300ms for EP
 		// linkdown procedure, RC PCLK may turn off during this period,
 		// that could lead to NOC timeout in the following procedure,
 		// after that PCLK return back
 		msleep(300);
-		dev_info(&dev_mngr->mdev->pdev->dev,
-				"wait 300ms for device reset before RC register access\n");
+		dev_info(&mdev->pdev->dev,
+			 "wait 300ms for device reset before RC register access\n");
 		//call GPIO_setting, device is reset before preloader;
 		GPIO_SET_MODE_PREBOOT();
-		mtk_pwrctl_event_notify(PWRCTL_EVT_RESET, PWRCTL_UEVENT_RESET);
-		mutex_lock(&dev_mngr->op_lock);
-		mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
-		mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
+
+		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+		clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+		ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+		if (ret < 0) {
+			set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+			dev_err(&mdev->pdev->dev, "eint reboot soft_off failed: %d\n", ret);
+			GPIO_SET_MODE_OFF();
+			mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+		} else {
+			ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
+			if (ret < 0) {
+				int clean_ret;
+
+				dev_err(&mdev->pdev->dev, "eint reboot soft_on failed: %d\n", ret);
+				clean_ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
+				if (clean_ret < 0) {
+					set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+					dev_err(&mdev->pdev->dev, "eint reboot soft_off cleanup failed: %d\n", clean_ret);
+				}
+				GPIO_SET_MODE_OFF();
+				mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+			} else {
+				mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+				notify_reset = true;
+			}
+		}
 		mutex_unlock(&dev_mngr->op_lock);
+
+		if (notify_reset)
+			mtk_pwrctl_event_notify(PWRCTL_EVT_RESET, PWRCTL_UEVENT_RESET);
+		else
+			mtk_pwrctl_event_notify(PWRCTL_EVT_PWROFF, PWRCTL_UEVENT_POWER_OFF);
+		mutex_unlock(&dev_mngr->notify_lock);
 	}
 }
 
 static void mtk_pwrctl_faultb_int_work(struct work_struct * work)
 {
-	struct pwrctl_mdev *mdev = dev_mngr->mdev;
+	struct pwrctl_mdev *mdev;
+	int first_err = 0;
+	int ret;
 
+	if (!dev_mngr || !dev_mngr->mdev)
+		return;
+
+	mdev = dev_mngr->mdev;
 	if (!mtk_pwrctl_gpio_debounce(dev_mngr->gpio.faultb, 0))
 		return;
 
+	mutex_lock(&dev_mngr->notify_lock);
+	mutex_lock(&dev_mngr->op_lock);
 	if (mtk_pwrctl_get_power_state(mdev) == PWRCTL_STATE_PWROFF) {
 		dev_info(&mdev->pdev->dev, "Ignore this FAULTB due to powered off.\n");
+		mutex_unlock(&dev_mngr->op_lock);
+		mutex_unlock(&dev_mngr->notify_lock);
 		return;
 	}
 
 	dev_info(&mdev->pdev->dev, "Device is powered off with PMIC FAULTB\n");
-	mutex_lock(&dev_mngr->op_lock);
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+	clear_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
 	//call GPIO_setting, device is powered off;
 	GPIO_SET_MODE_OFF();
 	//xring_pcie_disable_data_trans(0);
@@ -451,7 +825,15 @@ static void mtk_pwrctl_faultb_int_work(struct work_struct * work)
 	//msleep(300);
 	//dev_info(&mdev->pdev->dev, "delay done for waiting access reg completely\n");
 	//mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_OFF);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT);
+	if (ret < 0) {
+		first_err = ret;
+		set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+		dev_err(&mdev->pdev->dev, "FAULTB remove_port failed: %d\n", ret);
+		gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+		goto out_unlock;
+	}
 
 	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 	msleep(200);
@@ -461,16 +843,32 @@ static void mtk_pwrctl_faultb_int_work(struct work_struct * work)
 	GPIO_SET_MODE_PREBOOT();
 
 	//mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
-	mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SCAN_PORT);
+	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SCAN_PORT);
+	if (ret == 0) {
+		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+	} else {
+		int clean_ret;
 
-	//mtk_pwrctl_event_notify(PWRCTL_EVT_PWRON, PWRCTL_UEVENT_POWER_ON);
-	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWRON);
+		first_err = ret;
+		dev_err(&mdev->pdev->dev, "FAULTB recovery scan port failed: %d\n", ret);
+		clean_ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_REMOVE_PORT);
+		if (clean_ret < 0) {
+			set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
+			dev_err(&mdev->pdev->dev, "FAULTB fail-closed remove_port cleanup failed: %d\n", clean_ret);
+		}
+		GPIO_SET_MODE_OFF();
+		gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
+	}
+
+out_unlock:
 	mutex_unlock(&dev_mngr->op_lock);
-	dev_info(&mdev->pdev->dev, "FAULTB int work done\n");
+	dev_info(&mdev->pdev->dev, "FAULTB int work done (ret=%d)\n", first_err);
 
 	{
 		t800_send_platform_uevent(5/*MTK_UEVENT_MODEM_MONITOR*/, 7/*MODEM_MONITOR_FAULTB*/, 0, 0, 0);
 	}
+	mutex_unlock(&dev_mngr->notify_lock);
 }
 
 static void mtk_pwrctl_pcie_wake_work(struct work_struct * work)
@@ -514,59 +912,95 @@ void xiaomi_notify_sensorhub(bool isReady)
 
 long mtk_pwrctl_cmd_process(struct pwrctl_mdev *mdev, int cmd)
 {
-	enum pwrctl_state state = mtk_pwrctl_get_power_state(mdev);
+	enum pwrctl_state state;
+	long ret = 0;
+
+	if (!mdev)
+		return -EINVAL;
 
 	dev_info(&mdev->pdev->dev, "IOCTL CMD: %d by user[%d:%s]\n", _IOC_NR(cmd),
 		 current->pid, current->comm);
 
 	switch(cmd) {
 	case PWRCTL_CMD_POWER_ON:
-		mtk_pwrctl_power_on(mdev, true);
-		mtk_pwrctl_uevent_notify_user(PWRCTL_UEVENT_POWER_ON);
+		if (!dev_mngr)
+			return -EINVAL;
+		mutex_lock(&dev_mngr->notify_lock);
+		ret = mtk_pwrctl_power_on_locked(mdev, true, true);
+		if (ret == 0)
+			ret = mtk_pwrctl_notify_pwron_if_ready_locked(mdev, false, "POWER_ON");
+		mutex_unlock(&dev_mngr->notify_lock);
 		break;
 	case PWRCTL_CMD_POWER_OFF:
-		if (state == PWRCTL_STATE_PWROFF){
+		if (!dev_mngr)
+			return -EINVAL;
+		mutex_lock(&dev_mngr->notify_lock);
+		state = mtk_pwrctl_get_state_locked(mdev);
+		if (state == PWRCTL_STATE_PWROFF) {
+			mutex_unlock(&dev_mngr->notify_lock);
 			dev_info(&mdev->pdev->dev,
 				 "Device is powered off, ignore the repeated operation\n");
 			return -EINVAL;
 		}
 
 		mtk_pwrctl_uevent_notify_user(PWRCTL_UEVENT_POWER_OFF);
-		mtk_pwrctl_power_off(mdev, true);
+		ret = mtk_pwrctl_power_off_locked(mdev, true, true);
+		mutex_unlock(&dev_mngr->notify_lock);
 		break;
 	case PWRCTL_CMD_COLD_RESET:
-		if (state == PWRCTL_STATE_PWROFF){
-			dev_info(&mdev->pdev->dev,
-				 "Device is powered off, please execute power on command first\n");
+		if (!dev_mngr)
 			return -EINVAL;
+		mutex_lock(&dev_mngr->notify_lock);
+		if (!mtk_pwrctl_is_ready_locked(mdev)) {
+			unsigned long flags = mdev->pm.flags;
+
+			state = mtk_pwrctl_get_state_locked(mdev);
+			mutex_unlock(&dev_mngr->notify_lock);
+			dev_warn(&mdev->pdev->dev,
+				 "Device is powered off or faulted (state=%d flags=0x%lx), reject cold reset\n",
+				 state, flags);
+			return -ENODEV;
 		}
 
 		mtk_pwrctl_event_notify(PWRCTL_EVT_PWROFF, PWRCTL_UEVENT_POWER_OFF);
-		mtk_pwrctl_pldr();
-		mtk_pwrctl_event_notify(PWRCTL_EVT_PWRON, PWRCTL_UEVENT_POWER_ON);
+		ret = mtk_pwrctl_pldr_locked(true);
+		if (ret == 0)
+			ret = mtk_pwrctl_notify_pwron_if_ready_locked(mdev, true, "PLDR");
+		mutex_unlock(&dev_mngr->notify_lock);
 		break;
 	case PWRCTL_CMD_WARM_RESET:
-		if(state == PWRCTL_STATE_PWROFF) {
-			dev_info(&mdev->pdev->dev,
-				"The device is powered off, ignore warm reset operation\n");
+		if (!dev_mngr)
 			return -EINVAL;
+		mutex_lock(&dev_mngr->notify_lock);
+		if (!mtk_pwrctl_is_ready_locked(mdev)) {
+			unsigned long flags = mdev->pm.flags;
+
+			state = mtk_pwrctl_get_state_locked(mdev);
+			mutex_unlock(&dev_mngr->notify_lock);
+			dev_warn(&mdev->pdev->dev,
+				 "Device is powered off or faulted (state=%d flags=0x%lx), reject warm reset\n",
+				 state, flags);
+			return -ENODEV;
 		}
 
 		mtk_pwrctl_event_notify(PWRCTL_EVT_PWROFF, PWRCTL_UEVENT_POWER_OFF);
-		mtk_pwrctl_fldr();
-		mtk_pwrctl_event_notify(PWRCTL_EVT_PWRON, PWRCTL_UEVENT_POWER_ON);
+		ret = mtk_pwrctl_fldr_locked(true);
+		if (ret == 0)
+			ret = mtk_pwrctl_notify_pwron_if_ready_locked(mdev, true, "FLDR");
+		mutex_unlock(&dev_mngr->notify_lock);
 		break;
 	case PWRCTL_CMD_TRIGGER_EXCEPTION:
-		if(state == PWRCTL_STATE_PWROFF) {
+		state = mtk_pwrctl_get_state_locked(mdev);
+		if (state == PWRCTL_STATE_PWROFF) {
 			dev_info(&mdev->pdev->dev,
 				"The device is powered off, ignore dump operation\n");
 			return -EINVAL;
 		}
 
-		mtk_pwrctl_trigger_exception(mdev);
+		ret = mtk_pwrctl_trigger_exception(mdev);
 		break;
 	case PWRCTL_CMD_POWERUP:
-		xiaomi_pwrctl_power_on(mdev, true);
+		ret = xiaomi_pwrctl_power_on(mdev, true);
 		break;
 	case PWRCTL_CMD_MDR_TRIGGER_EXCEPTION:
 		xiaomi_mdr_trigger_exception();
@@ -580,9 +1014,8 @@ long mtk_pwrctl_cmd_process(struct pwrctl_mdev *mdev, int cmd)
 	default:
 		dev_err(&mdev->pdev->dev, "Invalid command\n");
 		return -EINVAL;
-	break;
-        }
-	return 0;
+	}
+	return ret;
 }
 
 static int mtk_pwrctl_dev_gpio_init(struct pwrctl_dev_mngr *dev_mngr)
@@ -641,6 +1074,7 @@ static void mtk_pwrctl_dev_param_init(struct pwrctl_mdev *mdev)
 	dev_mngr->mdev = mdev;
 
 	mutex_init(&dev_mngr->op_lock);
+	mutex_init(&dev_mngr->notify_lock);
 
 	clear_bit(PWRCTL_SKIP_SUSPEND_OFF, &mdev->pm.flags);
 }

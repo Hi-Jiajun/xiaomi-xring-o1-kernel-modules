@@ -139,7 +139,7 @@ static void walt_amu_psci_cpu_suspend(void *unused, u32 state, bool *deny)
 	xr_save_cpu_cycle_counter(cpu, false);
 }
 
-int walt_amu_register_hooks(void)
+static int walt_amu_register_hooks(void)
 {
 	int ret;
 

@@ -696,6 +696,32 @@ static int strategy_fg_get_parallel_temp(struct strategy_fg *fg)
 	return 0;
 }
 
+static int strategy_fg_get_parallel_temp_strict(struct strategy_fg *fg)
+{
+	int slave_temp = 0;
+	int master_temp = 0;
+	int ret;
+
+	ret = platform_fg_ops_get_temp_strict(FG_IC_SLAVE, &slave_temp);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	ret = platform_fg_ops_get_temp_strict(FG_IC_MASTER, &master_temp);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	fg->slave_batt_info.temp = slave_temp;
+	fg->master_batt_info.temp = master_temp;
+	if (master_temp <= JEITA_COOL_THR_DEGREE ||
+	    slave_temp <= JEITA_COOL_THR_DEGREE)
+		fg->batt_info.temp = min(master_temp, slave_temp);
+	else if (min(master_temp, slave_temp) > EXTREME_HIGH_DEGREE)
+		fg->batt_info.temp = min(master_temp, slave_temp);
+	else
+		fg->batt_info.temp = max(master_temp, slave_temp);
+
+	return 0;
+}
+
 static int strategy_fg_get_series_temp(struct strategy_fg *fg)
 {
 	return 0;
@@ -951,29 +977,56 @@ static int strategy_fg_get_parallel_volt(struct strategy_fg *fg)
 	int ret;
 
 	ret = platform_fg_ops_get_volt(FG_IC_MASTER, &(fg->master_batt_info.volt));
+	if (ret)
+		return ret < 0 ? ret : -EIO;
 	ret = platform_fg_ops_get_volt(FG_IC_SLAVE, &(fg->slave_batt_info.volt));
 	if (ret)
-		return -1;
+		return ret < 0 ? ret : -EIO;
 
 	fg->batt_info.volt = max(fg->master_batt_info.volt, fg->slave_batt_info.volt);
+	fg->batt_voltage = fg->batt_info.volt;
+
+	return 0;
+}
+
+static int strategy_fg_get_parallel_volt_strict(struct strategy_fg *fg)
+{
+	int master_volt = 0;
+	int slave_volt = 0;
+	int ret;
+
+	ret = platform_fg_ops_get_volt_strict(FG_IC_MASTER, &master_volt);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	ret = platform_fg_ops_get_volt_strict(FG_IC_SLAVE, &slave_volt);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	fg->master_batt_info.volt = master_volt;
+	fg->slave_batt_info.volt = slave_volt;
+	fg->batt_info.volt = max(master_volt, slave_volt);
+	fg->batt_voltage = fg->batt_info.volt;
 
 	return 0;
 }
 
 static int strategy_fg_get_series_volt(struct strategy_fg *fg)
 {
-	return 0;
+	(void)fg;
+	return -EOPNOTSUPP;
 }
 
-static int strategy_fg_update_batt_volt(struct strategy_fg *fg)
+static int strategy_fg_update_batt_volt_hw(struct strategy_fg *fg)
 {
 	int ret = 0;
 
 	if (!fg || !fg->fg_init_flag)
-		return -1;
-
-	if (fg->update_interval == STRATEGY_FG_WORK_INTERVAL_FAST)
-		return 0;
+		return -ENODATA;
+	if (fg->fg_error) {
+		fg->batt_volt_valid = false;
+		fg->batt_volt_err = -EIO;
+		return -EIO;
+	}
 
 	switch (fg->cfg.fg_type) {
 	case MCA_FG_TYPE_SINGLE:
@@ -981,17 +1034,93 @@ static int strategy_fg_update_batt_volt(struct strategy_fg *fg)
 		break;
 	case MCA_FG_TYPE_SINGLE_SERIES:
 		ret = platform_fg_ops_get_volt(FG_IC_MASTER, &fg->batt_voltage);
-		ret |= platform_fg_ops_get_max_cell_volt(FG_IC_MASTER, &fg->batt_vcell_max);
+		if (ret == 0)
+			ret = platform_fg_ops_get_max_cell_volt(FG_IC_MASTER, &fg->batt_vcell_max);
 		break;
 	case MCA_FG_TYPE_PARALLEL:
-		return strategy_fg_get_parallel_volt(fg);
+		ret = strategy_fg_get_parallel_volt(fg);
+		break;
 	case MCA_FG_TYPE_SERIES:
-		return strategy_fg_get_series_volt(fg);
+		ret = strategy_fg_get_series_volt(fg);
+		break;
 	default:
-		return -1;
+		ret = -EINVAL;
+		break;
 	}
 
-	return ret;
+	if (ret) {
+		ret = ret < 0 ? ret : -EIO;
+		fg->batt_volt_valid = false;
+		fg->batt_volt_err = ret;
+		return ret;
+	}
+
+	fg->batt_volt_valid = true;
+	fg->batt_volt_err = 0;
+	return 0;
+}
+
+static int strategy_fg_update_batt_volt_hw_strict(struct strategy_fg *fg)
+{
+	int hw_volt = 0;
+	int hw_vcell_max = 0;
+	int ret = 0;
+
+	if (!fg || !fg->fg_init_flag)
+		return -ENODATA;
+	if (fg->fg_error) {
+		fg->batt_volt_valid = false;
+		fg->batt_volt_err = -EIO;
+		return -EIO;
+	}
+
+	switch (fg->cfg.fg_type) {
+	case MCA_FG_TYPE_SINGLE:
+		ret = platform_fg_ops_get_volt_strict(FG_IC_MASTER, &hw_volt);
+		if (ret == 0)
+			fg->batt_voltage = hw_volt;
+		break;
+	case MCA_FG_TYPE_SINGLE_SERIES:
+		ret = platform_fg_ops_get_volt_strict(FG_IC_MASTER, &hw_volt);
+		if (ret == 0)
+			ret = platform_fg_ops_get_max_cell_volt(FG_IC_MASTER, &hw_vcell_max);
+		if (ret == 0) {
+			fg->batt_voltage = hw_volt;
+			fg->batt_vcell_max = hw_vcell_max;
+		}
+		break;
+	case MCA_FG_TYPE_PARALLEL:
+		ret = strategy_fg_get_parallel_volt_strict(fg);
+		break;
+	case MCA_FG_TYPE_SERIES:
+		ret = strategy_fg_get_series_volt(fg);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	if (ret) {
+		ret = ret < 0 ? ret : -EIO;
+		fg->batt_volt_valid = false;
+		fg->batt_volt_err = ret;
+		return ret;
+	}
+
+	fg->batt_volt_valid = true;
+	fg->batt_volt_err = 0;
+	return 0;
+}
+
+static int strategy_fg_update_batt_volt(struct strategy_fg *fg)
+{
+	if (!fg || !fg->fg_init_flag)
+		return -1;
+
+	if (fg->update_interval == STRATEGY_FG_WORK_INTERVAL_FAST)
+		return 0;
+
+	return strategy_fg_update_batt_volt_hw(fg);
 }
 
 static int strategy_fg_get_parallel_batt_info(struct strategy_fg *fg)
@@ -1836,6 +1965,10 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 
 	strategy_fg_get_error_state(fg);
 	if (fg->fg_error) {
+		fg->batt_temp_valid = false;
+		fg->batt_volt_valid = false;
+		fg->batt_temp_err = -EIO;
+		fg->batt_volt_err = -EIO;
 		mca_charge_mievent_report(CHARGE_DFX_FG_IIC_ERR, &fg->batt_ui_soc, 1);
 		fg->batt_ui_soc = STRATEGY_FG_ERROR_FAKE_SOC;
 		fg->batt_temperature = STRATEGY_FG_ERROR_FAKE_TEMP;
@@ -1844,8 +1977,15 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 	}
 
 	ret = strategy_fg_get_batt_info(fg);
-	if (ret)
+	if (ret) {
+		int err = ret < 0 ? ret : -EIO;
+
+		fg->batt_temp_valid = false;
+		fg->batt_volt_valid = false;
+		fg->batt_temp_err = err;
+		fg->batt_volt_err = err;
 		return ret;
+	}
 
 	if (fg->cyclecount_hundred != fg->batt_cyclecount / 100 &&
 		fg->batt_cyclecount % 100 == 0) {
@@ -1858,6 +1998,10 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 	fg->batt_voltage = fg->batt_info.volt;
 	fg->batt_vcell_max = fg->batt_info.vcell_max;
 	fg->batt_temperature = strategy_fg_check_extreme_cold_temp_compensation(fg, fg->batt_info.temp);
+	fg->batt_temp_valid = true;
+	fg->batt_volt_valid = true;
+	fg->batt_temp_err = 0;
+	fg->batt_volt_err = 0;
 	fg->batt_rsoc = fg->batt_info.rsoc;
 	fg->batt_rm = fg->batt_info.rm;
 	fg->batt_fcc = fg->batt_info.fcc;
@@ -2278,6 +2422,59 @@ static int strategy_fg_ops_get_soc(void *data)
 	return fg->batt_ui_soc;
 }
 
+static int strategy_fg_ops_get_temp_strict(void *data, int *temp)
+{
+	struct strategy_fg *fg = (struct strategy_fg *)data;
+	int hw_temp = 0;
+	int ret;
+
+	if (!fg || !temp)
+		return -EINVAL;
+	if (!fg->fg_init_flag)
+		return -ENODATA;
+	if (fg->fg_error) {
+		fg->batt_temp_valid = false;
+		fg->batt_temp_err = -EIO;
+		return -EIO;
+	}
+	if (fg->fake_temp != STRATEGY_FG_FAKE_TEMP_NONE)
+		return -EINVAL;
+
+	switch (fg->cfg.fg_type) {
+	case MCA_FG_TYPE_SINGLE:
+	case MCA_FG_TYPE_SINGLE_SERIES:
+		ret = platform_fg_ops_get_temp_strict(FG_IC_MASTER, &hw_temp);
+		if (ret) {
+			ret = ret < 0 ? ret : -EIO;
+			fg->batt_temp_valid = false;
+			fg->batt_temp_err = ret;
+			return ret;
+		}
+		hw_temp = strategy_fg_check_extreme_cold_temp_compensation(fg, hw_temp);
+		fg->batt_temperature = hw_temp;
+		break;
+	case MCA_FG_TYPE_PARALLEL:
+		ret = strategy_fg_get_parallel_temp_strict(fg);
+		if (ret) {
+			ret = ret < 0 ? ret : -EIO;
+			fg->batt_temp_valid = false;
+			fg->batt_temp_err = ret;
+			return ret;
+		}
+		hw_temp = strategy_fg_check_extreme_cold_temp_compensation(fg, fg->batt_info.temp);
+		fg->batt_temperature = hw_temp;
+		break;
+	case MCA_FG_TYPE_SERIES:
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	fg->batt_temp_valid = true;
+	fg->batt_temp_err = 0;
+	*temp = hw_temp;
+	return 0;
+}
+
 static int strategy_fg_ops_get_temp(void *data, int *temp)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
@@ -2350,6 +2547,29 @@ static int strategy_fg_ops_get_curr(void *data, int *curr)
 	return 0;
 }
 
+static int strategy_fg_ops_get_volt_strict(void *data, int *volt)
+{
+	struct strategy_fg *fg = (struct strategy_fg *)data;
+	int ret;
+
+	if (!fg || !volt)
+		return -EINVAL;
+	if (!fg->fg_init_flag)
+		return -ENODATA;
+	if (fg->fg_error) {
+		fg->batt_volt_valid = false;
+		fg->batt_volt_err = -EIO;
+		return -EIO;
+	}
+
+	ret = strategy_fg_update_batt_volt_hw_strict(fg);
+	if (ret < 0)
+		return ret;
+
+	*volt = fg->batt_voltage;
+	return 0;
+}
+
 static int strategy_fg_ops_get_volt(void *data, int *volt)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
@@ -2359,7 +2579,7 @@ static int strategy_fg_ops_get_volt(void *data, int *volt)
 		return 0;
 	}
 
-	strategy_fg_update_batt_volt(fg);
+	(void)strategy_fg_update_batt_volt(fg);
 	*volt = fg->batt_voltage;
 
 	return 0;
@@ -2831,6 +3051,33 @@ static int strategy_fg_ops_set_fastcharge(void *data, bool en)
 	return ret;
 }
 
+static int strategy_fg_ops_get_fastcharge_strict(void *data)
+{
+	struct strategy_fg *fg = (struct strategy_fg *)data;
+	int ffc = 0;
+	int slave_ffc = 0;
+	int ret;
+
+	if (!fg)
+		return -EINVAL;
+	if (!fg->fg_init_flag)
+		return -ENODATA;
+	if (fg->fg_error)
+		return -EIO;
+
+	ret = platform_fg_ops_get_fastcharge_strict(FG_IC_MASTER, &ffc);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (fg->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX) {
+		ret = platform_fg_ops_get_fastcharge_strict(FG_IC_SLAVE, &slave_ffc);
+		if (ret)
+			return ret < 0 ? ret : -EIO;
+		ffc = (ffc && slave_ffc);
+	}
+
+	return ffc ? 1 : 0;
+}
+
 static int strategy_fg_ops_get_fastcharge(void *data)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
@@ -2936,6 +3183,12 @@ static int strategy_fg_ops_get_high_temp_vterm(void *data)
 
 	return fg->cfg.fg_hightemp_vterm;
 }
+
+static const struct strategy_fg_class_strict_ops g_strategy_fg_strict_ops = {
+	.strategy_fg_get_temp_strict = strategy_fg_ops_get_temp_strict,
+	.strategy_fg_get_voltage_strict = strategy_fg_ops_get_volt_strict,
+	.strategy_fg_get_fastcharge_strict = strategy_fg_ops_get_fastcharge_strict,
+};
 
 static struct strategy_fg_class_ops g_strategy_fg_ops = {
 	.strategy_fg_is_init_ok = strategy_fg_ops_is_init_ok,
@@ -3050,6 +3303,10 @@ static int strategy_fg_process_event(int event, int value, void *data)
 		break;
 	case MCA_EVENT_BQ_FG_ERROR:
 		info->fg_error = 1;
+		info->batt_temp_valid = false;
+		info->batt_volt_valid = false;
+		info->batt_temp_err = -EIO;
+		info->batt_volt_err = -EIO;
 		fg_update_status(info, true);
 		break;
 	default:
@@ -3151,17 +3408,23 @@ static int strategy_fg_probe(struct platform_device *pdev)
 	if (fg->is_eu_model)
 		fg->boot_update_soc = true;
 	mca_log_info("probe is_eu_model[%d]\n", fg->is_eu_model);
-	mca_queue_delayed_work(&fg->monitor_work, 0);
-	ret = strategy_class_fg_ops_register(fg, &g_strategy_fg_ops);
-	strategy_fg_auth_create_group(fg->dev);
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG,
-		strategy_fg_process_event, NULL, NULL, fg);
-	strategy_fg_init_voter(fg);
 	fg->fake_bap_match = STRATEGY_FG_FAKE_BAP_MATCH_NONE;
 	fg->fake_soc = STRATEGY_FG_FAKE_SOC_NONE;
 	fg->fake_temp = STRATEGY_FG_FAKE_TEMP_NONE;
 	fg->update_period = STRATEGY_FG_UPDATE_PERIOD_NONE;
 	fg->batt_health = POWER_SUPPLY_HEALTH_GOOD;
+	fg->batt_temp_valid = false;
+	fg->batt_volt_valid = false;
+	fg->batt_temp_err = -ENODATA;
+	fg->batt_volt_err = -ENODATA;
+
+	mca_queue_delayed_work(&fg->monitor_work, 0);
+	ret = strategy_class_fg_ops_register(fg, &g_strategy_fg_ops);
+	(void)strategy_class_fg_strict_ops_register(fg, &g_strategy_fg_strict_ops);
+	strategy_fg_auth_create_group(fg->dev);
+	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG,
+		strategy_fg_process_event, NULL, NULL, fg);
+	strategy_fg_init_voter(fg);
 
 	if(fg->cfg.support_full_curr_monitor) {
 		mca_battery_full_init(fg);
@@ -3194,6 +3457,7 @@ static void strategy_fg_remove(struct platform_device *pdev)
 				&fg->panel_nb);
 		(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG,
 			NULL, NULL, NULL, NULL);
+		(void)strategy_class_fg_strict_ops_register(NULL, NULL);
 		(void)strategy_class_fg_ops_register(NULL, NULL);
 	}
 	strategy_fg_auth_remove_group(&pdev->dev);

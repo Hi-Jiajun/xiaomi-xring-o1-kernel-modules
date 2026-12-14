@@ -41,6 +41,9 @@ MODULE_PARM_DESC(num_lanes,
 #endif
 
 static DEFINE_MUTEX(tcu_mutex);
+static DEFINE_SPINLOCK(xring_pcie_port_lock);
+static const struct of_device_id xring_pcie_of_match[];
+static void xring_pcie_app_l1sub_cfg_hw(struct xring_pcie *xring_pcie, bool enable);
 struct pcie_info xring_pcie_status;
 
 #ifndef LINK_WAIT_MAX_RETRIES
@@ -1776,6 +1779,8 @@ static int xring_pcie_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
+	if (!clk)
+		return -ENOMEM;
 
 	pci->dev = dev;
 	pci->ops = &xring_dw_pcie_ops;
@@ -1788,10 +1793,10 @@ static int xring_pcie_probe(struct platform_device *pdev)
 
 	spin_lock_init(&xring_pcie->cfg_lock);
 	xring_pcie->port_num = of_get_pci_domain_nr(dev->of_node);
-	if (xring_pcie->port_num < 0)
-		dev_err(dev, "failed to get domain number\n");
-	else
-		pdev_list[xring_pcie->port_num] = pdev;
+	if (xring_pcie->port_num < 0 || xring_pcie->port_num >= XRING_PCIE_MAX_PORT) {
+		dev_err(dev, "failed to get valid domain number (%d)\n", xring_pcie->port_num);
+		return -EINVAL;
+	}
 
 	if (of_property_read_bool(np, "fw-upd-workaround")) {
 		dev_info(dev, "check whether ep is powered up\n");
@@ -1883,7 +1888,7 @@ static int xring_pcie_probe(struct platform_device *pdev)
 		xring_pcie_L12_doze(xring_pcie, 0);
 
 	xring_pcie_config_phy_pg_mode(xring_pcie, true);
-	xring_pcie_app_l1sub_cfg(xring_pcie->port_num, true);
+	xring_pcie_app_l1sub_cfg_hw(xring_pcie, true);
 
 	if (!xring_pcie->is_fpga && of_property_read_bool(dev->of_node, "phy_firmware_upd"))
 		xring_pcie_sram_boot_mode(xring_pcie);
@@ -1918,6 +1923,14 @@ static int xring_pcie_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(dev->of_node, "rpm-supported"))
 		xring_pcie_enable_rpm(xring_pcie);
+
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&xring_pcie_port_lock, flags);
+		pdev_list[xring_pcie->port_num] = pdev;
+		spin_unlock_irqrestore(&xring_pcie_port_lock, flags);
+	}
 
 	return 0;
 
@@ -2216,9 +2229,20 @@ static const struct dev_pm_ops xring_pcie_pm_ops = {
 static void xring_pcie_remove(struct platform_device *pdev)
 {
 	struct xring_pcie *xring_pcie = platform_get_drvdata(pdev);
-	struct dw_pcie_rp *pp = &xring_pcie->pci->pp;
-
+	struct dw_pcie_rp *pp;
 	struct device *dev = &pdev->dev;
+	unsigned long flags;
+
+	if (!xring_pcie)
+		return;
+
+	spin_lock_irqsave(&xring_pcie_port_lock, flags);
+	if (xring_pcie->port_num >= 0 && xring_pcie->port_num < XRING_PCIE_MAX_PORT &&
+	    pdev_list[xring_pcie->port_num] == pdev)
+		pdev_list[xring_pcie->port_num] = NULL;
+	spin_unlock_irqrestore(&xring_pcie_port_lock, flags);
+
+	pp = &xring_pcie->pci->pp;
 
 	if (of_property_read_bool(dev->of_node, "rpm-supported"))
 		xring_pcie_disable_rpm(xring_pcie);
@@ -2237,17 +2261,53 @@ static void xring_pcie_remove(struct platform_device *pdev)
 	xring_pcie_hss2_dbi_rst(pdev);
 	xring_pcie_clk_disable(xring_pcie);
 	clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
-	if (xring_pcie->port_num >= 0 && xring_pcie->port_num < XRING_PCIE_MAX_PORT &&
-	    pdev_list[xring_pcie->port_num] == pdev)
-		pdev_list[xring_pcie->port_num] = NULL;
 }
 
+/*
+ * Discover the platform_device by DT PCI domain independently of active
+ * driver binding state so remove -> reprobe always finds the device.
+ * Caller must release the returned reference with put_device(&pdev->dev).
+ */
 static struct platform_device *xring_pcie_find_pdev_by_port(int port)
 {
+	struct device_node *np;
 	struct platform_device *pdev = NULL;
 
-	if (port >= 0 && port < XRING_PCIE_MAX_PORT && pdev_list[port])
-		pdev = pdev_list[port];
+	if (!(port >= 0 && port < XRING_PCIE_MAX_PORT))
+		return NULL;
+
+	for_each_matching_node(np, xring_pcie_of_match) {
+		if (!of_device_is_available(np))
+			continue;
+		if (of_get_pci_domain_nr(np) != port)
+			continue;
+		pdev = of_find_device_by_node(np);
+		if (pdev) {
+			of_node_put(np);
+			return pdev;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Return a referenced platform_device only while this driver is bound to @port.
+ * Caller must release the reference with put_device(&pdev->dev).
+ */
+static struct platform_device *xring_pcie_get_bound_pdev_by_port(int port)
+{
+	struct platform_device *pdev = NULL;
+	unsigned long flags;
+
+	if (!(port >= 0 && port < XRING_PCIE_MAX_PORT))
+		return NULL;
+
+	spin_lock_irqsave(&xring_pcie_port_lock, flags);
+	pdev = pdev_list[port];
+	if (pdev)
+		get_device(&pdev->dev);
+	spin_unlock_irqrestore(&xring_pcie_port_lock, flags);
 
 	return pdev;
 }
@@ -2381,6 +2441,7 @@ EXPORT_SYMBOL(xring_pcie_set_speed);
 int xring_pcie_probe_port_by_port(int port)
 {
 	struct platform_device *pdev;
+	int ret;
 
 	pdev = xring_pcie_find_pdev_by_port(port);
 	if (!pdev) {
@@ -2390,12 +2451,16 @@ int xring_pcie_probe_port_by_port(int port)
 
 	dev_info(&pdev->dev, "%s:enter pcie port %d probe port\n", __func__, port);
 
-	if (device_attach(&pdev->dev) < 0) {
-		device_release_driver(&pdev->dev);
-		dev_err(&pdev->dev, "%s: pcie probe fail!\n", __func__);
-		return -ENODEV;
+	ret = device_attach(&pdev->dev);
+	if (ret <= 0) {
+		if (ret < 0)
+			device_release_driver(&pdev->dev);
+		dev_err(&pdev->dev, "%s: pcie probe fail (ret=%d)!\n", __func__, ret);
+		put_device(&pdev->dev);
+		return ret < 0 ? ret : -ENODEV;
 	}
 
+	put_device(&pdev->dev);
 	return 0;
 }
 EXPORT_SYMBOL(xring_pcie_probe_port_by_port);
@@ -2403,6 +2468,7 @@ EXPORT_SYMBOL(xring_pcie_probe_port_by_port);
 int xring_pcie_probe_port_by_name(char *name)
 {
 	struct platform_device *pdev;
+	int ret;
 
 	pdev = xring_pcie_find_pdev_by_name(name);
 	if (!pdev) {
@@ -2412,12 +2478,16 @@ int xring_pcie_probe_port_by_name(char *name)
 
 	dev_info(&pdev->dev, "%s:enter pcie port %s probe port\n", __func__, name);
 
-	if (device_attach(&pdev->dev) < 0) {
-		device_release_driver(&pdev->dev);
-		dev_err(&pdev->dev, "%s: pcie probe fail!\n", __func__);
-		return -ENODEV;
+	ret = device_attach(&pdev->dev);
+	if (ret <= 0) {
+		if (ret < 0)
+			device_release_driver(&pdev->dev);
+		dev_err(&pdev->dev, "%s: pcie probe fail (ret=%d)!\n", __func__, ret);
+		put_device(&pdev->dev);
+		return ret < 0 ? ret : -ENODEV;
 	}
 
+	put_device(&pdev->dev);
 	return 0;
 }
 EXPORT_SYMBOL(xring_pcie_probe_port_by_name);
@@ -2435,6 +2505,7 @@ int xring_pcie_remove_port_by_name(char *name)
 	dev_info(&pdev->dev, "%s:enter pcie port %s remove port\n", __func__, name);
 
 	device_release_driver(&pdev->dev);
+	put_device(&pdev->dev);
 
 	return 0;
 }
@@ -2453,6 +2524,7 @@ int xring_pcie_remove_port_by_port(int port)
 	dev_info(&pdev->dev, "%s:enter pcie port %d remove port\n", __func__, port);
 
 	device_release_driver(&pdev->dev);
+	put_device(&pdev->dev);
 
 	return 0;
 }
@@ -2464,7 +2536,7 @@ void xring_pcie_pm_runtime_allow(int port, bool en)
 	struct xring_pcie *xring_pcie;
 	struct pci_host_bridge *bridge;
 
-	pdev = xring_pcie_find_pdev_by_port(port);
+	pdev = xring_pcie_get_bound_pdev_by_port(port);
 	if (!pdev) {
 		pr_err("xring-pcie: %s:pcie platform %d device not found!\n", __func__, port);
 		return;
@@ -2473,6 +2545,7 @@ void xring_pcie_pm_runtime_allow(int port, bool en)
 	xring_pcie = platform_get_drvdata(pdev);
 	if (!xring_pcie) {
 		dev_err(&pdev->dev, "PCIe port not found!\n");
+		put_device(&pdev->dev);
 		return;
 	}
 	dev_info(&pdev->dev, "PCIe port %d set rpm state as %d\n", port, en);
@@ -2483,6 +2556,8 @@ void xring_pcie_pm_runtime_allow(int port, bool en)
 		pm_runtime_allow(&bridge->dev);
 	else
 		pm_runtime_forbid(&bridge->dev);
+
+	put_device(&pdev->dev);
 }
 EXPORT_SYMBOL(xring_pcie_pm_runtime_allow);
 
@@ -2594,23 +2669,9 @@ int xring_pcie_soft_off(struct pci_bus *bus)
 }
 EXPORT_SYMBOL(xring_pcie_soft_off);
 
-int xring_pcie_app_l1sub_cfg(int port, bool enable)
+static void xring_pcie_app_l1sub_cfg_hw(struct xring_pcie *xring_pcie, bool enable)
 {
-	struct platform_device *pdev;
-	struct xring_pcie *xring_pcie;
 	u32 val;
-
-	pdev = xring_pcie_find_pdev_by_port(port);
-	if (!pdev) {
-		pr_err("xring-pcie: %s:pcie platform %d device not found!\n", __func__, port);
-		return -ENODEV;
-	}
-
-	xring_pcie = platform_get_drvdata(pdev);
-	if (!xring_pcie) {
-		dev_err(&pdev->dev, "PCIe port not found!\n");
-		return -ENODEV;
-	}
 
 	val = readl(xring_pcie->pci_ctrl + PCIE_CTRL_SII_POWER_MANAGEMENT_0);
 	if (enable)
@@ -2619,6 +2680,28 @@ int xring_pcie_app_l1sub_cfg(int port, bool enable)
 		val |= 1 << PCIE_CTRL_SII_POWER_MANAGEMENT_0_APP_XFER_PENDING_SHIFT;
 
 	writel(val, xring_pcie->pci_ctrl + PCIE_CTRL_SII_POWER_MANAGEMENT_0);
+}
+
+int xring_pcie_app_l1sub_cfg(int port, bool enable)
+{
+	struct platform_device *pdev;
+	struct xring_pcie *xring_pcie;
+
+	pdev = xring_pcie_get_bound_pdev_by_port(port);
+	if (!pdev) {
+		pr_err("xring-pcie: %s:pcie platform %d device not found!\n", __func__, port);
+		return -ENODEV;
+	}
+
+	xring_pcie = platform_get_drvdata(pdev);
+	if (!xring_pcie) {
+		dev_err(&pdev->dev, "PCIe port not found!\n");
+		put_device(&pdev->dev);
+		return -ENODEV;
+	}
+
+	xring_pcie_app_l1sub_cfg_hw(xring_pcie, enable);
+	put_device(&pdev->dev);
 
 	return 0;
 }
@@ -2637,7 +2720,7 @@ int xring_pcie_disable_data_trans(int port)
 	struct pci_dev *rc_dev;
 	struct pci_bus *bus;
 
-	pdev = xring_pcie_find_pdev_by_port(port);
+	pdev = xring_pcie_get_bound_pdev_by_port(port);
 	if (!pdev) {
 		pr_err("xring-pcie: %s:pcie platform %d device not found!\n", __func__, port);
 		return -ENODEV;
@@ -2648,12 +2731,14 @@ int xring_pcie_disable_data_trans(int port)
 	xring_pcie = platform_get_drvdata(pdev);
 	if (!xring_pcie) {
 		dev_err(&pdev->dev, "PCIe port not found!\n");
+		put_device(&pdev->dev);
 		return -ENODEV;
 	}
 
 	if (!xring_pcie_link_up(xring_pcie->pci)) {
 		dev_info(xring_pcie->pci->dev,
 			"Already disable data trans, link is down.\n");
+		put_device(&pdev->dev);
 		return 0;
 	}
 
@@ -2674,6 +2759,7 @@ int xring_pcie_disable_data_trans(int port)
 	dev_info(xring_pcie->pci->dev,
 			"PCIe port %d reset.\n", port);
 
+	put_device(&pdev->dev);
 	return 0;
 }
 EXPORT_SYMBOL(xring_pcie_disable_data_trans);

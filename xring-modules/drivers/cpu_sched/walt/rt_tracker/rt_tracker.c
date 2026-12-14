@@ -40,7 +40,7 @@ static inline struct related_thread_tracker *get_rt_tracker(void)
 
 static inline void set_rt_tracker(struct related_thread_tracker *tracker)
 {
-	if (tracker == NULL)
+	if (tracker == NULL && g_rt_tracker_ptr != NULL)
 		trace_stop_rt_tracker(g_rt_tracker_ptr->task);
 
 	g_rt_tracker_ptr = tracker;

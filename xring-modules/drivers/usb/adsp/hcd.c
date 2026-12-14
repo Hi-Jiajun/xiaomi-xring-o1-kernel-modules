@@ -6,13 +6,14 @@
  */
 
 #include "core.h"
+#include <linux/build_bug.h>
 #include "hcd.h"
 #include "ipc.h"
 #include "trace.h"
 #include "xhci-helper.h"
 #include "xr-usb-adsp.h"
 
-#include <asm/unaligned.h>
+#include <linux/unaligned.h>
 #include <host/xhci.h>
 #include <linux/atomic/atomic-instrumented.h>
 #include <linux/compiler.h>
@@ -61,7 +62,7 @@ static int adsp_hcd_queue_hc_request(struct xr_usb_adsp_hcd *adsp_hcd,
 	if (xr_usb_adsp_hcd_get_state(adsp_hcd) != USB_ADSP_HCD_STATE_ADSP)
 		return 0;
 
-	if (!queue_work(system_percpu_wq, &adsp_hcd->hc_work))
+	if (!queue_work(system_wq, &adsp_hcd->hc_work))
 		pr_warn("work already on a queue\n");
 
 	return 0;
@@ -147,7 +148,7 @@ static void adsp_xhci_unmap_urb_for_dma(struct usb_hcd *hcd, struct urb *urb)
 static int usb_adsp_handle_req_feature(struct usb_hcd *hcd, struct urb *urb,
 				       struct usb_ctrlrequest *setup)
 {
-	if (setup->wValue != USB_DEVICE_REMOTE_WAKEUP)
+	if (le16_to_cpu(setup->wValue) != USB_DEVICE_REMOTE_WAKEUP)
 		return 1;
 
 	usb_hcd_unlink_urb_from_ep(hcd, urb);
@@ -159,15 +160,125 @@ static int usb_adsp_handle_req_feature(struct usb_hcd *hcd, struct urb *urb,
 static int usb_adsp_handle_get_status(struct usb_hcd *hcd, struct urb *urb,
 				      struct usb_ctrlrequest *setup)
 {
-	if (setup->wValue != USB_STATUS_TYPE_STANDARD)
+	if (le16_to_cpu(setup->wValue) != USB_STATUS_TYPE_STANDARD)
 		return 1;
 
 	if (!(setup->bRequestType & USB_DIR_IN) ||
-	    setup->wLength != sizeof(u16))
+	    le16_to_cpu(setup->wLength) != sizeof(u16) ||
+	    !urb->transfer_buffer ||
+	    urb->transfer_buffer_length < sizeof(u16)) {
+		urb->actual_length = 0;
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+		usb_hcd_giveback_urb(hcd, urb, -EINVAL);
 		return -EINVAL;
+	}
 
 	put_unaligned_le16(0, urb->transfer_buffer);
 	urb->actual_length = sizeof(u16);
+	usb_hcd_unlink_urb_from_ep(hcd, urb);
+	usb_hcd_giveback_urb(hcd, urb, 0);
+
+	return 0;
+}
+
+static u32 usb_adsp_get_string(struct xr_usb_adsp_hcd *adsp_hcd,
+			       struct urb *urb,
+			       const struct usb_ctrlrequest *setup)
+{
+	struct xring_usb_adsp *usb_adsp = adsp_hcd ? adsp_hcd->usb_adsp : NULL;
+	struct usb_device *audio_udev;
+	u8 *buf = urb->transfer_buffer;
+	u16 wvalue = le16_to_cpu(setup->wValue);
+	u16 wlength = le16_to_cpu(setup->wLength);
+	u8 str_id = wvalue & 0xff;
+	u32 max_len = min_t(u32, urb->transfer_buffer_length, wlength);
+	const char *src = NULL;
+	size_t slen;
+	u32 desc_len;
+	u32 out_len;
+	u32 i;
+
+	if (!usb_adsp) {
+		pr_err("invalid adsp device\n");
+		return 0;
+	}
+
+	audio_udev = usb_adsp->audio_udev;
+	if (!audio_udev) {
+		pr_err("invalid audio_udev\n");
+		return 0;
+	}
+
+	if (!buf) {
+		pr_err("invalid urb data\n");
+		return 0;
+	}
+
+	if (str_id == 0) {
+		u8 lang_desc[4] = { 4, USB_DT_STRING, 0x09, 0x04 };
+
+		if (audio_udev->have_langid) {
+			lang_desc[2] = audio_udev->string_langid & 0xff;
+			lang_desc[3] = (audio_udev->string_langid >> 8) & 0xff;
+			pr_info("langids: 0x%x, 0x%x, size:%u\n",
+				lang_desc[2], lang_desc[3], max_len);
+		}
+		out_len = min_t(u32, max_len, sizeof(lang_desc));
+		if (out_len)
+			memcpy(buf, lang_desc, out_len);
+		return out_len;
+	}
+
+	if (audio_udev->descriptor.iSerialNumber == str_id)
+		src = audio_udev->serial;
+	else if (audio_udev->descriptor.iProduct == str_id)
+		src = audio_udev->product;
+	else if (audio_udev->descriptor.iManufacturer == str_id)
+		src = audio_udev->manufacturer;
+	else {
+		pr_err("get string not valid id:%u\n", str_id);
+		return 0;
+	}
+
+	if (!src) {
+		pr_err("get invalid string\n");
+		return 0;
+	}
+
+	pr_info("get string:%s, id:%u\n", src, str_id);
+	slen = strlen(src);
+	desc_len = (u32)min_t(size_t, slen * 2 + 2, 254U);
+	out_len = min_t(u32, desc_len, max_len);
+	if (out_len >= 1)
+		buf[0] = (u8)desc_len;
+	if (out_len >= 2)
+		buf[1] = USB_DT_STRING;
+	for (i = 0; i < slen && (2U + i * 2U) < out_len; i++) {
+		buf[2U + i * 2U] = (u8)src[i];
+		if ((2U + i * 2U + 1U) < out_len)
+			buf[2U + i * 2U + 1U] = 0;
+	}
+
+	return out_len;
+}
+
+static int usb_adsp_handle_get_string(struct xr_usb_adsp_hcd *adsp_hcd,
+				      struct usb_hcd *hcd, struct urb *urb,
+				      struct usb_ctrlrequest *setup)
+{
+	u16 wvalue = le16_to_cpu(setup->wValue);
+
+	if ((wvalue >> 8) != USB_DT_STRING)
+		return 1;
+
+	if (!(setup->bRequestType & USB_DIR_IN)) {
+		urb->actual_length = 0;
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+		usb_hcd_giveback_urb(hcd, urb, -EINVAL);
+		return -EINVAL;
+	}
+
+	urb->actual_length = usb_adsp_get_string(adsp_hcd, urb, setup);
 	usb_hcd_unlink_urb_from_ep(hcd, urb);
 	usb_hcd_giveback_urb(hcd, urb, 0);
 
@@ -184,8 +295,15 @@ static int usb_adsp_handle_intf_req(struct xr_usb_adsp_hcd *adsp_hcd,
 	if (!usb_adsp->suspended && !usb_adsp->suspending)
 		return 1;
 
-	len = min_t(u32, urb->transfer_buffer_length, setup->wLength);
-	if (setup->bRequestType & USB_DIR_IN)
+	len = min_t(u32, urb->transfer_buffer_length,
+		    le16_to_cpu(setup->wLength));
+	if (len && !urb->transfer_buffer) {
+		urb->actual_length = 0;
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+		usb_hcd_giveback_urb(hcd, urb, -EINVAL);
+		return -EINVAL;
+	}
+	if ((setup->bRequestType & USB_DIR_IN) && len)
 		memset(urb->transfer_buffer, 0, len);
 
 	urb->actual_length = len;
@@ -199,15 +317,27 @@ static int usb_adsp_handle_local_control(struct xr_usb_adsp_hcd *adsp_hcd,
 					 struct usb_hcd *hcd, struct urb *urb)
 {
 	int ret = 1;
-	struct usb_ctrlrequest *setup =
-		(struct usb_ctrlrequest *)urb->setup_packet;
+	struct usb_ctrlrequest *setup;
+
+	if (!urb->ep)
+		return 1;
 
 	if (!usb_endpoint_xfer_control(&urb->ep->desc))
 		return 1;
 
+	if (!urb->setup_packet) {
+		urb->actual_length = 0;
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+		usb_hcd_giveback_urb(hcd, urb, -EINVAL);
+		return -EINVAL;
+	}
+
+	setup = (struct usb_ctrlrequest *)urb->setup_packet;
+
 	pr_info("control type%02x req%02x v%04x i%04x l%u\n",
-		setup->bRequestType, setup->bRequest, setup->wValue,
-		setup->wIndex, setup->wLength);
+		setup->bRequestType, setup->bRequest,
+		le16_to_cpu(setup->wValue), le16_to_cpu(setup->wIndex),
+		le16_to_cpu(setup->wLength));
 
 	switch (setup->bRequestType & USB_RECIP_MASK) {
 	case USB_RECIP_DEVICE:
@@ -218,6 +348,9 @@ static int usb_adsp_handle_local_control(struct xr_usb_adsp_hcd *adsp_hcd,
 			break;
 		case USB_REQ_GET_STATUS:
 			ret = usb_adsp_handle_get_status(hcd, urb, setup);
+			break;
+		case USB_REQ_GET_DESCRIPTOR:
+			ret = usb_adsp_handle_get_string(adsp_hcd, hcd, urb, setup);
 			break;
 		default:
 			break;
@@ -273,7 +406,11 @@ static int adsp_hcd_defer_urb_enqueue(struct xr_usb_adsp_hcd *adsp_hcd,
 	req.id = USB_ADSP_HC_REQ_SUBMIT_URB;
 	req.urb_data.urb = urb;
 
-	return adsp_hcd_queue_hc_request(adsp_hcd, &req);
+	ret = adsp_hcd_queue_hc_request(adsp_hcd, &req);
+	if (ret)
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+
+	return ret;
 }
 
 static int adsp_xhci_urb_enqueue(struct usb_hcd *hcd, struct urb *urb,
@@ -1366,6 +1503,10 @@ int xr_usb_adsp_hcd_port_change(struct xr_usb_adsp_hcd *adsp_hcd, u32 portsc)
 	return disconnect;
 }
 
+static_assert(sizeof(union xr_usbdp_event) == 4);
+static_assert(offsetof(struct xr_usb_adsp_ops, context) == 0x28);
+static_assert(sizeof(struct xr_usb_adsp_ops) == 0x30);
+
 void xr_usb_adsp_hcd_died(struct xr_usb_adsp_hcd *adsp_hcd)
 {
 	pr_err("do hc died\n");
@@ -1400,8 +1541,17 @@ void xr_usb_adsp_hcd_stop(struct xr_usb_adsp_hcd *adsp_hcd)
 		list_del_init(&adsp_urb->list);
 		spin_unlock(&adsp_hcd->urb_lock);
 
-		usb_hcd_unlink_urb_from_ep(adsp_hcd->hcd, adsp_urb->urb);
-		usb_hcd_giveback_urb(adsp_hcd->hcd, adsp_urb->urb, -ESHUTDOWN);
+		if (adsp_urb->urb) {
+			usb_hcd_unlink_urb_from_ep(adsp_hcd->hcd,
+						   adsp_urb->urb);
+			usb_hcd_giveback_urb(adsp_hcd->hcd, adsp_urb->urb,
+					     -ESHUTDOWN);
+		}
+		if (adsp_urb->ep_type != USB_ENDPOINT_XFER_INT &&
+		    adsp_hcd->usb_adsp && adsp_hcd->usb_adsp->dev) {
+			pm_runtime_mark_last_busy(adsp_hcd->usb_adsp->dev);
+			pm_runtime_put_autosuspend(adsp_hcd->usb_adsp->dev);
+		}
 		xr_usb_adsp_put_shared_buf(adsp_hcd->usb_adsp,
 					   adsp_urb->shared_buf);
 		kfree(adsp_urb);
@@ -1420,6 +1570,11 @@ void xr_usb_adsp_hcd_stop(struct xr_usb_adsp_hcd *adsp_hcd)
 						   adsp_urb->urb);
 			usb_hcd_giveback_urb(adsp_hcd->hcd, adsp_urb->urb,
 					     -ESHUTDOWN);
+		}
+		if (adsp_urb->ep_type != USB_ENDPOINT_XFER_INT &&
+		    adsp_hcd->usb_adsp && adsp_hcd->usb_adsp->dev) {
+			pm_runtime_mark_last_busy(adsp_hcd->usb_adsp->dev);
+			pm_runtime_put_autosuspend(adsp_hcd->usb_adsp->dev);
 		}
 		xr_usb_adsp_put_shared_buf(adsp_hcd->usb_adsp,
 					   adsp_urb->shared_buf);
@@ -1575,7 +1730,9 @@ void xr_usb_adsp_hcd_destroy(struct device *dev,
 {
 	flush_work(&adsp_hcd->hc_work);
 	if (adsp_hcd->hcd) {
-		xr_usb_adsp_hcd_remove(adsp_hcd, adsp_hcd->hcd->shared_hcd);
+		if (adsp_hcd->hcd->shared_hcd)
+			xr_usb_adsp_hcd_remove(adsp_hcd,
+					       adsp_hcd->hcd->shared_hcd);
 		xr_usb_adsp_hcd_remove(adsp_hcd, adsp_hcd->hcd);
 	}
 	devm_kfree(dev, adsp_hcd);

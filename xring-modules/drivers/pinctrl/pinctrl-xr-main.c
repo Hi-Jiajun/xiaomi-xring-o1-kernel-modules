@@ -1072,8 +1072,9 @@ static void xr_gpio_irq_enable(struct irq_data *d)
 		pr_err("get dw_gc handle fail\n");
 		return;
 	}
-	if (xr_gpio_doze_flag && dw_gc->doze_function)
-		sys_state_doz2nor_vote(VOTER_DOZAP_PERI_GPIO);
+	/* OS4 pinctrl_618 removed sys_state_doz2nor_vote here so pinctrl-xr
+	 * does not depend on xr_doze (which loads after pinctrl-xr in Stage-1).
+	 */
 
 	xr_gpio_irq_unmask(d);
 
@@ -1247,7 +1248,6 @@ static void xr_gpio_irq_handler(struct irq_desc *desc)
 	irq_hw_number_t hwirq = 0;
 	int handled = 0;
 	u32 ext_mask_val;
-	u32 ext_mask_val_hi;
 
 	chained_irq_enter(chip, desc);
 
@@ -1261,16 +1261,14 @@ static void xr_gpio_irq_handler(struct irq_desc *desc)
 	 *	GPIO32 ~ 47, gpio_ext_mask_reg_3
 	 *	...
 	 */
-	ext_mask_val = readl(dw_gc->extmask_reg) & 0xFFFF;
-	ext_mask_val_hi = readl(dw_gc->extmask_reg + sizeof(u32)) & 0xFFFF;
+	ext_mask_val = (readl(dw_gc->extmask_reg) & 0xFFFFU) |
+		       ((readl(dw_gc->extmask_reg + sizeof(u32)) & 0xFFFFU) << BITMASK_DATABITS);
+	irq_status &= ~(unsigned long)ext_mask_val;
 
 	for_each_set_bit(hwirq, &irq_status, DWAPB_MAX_GPIOS) {
-		if (hwirq >= BITMASK_DATABITS)
-			ext_mask_val = ext_mask_val_hi;
+		int gpio_irq = irq_find_mapping(gc->irq.domain, hwirq);
 
-		if (!(BIT(hwirq) & ext_mask_val)) {
-			int gpio_irq = irq_find_mapping(gc->irq.domain, hwirq);
-
+		if (gpio_irq) {
 			generic_handle_irq(gpio_irq);
 			handled++;
 		}

@@ -12,6 +12,8 @@
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/kfifo.h>
+#include <linux/kprobes.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
@@ -65,6 +67,11 @@ enum xr_usb_lpstate {
 	LP_P4PG,
 };
 
+struct xr_usb_vote_ops {
+	int (*vote)(struct xring_usb *xr_usb, enum xr_usbdp_voter voter);
+	int (*unvote)(struct xring_usb *xr_usb, enum xr_usbdp_voter voter);
+};
+
 struct xring_usb {
 	struct device *dev;
 	struct clk_bulk_data *clks;
@@ -74,6 +81,7 @@ struct xring_usb {
 	struct reset_control *controller_reset;
 	struct xr_usb_hsphy *usb2_phy;
 	struct xr_usb_combophy *usb3_phy;
+	struct xr_usb_combophy *dp_phy;
 	unsigned int usbtrdtim;
 	struct usb_redriver *redriver;
 	struct extcon_dev *dwc3_edev;
@@ -82,6 +90,7 @@ struct xring_usb {
 
 	/* properties */
 	unsigned int is_fpga : 1;
+	unsigned int is_usb2_only : 1;
 	unsigned int use_role_switch : 1;
 	unsigned int u2phy_d_eye_set : 1;
 	unsigned int u2phy_h_eye_set : 1;
@@ -90,6 +99,8 @@ struct xring_usb {
 	unsigned int is_standby : 1;
 	unsigned int support_usb_adsp : 1;
 	unsigned int has_usb_redriver : 1;
+	unsigned int host_force_gen1 : 1;
+	unsigned int en_u1u2_at_5g : 1;
 	unsigned int device_u2eye[HSPHY_EYE_PARAM_MAX];
 	unsigned int host_u2eye[HSPHY_EYE_PARAM_MAX];
 	unsigned int device_u3eye[COMBOPHY_EYE_PARAM_MAX];
@@ -101,6 +112,12 @@ struct xring_usb {
 	unsigned int restore : 1;
 	unsigned int changing_ops : 1;
 	unsigned int dev_link_connect: 1;
+
+#ifdef CONFIG_KPROBES
+	struct kprobe u1u2_kp;
+	bool kprobe_registered;
+#endif
+	const struct xr_usb_vote_ops *vote_ops;
 
 	/* dp operation */
 	const struct xr_dp_ops *dp_ops;
@@ -117,6 +134,7 @@ struct xring_usb {
 	const struct usb_gadget_ops *dwc3_ops;
 	struct gadget_info *gi;
 
+	struct mutex combophy_mutex;
 	const struct xr_usb_adsp_ops *usb_adsp_ops;
 
 	enum xr_usb_state usb_state;

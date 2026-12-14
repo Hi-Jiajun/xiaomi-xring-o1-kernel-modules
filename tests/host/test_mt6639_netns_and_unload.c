@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Host C11 ASan+UBSan+LSan+TSan unit & concurrency test suite for MT6639 R2:
  *   - Scenarios 1..6: Cross-NetNS veth("wlan0") & netdev_ops ownership isolation,

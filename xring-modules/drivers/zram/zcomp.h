@@ -13,21 +13,28 @@
 #define ZCOMP_MULTI_PAGES_SIZE	(PAGE_SIZE * ZCOMP_MULTI_PAGES_NR)
 #endif
 
+struct zcomp_backend;
+
 struct zcomp_strm {
-	/* The members ->buffer and ->tfm are protected by ->lock. */
+	/* The members ->buffer and ->ctx are protected by ->lock. */
 	local_lock_t lock;
 	/* compression/decompression buffer */
 	void *buffer;
-	struct crypto_comp *tfm;
+	unsigned int buf_size;
+	const struct zcomp_backend *backend;
+	void *ctx;
 };
 
 /* dynamic per-device compression frontend */
 struct zcomp {
 	struct zcomp_strm __percpu *stream;
+	const struct zcomp_backend *backend;
 	const char *name;
 	struct hlist_node node;
 };
 
+int zcomp_cpuhp_init(void);
+void zcomp_cpuhp_exit(void);
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node);
 int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node);
 ssize_t zcomp_available_show(const char *comp, char *buf);

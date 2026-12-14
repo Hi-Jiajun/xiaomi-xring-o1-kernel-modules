@@ -318,7 +318,43 @@ static int xring_dt_parse_ip_atf(struct xring_regulator_ip *sreg,
 		return ret;
 	}
 
+	sreg->smc_mode = XR_REGL_SMC_MODE_ATF;
 	return ret;
+}
+
+static int xring_dt_parse_ip_xsp(struct xring_regulator_ip *sreg,
+	struct platform_device *pdev)
+{
+	int ret;
+
+	ret = xring_dt_parse_ip_atf(sreg, pdev);
+	if (!ret)
+		sreg->smc_mode = XR_REGL_SMC_MODE_XSP;
+	return ret;
+}
+
+static int ip_regl_smc_call(struct regulator_dev *rdev, unsigned long fid, int mode)
+{
+	struct arm_smccc_res res = { .a0 = 0xff };
+	int ret;
+
+	if (mode == XR_REGL_SMC_MODE_XSP) {
+		ret = xr_regulator_ffa_direct_message(&rdev->dev, fid,
+				rdev->desc->id, 0, NULL);
+		if (ret)
+			dev_err(&rdev->dev, "xsp ffa call failed ret=%d\n", ret);
+		return ret;
+	}
+	if (mode == XR_REGL_SMC_MODE_ATF) {
+		arm_smccc_smc(fid, rdev->desc->id, 0, 0, 0, 0, 0, 0, &res);
+		if (res.a0) {
+			dev_err(&rdev->dev, "atf smc call failed a0=%lu\n", res.a0);
+			return -EIO;
+		}
+		return 0;
+	}
+	dev_err(&rdev->dev, "invalid smc_mode=%d\n", mode);
+	return -EINVAL;
 }
 
 static int xring_dt_parse_ip_gpc(struct xring_regulator_ip *sreg,
@@ -378,7 +414,7 @@ static int xring_ip_regulator_is_enabled(struct regulator_dev *rdev)
 static inline void xring_ip_regulator_dfx(struct xring_regulator_ip *sreg, bool is_enable)
 {
 	if (!sreg || (sreg->regulator_id >= RELULATOR_MAX_COUNT)) {
-		pr_debug("%s power dfx failed\n", sreg->name);
+		pr_debug("%s power dfx failed\n", sreg ? sreg->name : "<null>");
 		return;
 	}
 
@@ -508,7 +544,7 @@ static int xring_ip_to_lpcore_enable(struct regulator_dev *rdev)
 {
 	struct xring_regulator_ip *sreg = NULL;
 	int ret = 0;
-	uint32_t value[4] = {0xff, 0xff, 0xff, 0xff};
+	uint32_t value[4] = {0xff, 0xff, 0xff, 0};
 
 	if (!rdev)
 		return -ENODEV;
@@ -529,14 +565,24 @@ static int xring_ip_to_lpcore_enable(struct regulator_dev *rdev)
 	blocking_notifier_call_chain(&rdev->notifier,
 			REGULATOR_EVENT_PRE_ENABLE, NULL);
 
-	value[0] = rdev->desc->id;
-	value[1] = MEDIA_POWER_ON;
-	ret = vote_mng_msg_send(sreg->vote_cfg.vote_mng, value, ARRAY_SIZE(value),
-			VOTE_MNG_MSG_SYNC);
-	if ((ret) || (value[2])) {
-		dev_err(&rdev->dev, "%s power on failed (ret=%d,value[2]=%d)!\n",
-			rdev->desc->name, ret, value[2]);
-		return -EAGAIN;
+	if (sreg->vote_cfg.mode == VOTE_MODE3) {
+		ret = vote_mng_vote_onoff(sreg->vote_cfg.vote_mng, sreg->vote_cfg.ch,
+				VOTE_MNG_ON);
+		if (ret) {
+			dev_err(&rdev->dev, "%s,%d, %s power on failed ret=%d\n",
+				__func__, __LINE__, rdev->desc->name, ret);
+			return ret;
+		}
+	} else {
+		value[0] = rdev->desc->id;
+		value[1] = MEDIA_POWER_ON;
+		ret = vote_mng_msg_send(sreg->vote_cfg.vote_mng, value, ARRAY_SIZE(value),
+				VOTE_MNG_MSG_SYNC);
+		if ((ret) || (value[2])) {
+			dev_err(&rdev->dev, "%s power on failed (ret=%d,value[2]=%d)!\n",
+				rdev->desc->name, ret, value[2]);
+			return -EAGAIN;
+		}
 	}
 	sreg->regulator_enalbe_flag = 1;
 
@@ -555,7 +601,8 @@ static int xring_ip_to_lpcore_disable(struct regulator_dev *rdev)
 {
 	struct xring_regulator_ip *sreg = NULL;
 	int ret = 0;
-	uint32_t value[4] = {0xff, 0xff, 0xff, 0xff};
+	int off_sync;
+	uint32_t value[4] = {0xff, 0xff, 0xff, 0};
 
 	if (!rdev)
 		return -ENODEV;
@@ -572,14 +619,25 @@ static int xring_ip_to_lpcore_disable(struct regulator_dev *rdev)
 		return -ENODEV;
 	}
 
-	value[0] = rdev->desc->id;
-	value[1] = MEDIA_POWER_OFF;
-	ret = vote_mng_msg_send(sreg->vote_cfg.vote_mng, value, ARRAY_SIZE(value),
-		VOTE_MNG_MSG_ASYNC);
-	if (ret) {
-		dev_err(&rdev->dev, "%s power off failed (ret=%d,value[2]=%d)!\n",
-			rdev->desc->name, ret, value[2]);
-		return ret;
+	if (sreg->vote_cfg.mode == VOTE_MODE3) {
+		off_sync = sreg->vote_cfg.off_sync ? VOTE_MNG_OFF_SYNC : VOTE_MNG_OFF;
+		ret = vote_mng_vote_onoff(sreg->vote_cfg.vote_mng, sreg->vote_cfg.ch,
+				off_sync);
+		if (ret) {
+			dev_err(&rdev->dev, "%s,%d, %s power off failed ret=%d\n",
+				__func__, __LINE__, rdev->desc->name, ret);
+			return ret;
+		}
+	} else {
+		value[0] = rdev->desc->id;
+		value[1] = MEDIA_POWER_OFF;
+		ret = vote_mng_msg_send(sreg->vote_cfg.vote_mng, value, ARRAY_SIZE(value),
+			VOTE_MNG_MSG_ASYNC);
+		if (ret) {
+			dev_err(&rdev->dev, "%s power off failed (ret=%d,value[2]=%d)!\n",
+				rdev->desc->name, ret, value[2]);
+			return ret;
+		}
 	}
 	sreg->regulator_enalbe_flag = 0;
 
@@ -613,8 +671,7 @@ static int xring_ip_to_atf_enable(struct regulator_dev *rdev)
 
 	rnh.head = rdev->notifier.head;
 	raw_notifier_call_chain(&rnh, REGULATOR_EVENT_PRE_HW_ENABLE, NULL);
-	ret = xr_regulator_ffa_direct_message(&rdev->dev, FID_BL31_IP_REGULATOR_ON,
-			rdev->desc->id, 0, NULL);
+	ret = ip_regl_smc_call(rdev, FID_BL31_IP_REGULATOR_ON, sreg->smc_mode);
 	if (ret) {
 		spin_unlock_irqrestore(&sreg->lock, flags);
 		return -EAGAIN;
@@ -652,8 +709,7 @@ static int xring_ip_to_atf_disable(struct regulator_dev *rdev)
 	if (sreg->clk_cnt > 0)
 		regulator_clock_disable(&rdev->dev, sreg);
 
-	ret = xr_regulator_ffa_direct_message(&rdev->dev, FID_BL31_IP_REGULATOR_OFF,
-			rdev->desc->id, 0, NULL);
+	ret = ip_regl_smc_call(rdev, FID_BL31_IP_REGULATOR_OFF, sreg->smc_mode);
 	if (ret)
 		return -EAGAIN;
 
@@ -856,6 +912,15 @@ static const struct xring_regulator_ip xring_regulator_ip_atf = {
 	.dt_parse = xring_dt_parse_ip_atf,
 };
 
+static const struct xring_regulator_ip xring_regulator_ip_xsp = {
+	.rdesc = {
+		.ops = &xring_ip_atf_rops,
+		.type = REGULATOR_VOLTAGE,
+		.owner = THIS_MODULE,
+	},
+	.dt_parse = xring_dt_parse_ip_xsp,
+};
+
 static const struct xring_regulator_ip xring_regulator_ip_gpc = {
 	.rdesc = {
 		.ops = &xring_ip_gpc_rops,
@@ -877,6 +942,10 @@ static const struct of_device_id xring_of_match_tbl[] = {
 	{
 		.compatible = "xring,regulator_atf",
 		.data = &xring_regulator_ip_atf,
+	},
+	{
+		.compatible = "xring,regulator_xsp",
+		.data = &xring_regulator_ip_xsp,
 	},
 	{
 		.compatible = "xring,regulator_gpc",
@@ -1029,6 +1098,8 @@ static int xring_regulator_probe(struct platform_device *pdev)
 		goto xring_ip_probe_end;
 	}
 
+	spin_lock_init(&sreg->lock);
+
 	sreg->name = initdata->constraints.name;
 	rdesc = &sreg->rdesc;
 	rdesc->name = sreg->name;
@@ -1054,18 +1125,18 @@ static int xring_regulator_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, rdev);
 
-	spin_lock_init(&sreg->lock);
-
 	dev_dbg(dev, "xirng_ip_regulator probe end\n");
 
 	return 0;
 
 xring_ip_probe_end:
-	if (sreg->hwlock) {
-		hwspin_lock_free(sreg->hwlock);
-		sreg->hwlock = NULL;
+	if (sreg) {
+		if (sreg->hwlock) {
+			hwspin_lock_free(sreg->hwlock);
+			sreg->hwlock = NULL;
+		}
+		kfree(sreg);
 	}
-	kfree(sreg);
 	return ret;
 }
 

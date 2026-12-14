@@ -125,9 +125,18 @@ static void record_direct_reclaim(void *data, unsigned int order)
 	record_direct_reclaim_cnt++;
 }
 
-static void record_slowpath(void *data, gfp_t gfp_mask,
-	unsigned int order, unsigned long alloc_start)
+static void record_slowpath(void *data, gfp_t *gfp_mask,
+	unsigned int order, unsigned long alloc_start,
+	u64 stime, unsigned long did_some_progress,
+	unsigned long pages_reclaimed, int retry_loop_count)
 {
+	(void)data;
+	(void)gfp_mask;
+	(void)order;
+	(void)stime;
+	(void)did_some_progress;
+	(void)pages_reclaimed;
+	(void)retry_loop_count;
 	record_slowpath_cost_jiffies += (jiffies - alloc_start);
 }
 
@@ -135,7 +144,7 @@ static void mm_unregister_hooks(void)
 {
 	XRING_VH_UNREGISTER_DBG(android_vh_vmscan_kswapd_done,
 		record_kswapd_done, NULL);
-	XRING_VH_UNREGISTER_DBG(android_vh_alloc_pages_slowpath,
+	XRING_VH_UNREGISTER_DBG(android_vh_alloc_pages_slowpath_end,
 		record_slowpath, NULL);
 	XRING_VH_UNREGISTER_DBG(android_vh_mm_direct_reclaim_enter,
 		record_direct_reclaim, NULL);
@@ -150,7 +159,7 @@ static int mm_register_hooks(void)
 	if (ret)
 		goto err;
 
-	ret = XRING_VH_REGISTER_DBG(android_vh_alloc_pages_slowpath,
+	ret = XRING_VH_REGISTER_DBG(android_vh_alloc_pages_slowpath_end,
 			record_slowpath, NULL);
 	if (ret)
 		goto err;
@@ -198,7 +207,7 @@ static void do_report(struct work_struct *work)
 	record_slowpath_cost_jiffies = 0;
 }
 
-void timer_callback(struct timer_list *t)
+static void timer_callback(struct timer_list *t)
 {
 	if (config_level == 2)
 		mod_timer(&report_timer, jiffies + REPORT_PER_MIN);

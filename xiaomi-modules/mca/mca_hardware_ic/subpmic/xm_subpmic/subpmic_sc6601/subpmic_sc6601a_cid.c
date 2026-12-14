@@ -24,6 +24,7 @@
 #include <linux/irqdomain.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -58,7 +59,10 @@ struct subpmic_cid_device {
 	bool pd_ready;
 	// pd contrl
 	struct tcpc_device *tcpc;
+	spinlock_t cid_lock;
 	bool cid_en;
+	bool cid_valid;
+	int cid_last_err;
 	struct notifier_block cc_toggle_nb;
 	bool otg_switch_en;
 	bool otg_device_present;
@@ -68,15 +72,54 @@ struct subpmic_cid_device {
 
 #define SUBPMIC_CID_FLAG            BIT(7)
 
-static bool sc6601_get_cid_status(bool *status, void *data)
+static int sc6601_get_cid_status_strict(bool *status, void *data)
 {
 	struct subpmic_cid_device *sc = (struct subpmic_cid_device *)data;
+	unsigned long flags;
+	bool valid;
+	bool cid_en;
+	int last_err;
 
 	if (!sc || !status)
-		return false;
-	*status = sc->cid_en;
-	return sc->cid_en;
+		return -EINVAL;
+
+	spin_lock_irqsave(&sc->cid_lock, flags);
+	valid = sc->cid_valid;
+	cid_en = sc->cid_en;
+	last_err = sc->cid_last_err;
+	spin_unlock_irqrestore(&sc->cid_lock, flags);
+
+	if (!valid) {
+		if (!atomic_read(&sc->removing) && READ_ONCE(sc->pd_ready))
+			mca_queue_work(&sc->cid_work);
+		return last_err < 0 ? last_err : -ENODATA;
+	}
+
+	*status = cid_en;
+	return 0;
 }
+
+static bool sc6601_get_cid_status(bool *status, void *data)
+{
+	bool cid_en = false;
+	int ret;
+
+	if (!status)
+		return false;
+
+	ret = sc6601_get_cid_status_strict(&cid_en, data);
+	if (ret < 0) {
+		*status = true;
+		return true;
+	}
+
+	*status = cid_en;
+	return cid_en;
+}
+
+static const struct platform_class_buckchg_sc6601a_cid_strict_ops sc6601a_cid_strict_ops = {
+	.get_cid_status_strict = sc6601_get_cid_status_strict,
+};
 
 static struct platform_class_buckchg_sc6601a_cid_ops sc6601a_cid_ops = {
 	.get_cid_status = sc6601_get_cid_status,
@@ -86,11 +129,13 @@ static void cid_detect_workfunc(struct work_struct *work)
 {
 	struct subpmic_cid_device *sc = container_of(work,
 			struct subpmic_cid_device, cid_work);
+	unsigned long flags;
 	int ret = 0;
 	u8 state = 0;
 	int typec_role = 0;
+	bool cid_en_val;
 	// must get tcpc device
-	while (!sc->pd_ready) {
+	while (!READ_ONCE(sc->pd_ready)) {
 		if (atomic_read(&sc->removing))
 			return;
 		sc->tcpc = tcpc_dev_get_by_name(TYPEC_PORT_NAME);
@@ -110,14 +155,20 @@ static void cid_detect_workfunc(struct work_struct *work)
 
 	do {
 		ret = regmap_bulk_read(sc->rmap, SUBPMIC_REG_HK_GEN_STATE, &state, 1);
-		mca_log_info("%s:cid state = 0x%x\n", __func__, state);
 		if (ret) {
-			mca_log_err("%s:failed to read irq state\n", __func__);
+			int err = ret < 0 ? ret : -EIO;
+
+			mca_log_err("%s:failed to read irq state: %d\n", __func__, ret);
+			spin_lock_irqsave(&sc->cid_lock, flags);
+			sc->cid_valid = false;
+			sc->cid_last_err = err;
+			spin_unlock_irqrestore(&sc->cid_lock, flags);
 			return;
 		}
+		mca_log_info("%s:cid state = 0x%x\n", __func__, state);
 		if (state & SUBPMIC_CID_FLAG) {
 			mca_log_info("%s:cid detect plug-in\n", __func__);
-			if (sc->pd_ready) {
+			if (READ_ONCE(sc->pd_ready)) {
 				if (sc->cid_force_src)
 					tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_DRP, true);
 				else
@@ -125,31 +176,35 @@ static void cid_detect_workfunc(struct work_struct *work)
 			} else {
 				tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_TRY_SNK, false);
 			}
-			sc->cid_en = true;
+			cid_en_val = true;
 		} else {
 			mca_log_info("%s:cid detect plug-out\n", __func__);
 			tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_SNK, true);
-			sc->cid_en = false;
+			cid_en_val = false;
 		}
 		atomic_dec_if_positive(&sc->cid_pending);
 
-		sc->pd_ready = true;
+		WRITE_ONCE(sc->pd_ready, true);
 
-		if (!sc->cid_en) {
-		    mca_log_info("sc->otg_switch_en = %d\n", sc->otg_switch_en);
-    		if (0 == sc->otg_switch_en) { // otg switch close
-    			tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_SNK, true);
-    		} else if (1 == sc->otg_switch_en) { // otg switch open
-    			tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_TRY_SNK, true);
-    		}
+		if (!cid_en_val) {
+			mca_log_info("sc->otg_switch_en = %d\n", sc->otg_switch_en);
+			if (0 == sc->otg_switch_en) { // otg switch close
+				tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_SNK, true);
+			} else if (1 == sc->otg_switch_en) { // otg switch open
+				tcpm_typec_change_role_postpone(sc->tcpc, TYPEC_ROLE_TRY_SNK, true);
+			}
 
-    		mca_log_info("sc->otg_device_present = %d\n", sc->otg_device_present);
-            if (1 == sc->otg_device_present) { // otg device in
-                sc->cid_en = true;
-    		}/* else if (0 == sc->otg_device_present) { // otg device out
-    			sc->cid_en = false;
-    		}*/
-    	}
+			mca_log_info("sc->otg_device_present = %d\n", sc->otg_device_present);
+			if (1 == sc->otg_device_present) { // otg device in
+				cid_en_val = true;
+			}
+		}
+
+		spin_lock_irqsave(&sc->cid_lock, flags);
+		sc->cid_en = cid_en_val;
+		sc->cid_valid = true;
+		sc->cid_last_err = 0;
+		spin_unlock_irqrestore(&sc->cid_lock, flags);
 	} while(atomic_read(&sc->cid_pending));
 }
 
@@ -217,10 +272,15 @@ static int subpmic_cid_probe(struct platform_device *pdev)
 		sc->cid_force_src = 0;
 	}
 
+	spin_lock_init(&sc->cid_lock);
+	sc->cid_en = false;
+	sc->cid_valid = false;
+	sc->cid_last_err = -ENODATA;
+
 	INIT_WORK(&sc->cid_work, cid_detect_workfunc);
 	atomic_set(&sc->cid_pending, 0);
 
-	sc->pd_ready = false;
+	WRITE_ONCE(sc->pd_ready, false);
 
 	ret = platform_get_irq_byname(to_platform_device(sc->dev), "CID");
 	if (ret < 0) {
@@ -243,6 +303,7 @@ static int subpmic_cid_probe(struct platform_device *pdev)
 	if (ret)
 		mca_log_err("register cp info failed\n");
 
+	platform_class_buckchg_ops_cid_register_strict(MAIN_BUCK_CHARGER, sc, &sc6601a_cid_strict_ops);
 	platform_class_buckchg_ops_cid_register(MAIN_BUCK_CHARGER, sc, &sc6601a_cid_ops);
 	mca_queue_work(&sc->cid_work);
 	device_init_wakeup(sc->dev, true);
@@ -261,7 +322,16 @@ static void subpmic_cid_remove(struct platform_device *pdev)
 		disable_irq(sc->irq);
 	mca_event_block_notify_unregister(MCA_EVENT_TYPE_SUBPMIC_INFO,
 		&sc->cc_toggle_nb);
+	platform_class_buckchg_ops_cid_register_strict(MAIN_BUCK_CHARGER, NULL, NULL);
 	platform_class_buckchg_ops_cid_register(MAIN_BUCK_CHARGER, NULL, NULL);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&sc->cid_lock, flags);
+		sc->cid_valid = false;
+		sc->cid_last_err = -ENODEV;
+		spin_unlock_irqrestore(&sc->cid_lock, flags);
+	}
 	cancel_work_sync(&sc->cid_work);
 	device_init_wakeup(sc->dev, false);
 }

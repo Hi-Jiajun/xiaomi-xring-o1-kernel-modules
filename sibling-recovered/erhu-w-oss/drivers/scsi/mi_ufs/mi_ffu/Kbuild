@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(srctree)/drivers/scsi \
+	     -I$(src)/../../../../../xring-modules/drivers/ufs/xring-ufs
+
+obj-$(CONFIG_MI_UFS_FFU)	+= ufs_ffu.o

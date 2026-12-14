@@ -38,7 +38,10 @@
 #include "lz4pdefs.h"
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <asm/unaligned.h>
+#include <linux/unaligned.h>
+#ifdef CONFIG_XRING_ZRAM_LZ4P_NEON_ASM
+#include <asm/simd.h>
+#endif
 
 #include <linux/gfp.h>
 #include <linux/ktime.h>
@@ -52,6 +55,7 @@
 static const int LZ4_minLength = (MFLIMIT + 1);
 static const int LZ4_64Klimit = ((64 * KB) + (MFLIMIT - 1));
 
+#ifdef CONFIG_XRING_ZRAM_LZ4P_NEON_ASM
 extern void _lz4_encode_2gb(uint8_t **dst_ptr,
 						size_t dst_size,
 						const uint8_t **src_ptr,
@@ -59,6 +63,7 @@ extern void _lz4_encode_2gb(uint8_t **dst_ptr,
 						size_t src_size,
 						struct lz4_hash_entry_t hashTable[LZ4_COMPRESS_HASH_ENTRIES],
 						int skip_final_literals);
+#endif
 /*-******************************
  *	Compression functions
  ********************************/
@@ -185,6 +190,7 @@ static FORCE_INLINE const BYTE *LZ4_getPosition(
 	return LZ4_getPositionOnHash(h, tableBase, tableType, srcBase);
 }
 
+#ifdef CONFIG_XRING_ZRAM_LZ4P_NEON_ASM
 size_t lz4raw_encode_buffer(uint8_t *__restrict dst_buffer, size_t dst_size,
 			    const uint8_t *__restrict src_buffer, size_t src_size,
 			    struct lz4_hash_entry_t hashTable[LZ4_COMPRESS_HASH_ENTRIES])
@@ -197,6 +203,9 @@ size_t lz4raw_encode_buffer(uint8_t *__restrict dst_buffer, size_t dst_size,
 
 	// We need several blocks because our base function is limited to 2GB input
 	const size_t BLOCK_SIZE_2G = 0x7ffff000;
+
+	if (!dst_buffer || !src_buffer || !hashTable || dst_size == 0 || !may_use_simd())
+		return 0;
 
 	while (src_size > 0) {
 		for (int i = 0; i < LZ4_COMPRESS_HASH_ENTRIES;) {
@@ -213,9 +222,12 @@ size_t lz4raw_encode_buffer(uint8_t *__restrict dst_buffer, size_t dst_size,
 		// Blocks are encoded independently, so src_begin is set to each block origin instead of src_buffer
 		uint8_t *dst_start = dst;
 		const uint8_t *src_start = src;
-		int src_size_ptr = src_to_encode;
+		size_t src_size_arg = src_to_encode;
 
-		_lz4_encode_2gb(&dst, dst_size, &src, src, src_size_ptr, hashTable, src_to_encode < src_size);
+		scoped_ksimd() {
+			_lz4_encode_2gb(&dst, dst_size, &src, src, src_size_arg,
+					hashTable, src_to_encode < src_size);
+		}
 		// Check progress
 		size_t dst_used = dst - dst_start;
 		size_t src_used = src - src_start; // src_used <= src_to_encode
@@ -239,6 +251,7 @@ size_t lz4raw_encode_buffer(uint8_t *__restrict dst_buffer, size_t dst_size,
 
 	return (size_t)(dst - dst_buffer); // bytes produced
 }
+#endif
 
 
 /*
@@ -262,12 +275,13 @@ static FORCE_INLINE int LZ4_compress_generic(
 	const BYTE *lowLimit;
 	const BYTE * const lowRefLimit = ip - dictPtr->dictSize;
 	const BYTE * const dictionary = dictPtr->dictionary;
-	const BYTE * const dictEnd = dictionary + dictPtr->dictSize;
-	const size_t dictDelta = dictEnd - (const BYTE *)source;
+	const BYTE * const dictEnd = dictionary ? dictionary + dictPtr->dictSize : NULL;
+	const size_t dictDelta = (dict == usingExtDict && dictEnd) ?
+		(size_t)(dictEnd - (const BYTE *)source) : 0;
 	const BYTE *anchor = (const BYTE *) source;
 	const BYTE * const iend = ip + inputSize;
-	const BYTE * const mflimit = iend - MFLIMIT;
-	const BYTE * const matchlimit = iend - LASTLITERALS;
+	const BYTE * const mflimit = (inputSize >= MFLIMIT) ? (iend - MFLIMIT) : ip;
+	const BYTE * const matchlimit = (inputSize >= LASTLITERALS) ? (iend - LASTLITERALS) : ip;
 
 	BYTE *op = (BYTE *) dest;
 	BYTE * const olimit = op + maxOutputSize;
@@ -364,7 +378,7 @@ static FORCE_INLINE int LZ4_compress_generic(
 
 		/* Catch up */
 		while (((ip > anchor) & (match + refDelta > lowLimit))
-				&& (unlikely(ip[-1] == match[refDelta - 1]))) {
+				&& (unlikely(ip[-1] == (match + refDelta)[-1]))) {
 			ip--;
 			match--;
 		}
@@ -373,14 +387,14 @@ static FORCE_INLINE int LZ4_compress_generic(
 		{
 			unsigned const int litLength = (unsigned int)(ip - anchor);
 
-			token = op++;
-
-			if ((outputLimited) &&
-				/* Check output buffer overflow */
-				(unlikely(op + litLength +
-					(2 + 1 + LASTLITERALS) +
-					(litLength / 255) > olimit)))
+			if (outputLimited &&
+				/* Check output buffer overflow without pointer wrap */
+				unlikely((size_t)(olimit - op) <
+					 (size_t)litLength + 1U + (2U + 1U + LASTLITERALS) +
+					 (litLength / 255U)))
 				return 0;
+
+			token = op++;
 
 			if (litLength >= RUN_MASK) {
 				int len = (int)litLength - RUN_MASK;
@@ -437,10 +451,10 @@ _next_match:
 			}
 
 			if (outputLimited &&
-				/* Check output buffer overflow */
-				(unlikely(op +
-					(1 + LASTLITERALS) +
-					(matchCode >> 8) > olimit)))
+				/* Check output buffer overflow including 4-byte write32 */
+				unlikely((size_t)(olimit - op) <
+					 (size_t)(4U + 1U + LASTLITERALS) +
+					 (matchCode / 255U)))
 				return 0;
 
 			if (matchCode >= ML_MASK) {
@@ -488,6 +502,8 @@ _next_match:
 		if (((dictIssue == dictSmall) ? (match >= lowRefLimit) : 1)
 			&& (match + MAX_DISTANCE >= ip)
 			&& (LZ4_read32(match + refDelta) == LZ4_read32(ip))) {
+			if (outputLimited && unlikely((size_t)(olimit - op) < 3U))
+				return 0;
 			token = op++;
 			*token = 0;
 			goto _next_match;
@@ -543,10 +559,10 @@ static int LZ4P_compress_fast_extState(
 	int maxOutputSize,
 	int acceleration)
 {
-	if (!state) {
-		pr_err("%s err state null\n", __func__);
+	if (!state || !source || !dest || inputSize < 0 || maxOutputSize <= 0)
 		return 0;
-	}
+	if ((U32)inputSize > (U32)LZ4_MAX_INPUT_SIZE)
+		return 0;
 
 	LZ4_stream_t_internal * ctx = &((LZ4_stream_t *)state)->internal_donotuse;
 
@@ -600,7 +616,3 @@ int LZ4P_compress_default(const char *source, char *dest, int inputSize,
 	return LZ4P_compress_fast(source, dest, inputSize,
 		maxOutputSize, LZ4_ACCELERATION_DEFAULT, wrkmem);
 }
-EXPORT_SYMBOL(LZ4P_compress_default);
-
-MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("LZ4 compressor");

@@ -11,6 +11,16 @@ xring_usb_repeater-y := xr-usb-repeater.o
 obj-$(CONFIG_XRING_USB_PHY) += xring_usb_phy.o
 xring_usb_phy-y := xr-usb-phy.o xr-usb-hsphy.o xr-usb-combophy.o
 
+ifeq ($(CONFIG_XRING_USB_REPEATER),m)
+ccflags-y += -DCONFIG_XRING_USB_REPEATER_MODULE=1
+else ifeq ($(CONFIG_XRING_USB_REPEATER),y)
+ccflags-y += -DCONFIG_XRING_USB_REPEATER=1
+else ifneq ($(CONFIG_XRING_USB_REPEATER),n)
+ifeq ($(CONFIG_XRING_USB_PHY),m)
+ccflags-y += -DCONFIG_XRING_USB_REPEATER_MODULE=1
+endif
+endif
+
 obj-y += adsp/
 obj-y += gadget-function/
 

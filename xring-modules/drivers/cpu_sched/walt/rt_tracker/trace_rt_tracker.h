@@ -13,7 +13,7 @@
 #include <linux/version.h>
 
 #undef TRACE_INCLUDE_PATH
-#define TRACE_INCLUDE_PATH ../../../../xring-modules/drivers/cpu_sched/walt/rt_tracker
+#define TRACE_INCLUDE_PATH rt_tracker
 
 #undef TRACE_INCLUDE_FILE
 #define TRACE_INCLUDE_FILE trace_rt_tracker

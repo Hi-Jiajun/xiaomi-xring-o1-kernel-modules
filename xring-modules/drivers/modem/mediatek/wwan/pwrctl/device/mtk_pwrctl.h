@@ -72,6 +72,7 @@ struct pwrctl_dev_mngr {
 	struct work_struct eint_work;
 	struct work_struct faultb_work;
 	struct work_struct pcie_wake_work;
+	struct mutex notify_lock;
 };
 
 /* Founction for register event notify callback for host PCIe (EP)driver */

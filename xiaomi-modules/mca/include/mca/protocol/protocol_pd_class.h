@@ -47,8 +47,9 @@ enum mca_typec_snk_src_mode {
 };
 
 enum xm_request_pd_dr {
-	XM_REQUEST_PD_DR_UFP = 0,
-	XM_REQUEST_PD_DR_DFP = 1,
+	XM_REQUEST_PD_DR_UNKNOWN = 0,
+	XM_REQUEST_PD_DR_UFP = 1,
+	XM_REQUEST_PD_DR_DFP = 2,
 };
 
 enum adapter_cap_type {
@@ -63,8 +64,8 @@ enum adapter_cap_type {
 enum uvdm_state {
 	USBPD_UVDM_DISCONNECT = 0,
 	USBPD_UVDM_CHARGER_VERSION = 1,
-	USBPD_UVDM_CHARGER_TEMP = 2,
-	USBPD_UVDM_CHARGER_VOLTAGE = 3,
+	USBPD_UVDM_CHARGER_VOLTAGE = 2,
+	USBPD_UVDM_CHARGER_TEMP = 3,
 	USBPD_UVDM_SESSION_SEED = 4,
 	USBPD_UVDM_AUTHENTICATION = 5,
 	USBPD_UVDM_VERIFIED = 6,
@@ -79,8 +80,8 @@ enum uvdm_state {
 };
 
 struct pd_pdo {
-	int max_volt;
 	int min_volt;
+	int max_volt;
 	int max_current;
 };
 
@@ -88,7 +89,7 @@ struct usbpd_vdm_data {
 	int ta_version;
 	int ta_temp;
 	int ta_voltage;
-	bool reauth;
+	int reauth;
 	unsigned long s_secert[USBPD_UVDM_SS_LEN];
 	unsigned long digest[USBPD_UVDM_SS_LEN];
 };
@@ -101,7 +102,7 @@ struct protocol_class_pd_ops {
 	int (*protocol_pd_set_gear_shift)(int gear_shift, void *data); /* +0x020 */
 	int (*protocol_pd_set_pps_max_cur)(unsigned int curr, void *data); /* +0x028 */
 	int (*protocol_pd_get_pps_max_cur)(unsigned int *curr, void *data); /* +0x030 */
-	int (*protocol_pd_get_pps_status)(int *volt, int *curr, void *data); /* +0x038 */
+	int (*protocol_pd_get_pps_status)(unsigned int *volt, unsigned int *curr, void *data); /* +0x038 */
 	int (*protocol_pd_set_pd_active)(int pd_active, void *data); /* +0x040 */
 	int (*protocol_pd_get_pd_active)(int *pd_active, void *data); /* +0x048 */
 	int (*protocol_pd_set_pps_min_volt)(unsigned int volt, void *data); /* +0x050 */
@@ -114,7 +115,7 @@ struct protocol_class_pd_ops {
 	int (*protocol_pd_set_typec_mode)(int typec_mode, void *data); /* +0x088 */
 	int (*protocol_pd_get_typec_mode)(int *typec_mode, void *data); /* +0x090 */
 	int (*protocol_pd_get_typec_cc_orientation)(int *cc_orientation, void *data); /* +0x098 */
-	int (*_os4_rsv_0a0)(void); /* +0x0a0 */
+	int (*protocol_pd_set_typec_cc_orientation)(int cc_orientation, void *data); /* +0x0a0 */
 	int (*protocol_pd_set_in_hard_reset)(int in_hard_reset, void *data); /* +0x0a8 */
 	int (*protocol_pd_get_in_hard_reset)(int *in_hard_reset, void *data); /* +0x0b0 */
 	int (*protocol_pd_set_usb_suspend_supported)(int supported, void *data); /* +0x0b8 */

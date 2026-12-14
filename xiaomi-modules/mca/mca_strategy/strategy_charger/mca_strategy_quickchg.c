@@ -1102,16 +1102,32 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 	int cur_adapt_volt;
 
 	ret = platform_class_cp_enable_adc(info->proc_data.cur_work_cp, true);
-	if (info->cp_type == MCA_CP_TYPE_PARALLEL) {
-		(void)platform_class_cp_set_mode(CP_ROLE_MASTER, info->proc_data.cur_cp_mode);
-		(void)platform_class_cp_set_mode(CP_ROLE_SLAVE, info->proc_data.cur_cp_mode);
-	} else {
-		ret |= platform_class_cp_set_mode(CP_ROLE_MASTER, info->proc_data.cur_cp_mode);
-	}
-
 	if (ret) {
-		mca_log_err("set cp_mode or adc failed\n");
+		mca_log_err("enable cp adc failed: %d\n", ret);
 		return ret;
+	}
+	if (info->cp_type == MCA_CP_TYPE_PARALLEL) {
+		ret = platform_class_cp_set_mode(CP_ROLE_MASTER, info->proc_data.cur_cp_mode);
+		if (ret) {
+			mca_log_err("set master cp_mode failed: %d\n", ret);
+			(void)platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
+			(void)platform_class_cp_set_charging_enable(CP_ROLE_SLAVE, false);
+			return ret;
+		}
+		ret = platform_class_cp_set_mode(CP_ROLE_SLAVE, info->proc_data.cur_cp_mode);
+		if (ret) {
+			mca_log_err("set slave cp_mode failed: %d\n", ret);
+			(void)platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
+			(void)platform_class_cp_set_charging_enable(CP_ROLE_SLAVE, false);
+			return ret;
+		}
+	} else {
+		ret = platform_class_cp_set_mode(CP_ROLE_MASTER, info->proc_data.cur_cp_mode);
+		if (ret) {
+			mca_log_err("set cp_mode failed: %d\n", ret);
+			(void)platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
+			return ret;
+		}
 	}
 
 	/*step 1. tune vbus = ratio * vbatt + delta_volt*/
@@ -1132,14 +1148,22 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 	if (mca_quick_charge_msleep(MCA_QUICK_CHG_TUNE_VBUS_INTERVAL, info))
 		return -1;
 
-	if (!info->is_platform_qc)
-		mca_quick_charge_tune_vbus(info, &vbus_stat);
+	if (!info->is_platform_qc) {
+		ret = mca_quick_charge_tune_vbus(info, &vbus_stat);
+		if (ret)
+			return ret;
+	}
 
 	if (vbus_stat != XM_VBUS_TUNE_OK)
 		return -1;
 
 	/*step 2. enable cp*/
 	ret = platform_class_cp_set_charging_enable(info->proc_data.cur_work_cp, true);
+	if (ret) {
+		mca_log_err("open path enable cp failed: %d\n", ret);
+		(void)platform_class_cp_set_charging_enable(info->proc_data.cur_work_cp, false);
+		return ret;
+	}
 	if (mca_quick_charge_msleep(300, info))
 		return -1;
 	for (i = 0; i < MCA_QUICK_CHG_OPEN_PATH_COUNT; i++) {
@@ -2389,13 +2413,26 @@ static void mca_quick_charge_try2_multi_path(struct mca_quick_charge_info *info)
 	if (proc_data->error_num[cp_role] >= MCA_QUICK_CHG_SINGLE_MAX_ERR_COUNT)
 		return;
 
-	(void)platform_class_cp_enable_adc(cp_role, true);
-	ret = platform_class_cp_set_mode(cp_role, info->proc_data.cur_cp_mode);
+	ret = platform_class_cp_enable_adc(cp_role, true);
 	if (ret) {
-		mca_log_err("open path set cp mode fail\n");
+		mca_log_err("multi path enable cp adc fail: %d\n", ret);
+		proc_data->error_num[cp_role]++;
 		return;
 	}
-	(void)platform_class_cp_set_charging_enable(cp_role, true);
+	ret = platform_class_cp_set_mode(cp_role, info->proc_data.cur_cp_mode);
+	if (ret) {
+		mca_log_err("open path set cp mode fail: %d\n", ret);
+		proc_data->error_num[cp_role]++;
+		(void)platform_class_cp_set_charging_enable(cp_role, false);
+		return;
+	}
+	ret = platform_class_cp_set_charging_enable(cp_role, true);
+	if (ret) {
+		mca_log_err("multi path enable cp fail: %d\n", ret);
+		proc_data->error_num[cp_role]++;
+		(void)platform_class_cp_set_charging_enable(cp_role, false);
+		return;
+	}
 	ret = mca_quick_charge_msleep(500, info);
 	if (ret)
 		return;

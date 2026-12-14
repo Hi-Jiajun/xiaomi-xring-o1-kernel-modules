@@ -241,6 +241,14 @@ err_suspend_limit_cfg:
 	return ret;
 }
 
+void xr_cpufreq_remove_init_limit(void)
+{
+	if (!limit_count || !cluster_map)
+		return;
+	limit_request(REMOVE_REQUEST);
+}
+EXPORT_SYMBOL_GPL(xr_cpufreq_remove_init_limit);
+
 void xr_cpufreq_qos_exit(void)
 {
 	unregister_pm_notifier(&cpufreq_pm_notifier_nb);

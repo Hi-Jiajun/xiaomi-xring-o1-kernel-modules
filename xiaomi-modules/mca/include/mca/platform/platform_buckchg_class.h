@@ -118,7 +118,7 @@ struct platform_class_buckchg_ops {
 	int (*get_pack_vbat)(void *data, int *pvbat); /* +0x278 */
 	int (*set_eu_model)(void *data, bool en); /* +0x280 */
 	int (*set_otg_en)(void *data, bool en, int mv); /* +0x288 */
-	int (*_os4_rsv_290)(void); /* +0x290 */
+	int (*set_typec_orientation_ready)(void *data, bool ready); /* +0x290 */
 	int (*get_bcl_match_max_powercap)(void *data, int *powercap); /* +0x298 */
 	int (*_os4_rsv_2a0)(void); /* +0x2a0: get_tsbus */
 	int (*_os4_rsv_2a8)(void); /* +0x2a8: get_tsense */
@@ -232,5 +232,6 @@ enum mca_rev_boost_src {
 };
 
 int platform_class_buckchg_ops_set_eu_model(unsigned int role, bool en);
+int platform_class_buckchg_set_typec_orientation_ready(unsigned int role, bool ready);
 
 #endif /* _MCA_PLATFORM_BUCKCHG_CLASS_H_ */

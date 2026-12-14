@@ -56,7 +56,6 @@
 #include <linux/shrinker.h>
 #include <linux/types.h>
 #include <linux/debugfs.h>
-#include <linux/zpool.h>
 #include <linux/migrate.h>
 #include <linux/wait.h>
 #include <linux/pagemap.h>
@@ -127,7 +126,13 @@
 #define ISOLATED_BITS	5
 #define MAGIC_VAL_BITS	8
 
+#ifndef CONFIG_XRING_ZSMALLOC_CHAIN_SIZE
+#define CONFIG_XRING_ZSMALLOC_CHAIN_SIZE	8
+#endif
+
+#ifndef MAX
 #define MAX(a, b) ((a) >= (b) ? (a) : (b))
+#endif
 
 #define ZS_MAX_PAGES_PER_ZSPAGE	(_AC(CONFIG_XRING_ZSMALLOC_CHAIN_SIZE, UL))
 
@@ -256,7 +261,7 @@ struct zs_pool {
 	struct zs_pool_stats stats;
 
 	/* Compact classes */
-	struct shrinker shrinker;
+	struct shrinker *shrinker;
 
 #ifdef CONFIG_XRING_ZSMALLOC_STAT
 	struct dentry *stat_dentry;
@@ -347,13 +352,26 @@ static void SetZsPageMovable(struct zs_pool *pool, struct zspage *zspage) {}
 
 static int create_cache(struct zs_pool *pool)
 {
-	pool->handle_cachep = kmem_cache_create("zs_handle", ZS_HANDLE_SIZE,
+	char *name;
+
+	name = kasprintf(GFP_KERNEL, "xr_zs_handle-%s", pool->name);
+	if (!name)
+		return 1;
+	pool->handle_cachep = kmem_cache_create(name, ZS_HANDLE_SIZE,
 					0, 0, NULL);
+	kfree(name);
 	if (!pool->handle_cachep)
 		return 1;
 
-	pool->zspage_cachep = kmem_cache_create("zspage", sizeof(struct zspage),
+	name = kasprintf(GFP_KERNEL, "xr_zspage-%s", pool->name);
+	if (!name) {
+		kmem_cache_destroy(pool->handle_cachep);
+		pool->handle_cachep = NULL;
+		return 1;
+	}
+	pool->zspage_cachep = kmem_cache_create(name, sizeof(struct zspage),
 					0, 0, NULL);
+	kfree(name);
 	if (!pool->zspage_cachep) {
 		kmem_cache_destroy(pool->handle_cachep);
 		pool->handle_cachep = NULL;
@@ -397,85 +415,6 @@ static void record_obj(unsigned long handle, unsigned long obj)
 	*(unsigned long *)handle = obj;
 }
 
-/* zpool driver */
-
-#ifdef CONFIG_ZPOOL
-
-static void *zs_zpool_create(const char *name, gfp_t gfp)
-{
-	/*
-	 * Ignore global gfp flags: zs_malloc() may be invoked from
-	 * different contexts and its caller must provide a valid
-	 * gfp mask.
-	 */
-	return zs_create_pool(name);
-}
-
-static void zs_zpool_destroy(void *pool)
-{
-	zs_destroy_pool(pool);
-}
-
-static int zs_zpool_malloc(void *pool, size_t size, gfp_t gfp,
-			unsigned long *handle)
-{
-	*handle = zs_malloc(pool, size, gfp);
-
-	if (IS_ERR_VALUE(*handle))
-		return PTR_ERR((void *)*handle);
-	return 0;
-}
-static void zs_zpool_free(void *pool, unsigned long handle)
-{
-	zs_free(pool, handle);
-}
-
-static void *zs_zpool_map(void *pool, unsigned long handle,
-			enum zpool_mapmode mm)
-{
-	enum zs_mapmode zs_mm;
-
-	switch (mm) {
-	case ZPOOL_MM_RO:
-		zs_mm = ZS_MM_RO;
-		break;
-	case ZPOOL_MM_WO:
-		zs_mm = ZS_MM_WO;
-		break;
-	case ZPOOL_MM_RW:
-	default:
-		zs_mm = ZS_MM_RW;
-		break;
-	}
-
-	return zs_map_object(pool, handle, zs_mm);
-}
-static void zs_zpool_unmap(void *pool, unsigned long handle)
-{
-	zs_unmap_object(pool, handle);
-}
-
-static u64 zs_zpool_total_size(void *pool)
-{
-	return zs_get_total_pages(pool) << PAGE_SHIFT;
-}
-
-static struct zpool_driver zs_zpool_driver = {
-	.type =			  "zsmalloc",
-	.owner =		  THIS_MODULE,
-	.create =		  zs_zpool_create,
-	.destroy =		  zs_zpool_destroy,
-	.malloc_support_movable = true,
-	.malloc =		  zs_zpool_malloc,
-	.free =			  zs_zpool_free,
-	.map =			  zs_zpool_map,
-	.unmap =		  zs_zpool_unmap,
-	.total_size =		  zs_zpool_total_size,
-};
-
-MODULE_ALIAS("zpool-zsmalloc");
-#endif /* CONFIG_ZPOOL */
-
 /* per-cpu VM mapping areas for zspage accesses that cross page boundaries */
 static DEFINE_PER_CPU(struct mapping_area, zs_map_area) = {
 	.lock	= INIT_LOCAL_LOCK(lock),
@@ -506,14 +445,22 @@ static inline struct page *get_first_page(struct zspage *zspage)
 	return first_page;
 }
 
+#define FIRST_OBJ_PAGE_TYPE_MASK	0xffffffU
+
 static inline unsigned int get_first_obj_offset(struct page *page)
 {
-	return page->page_type;
+	VM_WARN_ON_ONCE(!PageZsmalloc(page));
+	return page->page_type & FIRST_OBJ_PAGE_TYPE_MASK;
 }
 
 static inline void set_first_obj_offset(struct page *page, unsigned int offset)
 {
-	page->page_type = offset;
+	/* Upper 8 bits store PGTY_zsmalloc so page_mapcount(page) stays 0. */
+	BUILD_BUG_ON(PAGE_SIZE > (1UL << 24));
+	VM_WARN_ON_ONCE(!PageZsmalloc(page));
+	VM_WARN_ON_ONCE(offset & ~FIRST_OBJ_PAGE_TYPE_MASK);
+	page->page_type &= ~FIRST_OBJ_PAGE_TYPE_MASK;
+	page->page_type |= offset & FIRST_OBJ_PAGE_TYPE_MASK;
 }
 
 static inline unsigned int get_freeobj(struct zspage *zspage)
@@ -815,7 +762,7 @@ static struct page *get_next_page(struct page *page)
 	if (unlikely(ZsHugePage(zspage)))
 		return NULL;
 
-	return (struct page *)page->index;
+	return (struct page *)page->__folio_index;
 }
 
 /**
@@ -867,7 +814,7 @@ static inline bool obj_allocated(struct page *page, void *obj,
 
 	if (unlikely(ZsHugePage(zspage))) {
 		VM_BUG_ON_PAGE(!is_first_page(page), page);
-		handle = page->index;
+		handle = page->__folio_index;
 	} else
 		handle = *(unsigned long *)obj;
 
@@ -881,11 +828,10 @@ static inline bool obj_allocated(struct page *page, void *obj,
 
 static void reset_page(struct page *page)
 {
-	__ClearPageMovable(page);
 	ClearPagePrivate(page);
 	set_page_private(page, 0);
-	page_mapcount_reset(page);
-	page->index = 0;
+	__ClearPageZsmalloc(page);
+	page->__folio_index = 0;
 }
 
 static int trylock_zspage(struct zspage *zspage)
@@ -930,7 +876,7 @@ static void __free_zspage(struct zs_pool *pool, struct size_class *class,
 		reset_page(page);
 		unlock_page(page);
 		dec_zone_page_state(page, NR_ZSPAGES);
-		clear_bit(PG_oem_reserved_1, &page->flags);
+		clear_bit(PG_oem_reserved_1, &page->flags.f);
 		put_page(page);
 		page = next;
 	} while (page != NULL);
@@ -1024,10 +970,19 @@ static void create_page_chain(struct size_class *class, struct zspage *zspage,
 	 * we set PG_private to identify the first page (i.e. no other sub-page
 	 * has this flag set).
 	 */
+	if (nr_pages <= 0 || nr_pages > ZS_MAX_PAGES_PER_ZSPAGE)
+		return;
+
 	for (i = 0; i < nr_pages; i++) {
 		page = pages[i];
+		/*
+		 * Tag PGTY_zsmalloc without SetPageMovableOps: keeps
+		 * page_has_type()==true / page_mapcount()==0 while preventing
+		 * built-in mm/zsmalloc movable_ops dispatch on our pages.
+		 */
+		__SetPageZsmalloc(page);
 		set_page_private(page, (unsigned long)zspage);
-		page->index = 0;
+		page->__folio_index = 0;
 		if (i == 0) {
 			zspage->first_page = page;
 			SetPagePrivate(page);
@@ -1035,7 +990,7 @@ static void create_page_chain(struct size_class *class, struct zspage *zspage,
 					class->pages_per_zspage == 1))
 				SetZsHugePage(zspage);
 		} else {
-			prev_page->index = (unsigned long)page;
+			prev_page->__folio_index = (unsigned long)page;
 		}
 		prev_page = page;
 	}
@@ -1056,6 +1011,11 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
 
 	if (!zspage)
 		return NULL;
+	if (class->pages_per_zspage <= 0 ||
+	    class->pages_per_zspage > ZS_MAX_PAGES_PER_ZSPAGE) {
+		cache_free_zspage(pool, zspage);
+		return NULL;
+	}
 
 	zspage->magic = ZSPAGE_MAGIC;
 	migrate_lock_init(zspage);
@@ -1063,11 +1023,15 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
 	for (i = 0; i < class->pages_per_zspage; i++) {
 		struct page *page;
 
-		page = alloc_pages(gfp | __GFP_COMP, order);
+		/*
+		 * Keep pages unmovable so built-in mm/zsmalloc PGTY_zsmalloc
+		 * migration ops are never invoked on our private zspage layout.
+		 */
+		page = alloc_pages((gfp & ~__GFP_MOVABLE) | __GFP_COMP, order);
 		if (!page) {
 			while (--i >= 0) {
 				dec_zone_page_state(pages[i], NR_ZSPAGES);
-				clear_bit(PG_oem_reserved_1, &(pages[i]->flags));
+				clear_bit(PG_oem_reserved_1, &(pages[i]->flags.f));
 				__free_pages(pages[i], order);
 			}
 			cache_free_zspage(pool, zspage);
@@ -1075,7 +1039,7 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
 		}
 
 		inc_zone_page_state(page, NR_ZSPAGES);
-		set_bit(PG_oem_reserved_1, &page->flags);//do not dump in xr_kdump
+		set_bit(PG_oem_reserved_1, &page->flags.f);//do not dump in xr_kdump
 		pages[i] = page;
 	}
 
@@ -1198,16 +1162,6 @@ static int zs_cpu_dead(unsigned int cpu)
 	area = &per_cpu(zs_map_area, cpu);
 	__zs_cpu_down(area);
 	return 0;
-}
-
-static bool can_merge(struct size_class *prev, int pages_per_zspage,
-					int objs_per_zspage)
-{
-	if (prev->pages_per_zspage == pages_per_zspage &&
-		prev->objs_per_zspage == objs_per_zspage)
-		return true;
-
-	return false;
 }
 
 static bool zspage_full(struct size_class *class, struct zspage *zspage)
@@ -1422,8 +1376,8 @@ static unsigned long obj_malloc(struct zs_pool *pool,
 		/* record handle in the header of allocated chunk */
 		link->handle = handle;
 	else
-		/* record handle to page->index */
-		zspage->first_page->index = handle;
+		/* record handle to page->__folio_index */
+		zspage->first_page->__folio_index = handle;
 
 	kunmap_local(vaddr);
 	mod_zspage_inuse(zspage, 1);
@@ -1529,7 +1483,7 @@ static void obj_free(int class_size, unsigned long obj)
 	if (likely(!ZsHugePage(zspage)))
 		link->next = get_freeobj(zspage) << OBJ_TAG_BITS;
 	else
-		f_page->index = 0;
+		f_page->__folio_index = 0;
 	set_freeobj(zspage, f_objidx);
 
 	kunmap_local(vaddr);
@@ -1783,7 +1737,7 @@ static void lock_zspage(struct zspage *zspage)
 			break;
 		get_page(page);
 		migrate_read_unlock(zspage);
-		wait_on_page_locked(page);
+		folio_wait_locked(page_folio(page));
 		put_page(page);
 	}
 
@@ -1794,7 +1748,7 @@ static void lock_zspage(struct zspage *zspage)
 		} else {
 			get_page(page);
 			migrate_read_unlock(zspage);
-			wait_on_page_locked(page);
+			folio_wait_locked(page_folio(page));
 			put_page(page);
 			migrate_read_lock(zspage);
 		}
@@ -1834,167 +1788,15 @@ static void migrate_write_unlock(struct zspage *zspage)
 	write_unlock(&zspage->lock);
 }
 
-/* Number of isolated subpage for *page migration* in this zspage */
-static void inc_zspage_isolation(struct zspage *zspage)
+/*
+ * External kernel page-migration callbacks are intentionally disabled on
+ * Linux 6.18 because set_movable_ops() is unexported and PGTY_zsmalloc is
+ * owned globally by built-in mm/zsmalloc. Internal pool compaction via
+ * zs_compact() remains fully enabled.
+ */
+static void SetZsPageMovable(struct zs_pool *pool, struct zspage *zspage)
 {
-	zspage->isolated++;
 }
-
-static void dec_zspage_isolation(struct zspage *zspage)
-{
-	VM_BUG_ON(zspage->isolated == 0);
-	zspage->isolated--;
-}
-
-static const struct movable_operations zsmalloc_mops;
-
-static void replace_sub_page(struct size_class *class, struct zspage *zspage,
-				struct page *newpage, struct page *oldpage)
-{
-	struct page *page;
-	struct page *pages[ZS_MAX_PAGES_PER_ZSPAGE] = {NULL, };
-	int idx = 0;
-
-	page = get_first_page(zspage);
-	do {
-		if (page == oldpage)
-			pages[idx] = newpage;
-		else
-			pages[idx] = page;
-		idx++;
-	} while ((page = get_next_page(page)) != NULL);
-
-	create_page_chain(class, zspage, pages);
-	set_first_obj_offset(newpage, get_first_obj_offset(oldpage));
-	if (unlikely(ZsHugePage(zspage)))
-		newpage->index = oldpage->index;
-	__SetPageMovable(newpage, &zsmalloc_mops);
-}
-
-static bool zs_page_isolate(struct page *page, isolate_mode_t mode)
-{
-	struct zs_pool *pool;
-	struct zspage *zspage;
-
-	/*
-	 * Page is locked so zspage couldn't be destroyed. For detail, look at
-	 * lock_zspage in free_zspage.
-	 */
-	VM_BUG_ON_PAGE(PageIsolated(page), page);
-
-	zspage = get_zspage(page);
-	pool = zspage->pool;
-	spin_lock(&pool->lock);
-	inc_zspage_isolation(zspage);
-	spin_unlock(&pool->lock);
-
-	return true;
-}
-
-static int zs_page_migrate(struct page *newpage, struct page *page,
-		enum migrate_mode mode)
-{
-	struct zs_pool *pool;
-	struct size_class *class;
-	struct zspage *zspage;
-	struct page *dummy;
-	void *s_addr, *d_addr, *addr;
-	unsigned int offset;
-	unsigned long handle;
-	unsigned long old_obj, new_obj;
-	unsigned int obj_idx;
-	unsigned int page_size = PAGE_SIZE;
-
-	/*
-	 * We cannot support the _NO_COPY case here, because copy needs to
-	 * happen under the zs lock, which does not work with
-	 * MIGRATE_SYNC_NO_COPY workflow.
-	 */
-	if (mode == MIGRATE_SYNC_NO_COPY)
-		return -EINVAL;
-
-	VM_BUG_ON_PAGE(!PageIsolated(page), page);
-
-	/* The page is locked, so this pointer must remain valid */
-	zspage = get_zspage(page);
-	pool = zspage->pool;
-
-	/*
-	 * The pool's lock protects the race between zpage migration
-	 * and zs_free.
-	 */
-	spin_lock(&pool->lock);
-	class = zspage_class(pool, zspage);
-	page_size = class_size_to_zs_size(class->size);
-
-	/* the migrate_write_lock protects zpage access via zs_map_object */
-	migrate_write_lock(zspage);
-
-	offset = get_first_obj_offset(page);
-	s_addr = kmap_local_page(page);
-
-	/*
-	 * Here, any user cannot access all objects in the zspage so let's move.
-	 */
-	d_addr = kmap_local_page(newpage);
-	memcpy(d_addr, s_addr, page_size);
-	kunmap_local(d_addr);
-
-	for (addr = s_addr + offset; addr < s_addr + page_size;
-					addr += class->size) {
-		if (obj_allocated(page, addr, &handle)) {
-
-			old_obj = handle_to_obj(handle);
-			obj_to_location(old_obj, &dummy, &obj_idx);
-			new_obj = (unsigned long)location_to_obj(newpage,
-								obj_idx);
-			record_obj(handle, new_obj);
-		}
-	}
-	kunmap_local(s_addr);
-
-	replace_sub_page(class, zspage, newpage, page);
-	dec_zspage_isolation(zspage);
-	/*
-	 * Since we complete the data copy and set up new zspage structure,
-	 * it's okay to release the pool's lock.
-	 */
-	spin_unlock(&pool->lock);
-	migrate_write_unlock(zspage);
-
-	get_page(newpage);
-	if (page_zone(newpage) != page_zone(page)) {
-		dec_zone_page_state(page, NR_ZSPAGES);
-		inc_zone_page_state(newpage, NR_ZSPAGES);
-	}
-	set_bit(PG_oem_reserved_1, &newpage->flags);
-
-	reset_page(page);
-	clear_bit(PG_oem_reserved_1, &page->flags);
-	put_page(page);
-
-	return MIGRATEPAGE_SUCCESS;
-}
-
-static void zs_page_putback(struct page *page)
-{
-	struct zs_pool *pool;
-	struct zspage *zspage;
-
-	VM_BUG_ON_PAGE(!PageIsolated(page), page);
-
-	zspage = get_zspage(page);
-	pool = zspage->pool;
-	spin_lock(&pool->lock);
-	dec_zspage_isolation(zspage);
-	spin_unlock(&pool->lock);
-}
-
-static const struct movable_operations zsmalloc_mops = {
-	.isolate_page = zs_page_isolate,
-	.migrate_page = zs_page_migrate,
-	.putback_page = zs_page_putback,
-};
 
 /*
  * Caller should hold page_lock of all pages in the zspage
@@ -2049,17 +1851,6 @@ static void zs_flush_migration(struct zs_pool *pool)
 static void init_deferred_free(struct zs_pool *pool)
 {
 	INIT_WORK(&pool->free_work, async_free_zspage);
-}
-
-static void SetZsPageMovable(struct zs_pool *pool, struct zspage *zspage)
-{
-	struct page *page = get_first_page(zspage);
-
-	do {
-		WARN_ON(!trylock_page(page));
-		__SetPageMovable(page, &zsmalloc_mops);
-		unlock_page(page);
-	} while ((page = get_next_page(page)) != NULL);
 }
 #else
 static inline void zs_flush_migration(struct zs_pool *pool) { }
@@ -2185,8 +1976,7 @@ static unsigned long zs_shrinker_scan(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
 	unsigned long pages_freed;
-	struct zs_pool *pool = container_of(shrinker, struct zs_pool,
-			shrinker);
+	struct zs_pool *pool = shrinker->private_data;
 
 	/*
 	 * Compact classes and calculate compaction delta.
@@ -2204,8 +1994,7 @@ static unsigned long zs_shrinker_count(struct shrinker *shrinker,
 	int i;
 	struct size_class *class;
 	unsigned long pages_to_free = 0;
-	struct zs_pool *pool = container_of(shrinker, struct zs_pool,
-			shrinker);
+	struct zs_pool *pool = shrinker->private_data;
 
 	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
 		class = pool->size_class[i];
@@ -2220,18 +2009,29 @@ static unsigned long zs_shrinker_count(struct shrinker *shrinker,
 
 static void zs_unregister_shrinker(struct zs_pool *pool)
 {
-	unregister_shrinker(&pool->shrinker);
+	if (pool->shrinker) {
+		shrinker_free(pool->shrinker);
+		pool->shrinker = NULL;
+	}
 }
 
 static int zs_register_shrinker(struct zs_pool *pool)
 {
-	pool->shrinker.scan_objects = zs_shrinker_scan;
-	pool->shrinker.count_objects = zs_shrinker_count;
-	pool->shrinker.batch = 0;
-	pool->shrinker.seeks = DEFAULT_SEEKS;
+	struct shrinker *shrinker;
 
-	return register_shrinker(&pool->shrinker, "mm-zspool:%s",
-				 pool->name);
+	shrinker = shrinker_alloc(0, "mm-xr-zspool:%s", pool->name);
+	if (!shrinker)
+		return -ENOMEM;
+
+	shrinker->scan_objects = zs_shrinker_scan;
+	shrinker->count_objects = zs_shrinker_count;
+	shrinker->batch = 0;
+	shrinker->seeks = DEFAULT_SEEKS;
+	shrinker->private_data = pool;
+	pool->shrinker = shrinker;
+
+	shrinker_register(shrinker);
+	return 0;
 }
 
 static int calculate_zspage_chain_size(int class_size)
@@ -2275,6 +2075,8 @@ struct zs_pool *zs_create_pool(const char *name)
 	int i;
 	struct zs_pool *pool;
 	struct size_class *prev_class = NULL;
+	int prev_pages_per_zspage = 0;
+	int prev_objs_per_zspage = 0;
 	int order = 0;
 
 	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
@@ -2354,11 +2156,11 @@ struct zs_pool *zs_create_pool(const char *name)
 		 * characteristics. So, we makes size_class point to
 		 * previous size_class if possible.
 		 */
-		if (prev_class) {
-			if (can_merge(prev_class, pages_per_zspage, objs_per_zspage)) {
-				pool->size_class[i] = prev_class;
-				continue;
-			}
+		if (prev_class &&
+		    prev_pages_per_zspage == pages_per_zspage &&
+		    prev_objs_per_zspage == objs_per_zspage) {
+			pool->size_class[i] = prev_class;
+			continue;
 		}
 
 		class = kzalloc(sizeof(struct size_class), GFP_KERNEL);
@@ -2378,6 +2180,8 @@ struct zs_pool *zs_create_pool(const char *name)
 		}
 
 		prev_class = class;
+		prev_pages_per_zspage = pages_per_zspage;
+		prev_objs_per_zspage = objs_per_zspage;
 	}
 
 	/* debug only, don't abort if it fails */
@@ -2431,18 +2235,17 @@ void zs_destroy_pool(struct zs_pool *pool)
 	kfree(pool);
 }
 
+static enum cpuhp_state zs_cpuhp_state = CPUHP_INVALID;
+
 int __init zs_init(void)
 {
 	int ret;
 
-	ret = cpuhp_setup_state(CPUHP_MM_ZS_PREPARE, "mm/zsmalloc:prepare",
+	ret = cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "mm/xr_zsmalloc:prepare",
 				zs_cpu_prepare, zs_cpu_dead);
-	if (ret)
+	if (ret < 0)
 		goto out;
-
-#ifdef CONFIG_ZPOOL
-	zpool_register_driver(&zs_zpool_driver);
-#endif
+	zs_cpuhp_state = (enum cpuhp_state)ret;
 
 	zs_stat_init();
 
@@ -2452,12 +2255,12 @@ out:
 	return ret;
 }
 
-void __exit zs_exit(void)
+void zs_exit(void)
 {
-#ifdef CONFIG_ZPOOL
-	zpool_unregister_driver(&zs_zpool_driver);
-#endif
-	cpuhp_remove_state(CPUHP_MM_ZS_PREPARE);
+	if (zs_cpuhp_state != CPUHP_INVALID) {
+		cpuhp_remove_state(zs_cpuhp_state);
+		zs_cpuhp_state = CPUHP_INVALID;
+	}
 
 	zs_stat_exit();
 }

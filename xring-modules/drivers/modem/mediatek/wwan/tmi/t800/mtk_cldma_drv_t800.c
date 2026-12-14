@@ -759,7 +759,7 @@ static int mtk_cldma_isr(int irq_id, void *param)
 				if (!(txq_xfer_done & (1 << i)))
 					continue;
 				txq = hw->txq[i];
-				if (txq) {
+				if (txq && hw->wq) {
 					if (queue_work(hw->wq, &txq->tx_done_work))
 						mtk_pm_ds_try_lock(hw->mdev, MTK_USER_CTRL);
 				}
@@ -799,7 +799,7 @@ static int mtk_cldma_isr(int irq_id, void *param)
 				rxq = hw->rxq[i];
 				if (rxq) {
 					mtk_cldma_rx_calculate_freq(&rxq->freq_stat);
-					if (queue_work(hw->wq, &rxq->rx_done_work)) {
+					if (hw->wq && queue_work(hw->wq, &rxq->rx_done_work)) {
 						__pm_stay_awake(rxq->ws);
 						mtk_pm_ds_try_lock(hw->mdev, MTK_USER_CTRL);
 					}
@@ -819,8 +819,9 @@ static int mtk_cldma_hw_init_t800(struct cldma_dev *cd, int hif_id)
 	char pool_name[DMA_POOL_NAME_LEN];
 	struct cldma_hw *hw;
 	unsigned int flag;
+	int ret;
 
-	if (!cd || hif_id == NR_CLDMA)
+	if (!cd || (hif_id != CLDMA0 && hif_id != CLDMA1))
 		return -EINVAL;
 
 	if (cd->cldma_hw[hif_id])
@@ -835,8 +836,10 @@ static int mtk_cldma_hw_init_t800(struct cldma_dev *cd, int hif_id)
 	hw->hif_id = ((CLDMA_CLASS_ID) << 8) + hif_id;
 	snprintf(pool_name, DMA_POOL_NAME_LEN, "cldma%d_pool_%s", hw->hif_id, hw->mdev->dev_str);
 	hw->dma_pool = dma_pool_create(pool_name, hw->mdev->dev, sizeof(union gpd), 64, 0);
-	if (!hw->dma_pool)
-		goto err_exit;
+	if (!hw->dma_pool) {
+		ret = -ENOMEM;
+		goto err_free_hw;
+	}
 
 	switch (hif_id) {
 	case CLDMA0:
@@ -848,11 +851,22 @@ static int mtk_cldma_hw_init_t800(struct cldma_dev *cd, int hif_id)
 		hw->base_addr = CLDMA1_BASE_ADDR;
 		break;
 	default:
-		goto free_mem;
+		ret = -EINVAL;
+		goto err_destroy_pool;
+	}
+
+	if (hw->pci_ext_irq_id < 0) {
+		ret = hw->pci_ext_irq_id;
+		goto err_destroy_pool;
 	}
 
 	flag = WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI;
 	hw->wq = alloc_workqueue("cldma%d_workq_%s", flag, 0, hif_id, hw->mdev->dev_str);
+	if (!hw->wq) {
+		MTK_ERR(hw->mdev, "CLDMA%d failed to allocate workqueue\n", hif_id);
+		ret = -ENOMEM;
+		goto err_destroy_pool;
+	}
 
 	cldma_dbgfs_init(hw);
 	mtk_cldma_hw_init(hw->mdev, hw->base_addr);
@@ -861,31 +875,39 @@ static int mtk_cldma_hw_init_t800(struct cldma_dev *cd, int hif_id)
 	mtk_hw_mask_irq(hw->mdev, hw->pci_ext_irq_id);
 	mtk_hw_clear_irq(hw->mdev, hw->pci_ext_irq_id);
 
-	/* register CLDMA interrupt handler */
-	mtk_hw_register_irq(hw->mdev, hw->pci_ext_irq_id, mtk_cldma_isr, hw);
+	/* register CLDMA interrupt handler only after all queues and resources are ready */
+	ret = mtk_hw_register_irq(hw->mdev, hw->pci_ext_irq_id, mtk_cldma_isr, hw);
+	if (ret) {
+		MTK_ERR(hw->mdev, "CLDMA%d failed to register irq: %d\n", hif_id, ret);
+		goto err_destroy_wq;
+	}
+
+	cd->cldma_hw[hif_id] = hw;
+	mtk_cldma_irq_registed = false;
+	if (hif_id == CLDMA0)
+		cldma0_irq_registed = true;
+	else if (hif_id == CLDMA1)
+		cldma1_irq_registed = true;
+	if (cldma0_irq_registed && cldma1_irq_registed)
+		mtk_cldma_irq_registed = true;
 
 	/* unmask PCI CLDMA L1 interrupt */
 	mtk_hw_unmask_irq(hw->mdev, hw->pci_ext_irq_id);
 
-	mtk_cldma_irq_registed = false;
-        if (hif_id == CLDMA0)
-                cldma0_irq_registed = true;
-        else if (hif_id == CLDMA1)
-                cldma1_irq_registed = true;
-	if (cldma0_irq_registed && cldma1_irq_registed)
-		mtk_cldma_irq_registed = true;
-	cd->cldma_hw[hif_id] = hw;
 	MTK_INFO(hw->mdev, "CLDMA%d init done\n", hif_id);
 	return 0;
 
-free_mem:
+err_destroy_wq:
+	cldma_dbgfs_exit(hw);
+	destroy_workqueue(hw->wq);
+	hw->wq = NULL;
+err_destroy_pool:
 	dma_pool_destroy(hw->dma_pool);
-err_exit:
-	mtk_hw_mask_irq(hw->mdev, hw->pci_ext_irq_id);
-	mtk_hw_unregister_irq(hw->mdev, hw->pci_ext_irq_id);
+	hw->dma_pool = NULL;
+err_free_hw:
 	devm_kfree(hw->mdev->dev, hw);
 
-	return -EIO;
+	return ret;
 }
 
 static int mtk_cldma_hw_exit_t800(struct cldma_dev *cd, int hif_id)
@@ -895,19 +917,22 @@ static int mtk_cldma_hw_exit_t800(struct cldma_dev *cd, int hif_id)
 	int virq_id;
 	int i;
 
-	if (!cd || hif_id == NR_CLDMA)
+	if (!cd || (hif_id != CLDMA0 && hif_id != CLDMA1))
 		return -EINVAL;
 
 	if (!cd->cldma_hw[hif_id])
 		return 0;
 
-	/* free cldma descriptor */
+	/* stop and unregister interrupt before draining queues and freeing descriptors */
 	hw = cd->cldma_hw[hif_id];
 	mdev = cd->trans->mdev;
 	virq_id = mtk_hw_get_virq_id(mdev, hw->pci_ext_irq_id);
 	if (!mtk_hw_mmio_check(mdev))
 		mtk_hw_mask_irq(mdev, hw->pci_ext_irq_id);
 	synchronize_irq(virq_id);
+	mtk_hw_unregister_irq(mdev, hw->pci_ext_irq_id);
+	synchronize_irq(virq_id);
+
 	for (i = 0; i < HW_QUEUE_NUM; i++) {
 		if (hw->txq[i])
 			cd->hw_ops->txq_free(hw, hw->txq[i]->vqno);
@@ -916,18 +941,22 @@ static int mtk_cldma_hw_exit_t800(struct cldma_dev *cd, int hif_id)
 	}
 
 	cldma_dbgfs_exit(hw);
-	flush_workqueue(hw->wq);
-	destroy_workqueue(hw->wq);
-	dma_pool_destroy(hw->dma_pool);
-	mtk_hw_unregister_irq(mdev, hw->pci_ext_irq_id);
+	if (hw->wq) {
+		flush_workqueue(hw->wq);
+		destroy_workqueue(hw->wq);
+		hw->wq = NULL;
+	}
+	if (hw->dma_pool) {
+		dma_pool_destroy(hw->dma_pool);
+		hw->dma_pool = NULL;
+	}
 	mtk_cldma_irq_registed = false;
-	mtk_hw_mask_irq(mdev, hw->pci_ext_irq_id);
-        if (hif_id == CLDMA0) 
+	if (hif_id == CLDMA0)
 		cldma0_irq_registed = false;
 	else if (hif_id == CLDMA1)
 		cldma1_irq_registed = false;
-	devm_kfree(mdev->dev, hw);
 	cd->cldma_hw[hif_id] = NULL;
+	devm_kfree(mdev->dev, hw);
 	MTK_INFO(mdev, "CLDMA%d exit done\n", hif_id);
 
 	return 0;

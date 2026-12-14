@@ -59,6 +59,6 @@ unsigned int zs_lookup_class_index(struct zs_pool *pool, unsigned int size);
 void zs_pool_stats(struct zs_pool *pool, struct zs_pool_stats *stats);
 
 int __init zs_init(void);
-void __exit zs_exit(void);
+void zs_exit(void);
 
 #endif

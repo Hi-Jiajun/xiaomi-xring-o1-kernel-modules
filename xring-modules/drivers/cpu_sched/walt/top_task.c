@@ -95,7 +95,7 @@ void update_top_tasks(struct task_struct *p, struct rq *rq,
 		u32 old_curr_window, int new_window, bool full_window)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 	u8 curr = wrq->curr_table;
 	u8 prev = 1 - curr;
 	u8 *curr_table = wrq->top_tasks[curr];
@@ -241,7 +241,7 @@ void migrate_top_tasks_subtraction(struct task_struct *p, struct rq *src_rq)
 {
 	int index;
 	int top_index;
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 	u32 curr_window = wts->curr_window;
 	u32 prev_window = wts->prev_window;
 	struct walt_rq *src_wrq = &per_cpu(walt_rq, cpu_of(src_rq));
@@ -283,7 +283,7 @@ void migrate_top_tasks_subtraction(struct task_struct *p, struct rq *src_rq)
 void migrate_top_tasks_addition(struct task_struct *p, struct rq *rq)
 {
 	int index;
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 	u32 curr_window = wts->curr_window;
 	u32 prev_window = wts->prev_window;
 	struct walt_rq *dst_wrq = &per_cpu(walt_rq, cpu_of(rq));

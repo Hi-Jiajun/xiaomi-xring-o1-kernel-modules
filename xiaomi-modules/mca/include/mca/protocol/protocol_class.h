@@ -51,10 +51,18 @@ enum adp_icon_type {
 	ADP_ICON_TYPE_SUPER = 4,
 };
 
-/* Unified adapter_power_cap (sizeof == 0xd0 == 208 bytes verified in OS4 mca_protocol_pd_class.ko) */
+/*
+ * Unified adapter_power_cap (sizeof == 0xd0 == 208 bytes).
+ * Field offsets and types verified by disassembly of OS4.0.5.0 stock
+ * mca_protocol_pd_class.ko, ex_pd_protocol.ko, mca_strategy_quickchg.ko,
+ * and mca_strategy_buckchg.ko, and exact gendwarfksyms --stable CRC match:
+ *   protocol_class_pd_get_cap            = 0xd78b83c4
+ *   protocol_class_get_adapter_power_cap = 0x81224d68
+ */
 struct adapter_power_cap {
-	int min_voltage;
+	int min_current;
 	int max_current;
+	int min_voltage;
 	int max_voltage;
 	int max_power;
 	uint8_t selected_cap_idx;
@@ -68,7 +76,6 @@ struct adapter_power_cap {
 	int minwatt[ADAPTER_CAP_MAX_NR];
 	uint8_t type[ADAPTER_CAP_MAX_NR];
 	int info[ADAPTER_CAP_MAX_NR];
-	int reserved;
 };
 
 struct adapter_power_cap_info {

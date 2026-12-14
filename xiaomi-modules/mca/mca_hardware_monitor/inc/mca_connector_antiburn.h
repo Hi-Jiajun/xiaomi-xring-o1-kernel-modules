@@ -20,6 +20,9 @@
 #ifndef __CONNECTOR_ANTIBURN_H__
 #define __CONNECTOR_ANTIBURN_H__
 
+#include <linux/ktime.h>
+#include <linux/types.h>
+
 
 enum connector_antiburn_attr_list {
 	CONNECTOR_PROP_TEMP_1,
@@ -71,6 +74,11 @@ struct connector_antiburn {
 
 	struct delayed_work monitor_work;
 	struct wakeup_source *anti_wake_lock;
+	bool temp_valid[CONNECTOR_PROP_TEMP_MAX];
+	bool last_temp_valid[CONNECTOR_PROP_TEMP_MAX];
+	bool rate_valid[CONNECTOR_PROP_TEMP_MAX];
+	int last_connector_temp[CONNECTOR_PROP_TEMP_MAX];
+	ktime_t last_sample_time[CONNECTOR_PROP_TEMP_MAX];
 };
 
 #endif /* __CONNECTOR_ANTIBURN_H__ */

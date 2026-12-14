@@ -54,6 +54,7 @@ config ZRAM_DEF_COMP
 	default "lzo-rle" if XRING_ZRAM_DEF_COMP_LZORLE
 	default "zstd" if XRING_ZRAM_DEF_COMP_ZSTD
 	default "lz4" if XRING_ZRAM_DEF_COMP_LZ4
+	default "lz4p" if XRING_ZRAM_DEF_COMP_LZ4P
 	default "lzo" if XRING_ZRAM_DEF_COMP_LZO
 	default "lz4hc" if XRING_ZRAM_DEF_COMP_LZ4HC
 	default "842" if XRING_ZRAM_DEF_COMP_842
@@ -107,5 +108,14 @@ config XRING_ZRAM_LZ4P
 	help
 	  Choose this option to enable zram lz4p.
 	  When enable this option, ZRAM enables LZ4P compress and decompress algorithm.
+
+config XRING_ZRAM_LZ4P_NEON_ASM
+	bool "Enable ARM64 NEON assembly fast path for XRING LZ4P"
+	default n
+	depends on XRING_ZRAM_LZ4P && ARM64 && KERNEL_MODE_NEON
+	help
+	  Use ARM64 NEON assembly routines wrapped in Linux 6.18 scoped_ksimd().
+	  Leave disabled for out-of-tree GKI builds where kernel_neon_begin and
+	  kernel_neon_end are trimmed by CONFIG_TRIM_UNUSED_KSYMS.
 
 source "../xring-modules/drivers/zram/zsmalloc/Kconfig"

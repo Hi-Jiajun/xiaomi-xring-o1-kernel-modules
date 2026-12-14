@@ -193,7 +193,7 @@ static int perf_actuator_set_peri_rate(void __user *uarg)
 	if (copy_from_user(&rate, uarg, sizeof(unsigned int)))
 		return -EFAULT;
 
-	return peribus_set_rate(rate);
+	return peribus_set_rate(0, rate);
 }
 
 void perf_actuator_common_init(void);

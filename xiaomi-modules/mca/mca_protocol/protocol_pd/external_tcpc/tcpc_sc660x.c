@@ -18,6 +18,10 @@
  */
 
 #include <linux/init.h>
+#include <linux/atomic.h>
+#include <linux/mutex.h>
+#include <linux/rwsem.h>
+#include <linux/sched.h>
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/slab.h>
@@ -182,6 +186,30 @@ static int sc660x_read_device(void *client, u32 reg, int len, void *dst)
     return ret;
 }
 
+enum sc660x_shutdown_phase {
+    SC660X_PHASE_ACTIVE = 0,
+    SC660X_PHASE_SHUTTING_DOWN = 1,
+    SC660X_PHASE_SHUTDOWN_DONE = 2,
+};
+
+static DEFINE_MUTEX(sc660x_shutdown_lock);
+static DECLARE_RWSEM(sc660x_write_rwsem);
+static atomic_t sc660x_shutdown_state = ATOMIC_INIT(SC660X_PHASE_ACTIVE);
+static atomic_long_t sc660x_shutdown_owner = ATOMIC_LONG_INIT(0);
+
+static bool sc660x_write_blocked(void)
+{
+    int state = atomic_read_acquire(&sc660x_shutdown_state);
+
+    if (likely(state == SC660X_PHASE_ACTIVE))
+        return false;
+    if (state == SC660X_PHASE_SHUTTING_DOWN &&
+        (unsigned long)atomic_long_read(&sc660x_shutdown_owner) ==
+        (unsigned long)current)
+        return false;
+    return true;
+}
+
 static int sc660x_write_device(void *client, u32 reg, int len, const void *src)
 {
     struct i2c_client *i2c = client;
@@ -189,9 +217,17 @@ static int sc660x_write_device(void *client, u32 reg, int len, const void *src)
     u64 t1 = 0, t2 = 0;
 
     while (1) {
+        if (sc660x_write_blocked())
+            return -1;
+        down_read(&sc660x_write_rwsem);
+        if (sc660x_write_blocked()) {
+            up_read(&sc660x_write_rwsem);
+            return -1;
+        }
         t1 = local_clock();
         ret = i2c_smbus_write_i2c_block_data(i2c, reg, len, src);
         t2 = local_clock();
+        up_read(&sc660x_write_rwsem);
         mca_log_info("%s del = %lluus, reg = %02X, len = %d, val = 0x%08X\n",
                 __func__, (t2 - t1) / NSEC_PER_USEC, reg, len,
                 sc660x_peek_log_val(src, len));
@@ -919,27 +955,34 @@ int sc660x_set_watchdog(struct tcpc_device *tcpc, bool en)
 
 static int sc660x_tcpc_deinit(struct tcpc_device *tcpc)
 {
+    int ret;
 #ifdef CONFIG_RT_REGMAP
     struct sc660x *sc = tcpc_get_dev_data(tcpc);
 #endif /* CONFIG_RT_REGMAP */
 
 #ifdef CONFIG_TCPC_SHUTDOWN_CC_DETACH
 	if (tcpc->anti_is_trigger) {
-		sc660x_i2c_write8(tcpc, SC660X_REG_RST_CTRL, 1);
+		ret = sc660x_i2c_write8(tcpc, SC660X_REG_RST_CTRL, 1);
 	} else {
-		sc660x_set_cc(tcpc, TYPEC_CC_DRP);
-		sc660x_set_cc(tcpc, TYPEC_CC_OPEN);
+		ret = sc660x_set_cc(tcpc, TYPEC_CC_DRP);
+		if (ret < 0)
+			mca_log_err("%s set CC_DRP fail(%d)\n", __func__, ret);
+		ret = sc660x_set_cc(tcpc, TYPEC_CC_OPEN);
+		if (ret < 0)
+			mca_log_err("%s set CC_OPEN fail(%d)\n", __func__, ret);
 		mdelay(150);
-		sc660x_i2c_write8(tcpc, SC660X_REG_RST_CTRL, 1);
+		ret = sc660x_i2c_write8(tcpc, SC660X_REG_RST_CTRL, 1);
 	}
 #else
-    sc660x_i2c_write8(tcpc, SC660X_REG_RST_CTRL, 1);
+    ret = sc660x_i2c_write8(tcpc, SC660X_REG_RST_CTRL, 1);
 #endif	/* CONFIG_TCPC_SHUTDOWN_CC_DETACH */
+    if (ret < 0)
+        mca_log_err("%s reset write fail(%d)\n", __func__, ret);
 #ifdef CONFIG_RT_REGMAP
     rt_regmap_cache_reload(sc->m_dev);
 #endif /* CONFIG_RT_REGMAP */
 
-    return 0;
+    return ret;
 }
 
 #if IS_ENABLED(CONFIG_USB_POWER_DELIVERY)
@@ -1254,6 +1297,12 @@ static int sc660x_i2c_probe(struct i2c_client *client)
     int ret = 0, chip_id;
     bool use_dt = client->dev.of_node;
 
+    mutex_lock(&sc660x_shutdown_lock);
+    down_write(&sc660x_write_rwsem);
+    atomic_long_set(&sc660x_shutdown_owner, 0);
+    atomic_set_release(&sc660x_shutdown_state, SC660X_PHASE_ACTIVE);
+    up_write(&sc660x_write_rwsem);
+    mutex_unlock(&sc660x_shutdown_lock);
     mca_log_info("%s (%s)\n", __func__, SC660X_DRV_VER);
     if (i2c_check_functionality(client->adapter,
             I2C_FUNC_SMBUS_I2C_BLOCK | I2C_FUNC_SMBUS_BYTE_DATA))
@@ -1362,17 +1411,49 @@ static const struct dev_pm_ops sc660x_pm_ops = {
 
 static void sc660x_shutdown(struct i2c_client *client)
 {
-    struct sc660x *sc = i2c_get_clientdata(client);
+    struct sc660x *sc = client ? i2c_get_clientdata(client) : NULL;
+    int ret = 0;
+
+    mutex_lock(&sc660x_shutdown_lock);
+    if (sc != NULL && sc->irq)
+        disable_irq(sc->irq);
+
+    /*
+     * Publish SHUTTING_DOWN and owner BEFORE acquiring the write lock so
+     * incoming external writers bail out immediately on the fast path
+     * without starving down_write() under heavy contention, then acquire
+     * and release the leaf rwsem solely to drain every already-in-flight
+     * external SMBus write BEFORE resetting TCPC. Releasing the rwsem
+     * before tcpm_shutdown() prevents lock inversion with external_tcpc
+     * and rt_regmap while allowing only this shutdown owner to reset.
+     */
+    atomic_long_set(&sc660x_shutdown_owner, (long)(unsigned long)current);
+    atomic_set_release(&sc660x_shutdown_state, SC660X_PHASE_SHUTTING_DOWN);
+    down_write(&sc660x_write_rwsem);
+    up_write(&sc660x_write_rwsem);
 
     /* Please reset IC here */
-    if (sc != NULL) {
-        if (sc->irq)
-            disable_irq(sc->irq);
-        tcpm_shutdown(sc->tcpc);
-    } else {
-        i2c_smbus_write_byte_data(
+    if (sc != NULL && sc->tcpc != NULL) {
+        ret = tcpm_shutdown(sc->tcpc);
+        if (ret < 0)
+            mca_log_err("%s tcpm_shutdown fail(%d)\n", __func__, ret);
+    } else if (client != NULL) {
+        down_read(&sc660x_write_rwsem);
+        ret = i2c_smbus_write_byte_data(
             client, SC660X_REG_RST_CTRL, 0x01);
+        up_read(&sc660x_write_rwsem);
+        if (ret < 0)
+            mca_log_err("%s fallback reset write fail(%d)\n",
+                        __func__, ret);
+    } else {
+        mca_log_err("%s null i2c client on shutdown\n", __func__);
     }
+
+    atomic_set_release(&sc660x_shutdown_state, SC660X_PHASE_SHUTDOWN_DONE);
+    down_write(&sc660x_write_rwsem);
+    atomic_long_set(&sc660x_shutdown_owner, 0);
+    up_write(&sc660x_write_rwsem);
+    mutex_unlock(&sc660x_shutdown_lock);
 }
 
 static const struct i2c_device_id sc660x_id_table[] = {

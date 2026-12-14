@@ -1,4 +1,9 @@
-obj-$(CONFIG_XRING_QOS_SCHED) := xr-qs.o
-xr-qs-$(CONFIG_XRING_QOS_SCHED) := qs.o sl.o
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Clean-room OS-CPU QoS Scheduler & Speedlock module (os_cpu_qs.ko).
+# Scoped strictly to xring-modules/drivers/cpu_sched/qis/qs/.
 
-ccflags-y += -I$(KERNEL_SRC)/../xring-modules/include
+obj-$(CONFIG_XRING_QOS_SCHED) := os_cpu_qs.o
+os_cpu_qs-y := qs.o sl.o
+
+ccflags-y += -I$(srctree) -I$(src)

@@ -15,7 +15,7 @@ static inline bool is_ed_task_wait(struct task_struct *p,
 				   struct walt_rq *wrq,
 				   struct walt_related_thread_group *grp)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	u64 thres = grp ? grp->xr_ed_wait_thres : wrq->ed_wait_thres;
 
 	if (thres && wts->xr_runnable_sum >= thres) {
@@ -32,7 +32,7 @@ static inline bool is_ed_task_run(struct task_struct *p,
 				  struct walt_related_thread_group *grp,
 				  u64 wallclock)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	u64 delta = wallclock - max(wts->last_wake_ts, wts->last_enqueued_ts);
 	u64 thres = 0;
 
@@ -79,14 +79,14 @@ bool is_ed_task_present(struct rq *rq, u64 wallclock, struct task_struct *deq_ta
 
 	wrq->ed_task = NULL;
 
-	if (!is_ed_enabled() || !rq->cfs.h_nr_running)
+	if (!is_ed_enabled() || !rq->cfs.h_nr_runnable)
 		return false;
 
 	list_for_each_entry(p, &rq->cfs_tasks, se.group_node) {
 		if (!loop_max)
 			break;
 
-		if (p == deq_task)
+		if (p == deq_task || p->se.sched_delayed)
 			continue;
 		if (is_ed_task(p, wrq, wallclock)) {
 			wrq->ed_task = p;
@@ -101,7 +101,7 @@ bool is_ed_task_present(struct rq *rq, u64 wallclock, struct task_struct *deq_ta
 
 void sched_stat_wait(void *unused, struct task_struct *p, u64 delta)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 
 	if (unlikely(walt_disabled))
 		return;

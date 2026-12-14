@@ -59,6 +59,7 @@ struct mca_vbat_ovp_mon_dev {
 	int fg_type;
 	int fake_vbat_ovp_status;
 	int batt_ovp_status;
+	int vbat_ovp_triggered;
 	bool support_global_fv;
 };
 

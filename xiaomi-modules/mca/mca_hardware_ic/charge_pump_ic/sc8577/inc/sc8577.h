@@ -294,6 +294,7 @@ struct sc8577_device {
 	int irq_gpio;
 	int irq;
 	int nlpm_gpio;
+	bool protection_ready;
 };
 
 union cp_propval {

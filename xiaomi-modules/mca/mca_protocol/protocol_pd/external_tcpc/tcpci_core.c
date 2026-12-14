@@ -328,6 +328,11 @@ static int tcpc_match_device_by_name(struct device *dev, const void *data)
 	return strcmp(tcpc->desc.name, name) == 0;
 }
 
+/*
+ * Note: class_find_device() increments the reference count on &tcpc->dev via
+ * get_device(). Callers must balance this with put_device(&tcpc->dev) after
+ * unregistering notifiers and cancelling any work that accesses tcpc.
+ */
 struct tcpc_device *tcpc_dev_get_by_name(const char *name)
 {
 	struct device *dev = class_find_device(tcpc_class,
@@ -608,6 +613,9 @@ static int __add_wrapper_to_managed_res_list(struct tcpc_device *tcp_dev,
 	return 0;
 }
 
+static int __unregister_tcp_dev_notifier(struct tcpc_device *tcp_dev,
+	struct notifier_block *nb, uint8_t idx);
+
 static int __register_tcp_dev_notifier(struct tcpc_device *tcp_dev,
 	struct notifier_block *nb, uint8_t idx)
 {
@@ -628,8 +636,13 @@ static int __register_tcp_dev_notifier(struct tcpc_device *tcp_dev,
 	}
 	retval = __add_wrapper_to_managed_res_list(
 				tcp_dev, nb_wrapper, nb, idx);
-	if (retval < 0)
+	if (retval < 0) {
 		mca_log_err("Failed to add resource to manager(%d)\n", retval);
+		srcu_notifier_chain_unregister(
+			tcp_dev->evt_nh + idx, &nb_wrapper->stub_nb);
+		devm_kfree(&tcp_dev->dev, nb_wrapper);
+		return retval;
+	}
 
 	return 0;
 }
@@ -648,19 +661,32 @@ int register_tcp_dev_notifier(struct tcpc_device *tcp_dev,
 			struct notifier_block *nb, uint8_t flags)
 {
 	int ret = 0, i = 0;
+	uint8_t valid_flags = flags & TCP_NOTIFY_TYPE_ALL;
+	uint8_t reg_mask = 0;
 
-	if (__is_mulit_bits_set(flags)) {
+	if (!tcp_dev || !nb)
+		return -EINVAL;
+
+	if (__is_mulit_bits_set(valid_flags)) {
 		for (i = 0; i < TCP_NOTIFY_IDX_NR; i++) {
-			if (flags & (1 << i)) {
+			if (valid_flags & (1U << i)) {
 				ret = __register_tcp_dev_notifier(
 							tcp_dev, nb, i);
-				if (ret < 0)
+				if (ret < 0) {
+					while (i > 0) {
+						i--;
+						if (reg_mask & (1U << i))
+							(void)__unregister_tcp_dev_notifier(
+								tcp_dev, nb, i);
+					}
 					return ret;
+				}
+				reg_mask |= (1U << i);
 			}
 		}
 	} else { /* single bit */
 		for (i = 0; i < TCP_NOTIFY_IDX_NR; i++) {
-			if (flags & (1 << i)) {
+			if (valid_flags & (1U << i)) {
 				ret = srcu_notifier_chain_register(
 				&tcp_dev->evt_nh[i], nb);
 				break;
@@ -677,24 +703,23 @@ static void *__remove_wrapper_from_managed_res_list(
 	struct tcpc_device *tcp_dev, void *key, int prv_id)
 {
 	void *retval = NULL;
-	struct tcpc_managed_res *mres = tcp_dev->mr_head;
+	struct tcpc_managed_res *mres;
 	struct tcpc_managed_res *prev = NULL;
 
 	mutex_lock(&tcp_dev->mr_lock);
-	if (mres) {
-		while (mres) {
-			if (mres->key == key && mres->prv_id == prv_id) {
-				retval = mres->res;
-				if (prev)
-					prev->next = mres->next;
-				else
-					tcp_dev->mr_head = NULL;
-				devm_kfree(&tcp_dev->dev, mres);
-				break;
-			}
-			prev = mres;
-			mres = mres->next;
+	mres = tcp_dev->mr_head;
+	while (mres) {
+		if (mres->key == key && mres->prv_id == prv_id) {
+			retval = mres->res;
+			if (prev)
+				prev->next = mres->next;
+			else
+				tcp_dev->mr_head = mres->next;
+			devm_kfree(&tcp_dev->dev, mres);
+			break;
 		}
+		prev = mres;
+		mres = mres->next;
 	}
 	mutex_unlock(&tcp_dev->mr_lock);
 
@@ -721,19 +746,23 @@ static int __unregister_tcp_dev_notifier(struct tcpc_device *tcp_dev,
 int unregister_tcp_dev_notifier(struct tcpc_device *tcp_dev,
 				struct notifier_block *nb, uint8_t flags)
 {
-	int i = 0, ret = 0;
+	int i, ret = 0, first_err = 0;
+	uint8_t valid_flags = flags & TCP_NOTIFY_TYPE_ALL;
 
-	for (i = 0; i < TCP_NOTIFY_IDX_NR; i++) {
-		if (flags & (1 << i)) {
+	if (!tcp_dev || !nb)
+		return -EINVAL;
+
+	for (i = TCP_NOTIFY_IDX_NR - 1; i >= 0; i--) {
+		if (valid_flags & (1U << i)) {
 			ret = __unregister_tcp_dev_notifier(tcp_dev, nb, i);
 			if (ret == -ENOENT)
 				ret = srcu_notifier_chain_unregister(
 					tcp_dev->evt_nh + i, nb);
-			if (ret < 0)
-				return ret;
+			if (ret < 0 && !first_err)
+				first_err = ret;
 		}
 	}
-	return ret;
+	return first_err;
 }
 EXPORT_SYMBOL(unregister_tcp_dev_notifier);
 

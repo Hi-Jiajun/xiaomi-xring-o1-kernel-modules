@@ -6,6 +6,7 @@
 #ifndef _WALT_H
 #define _WALT_H
 
+#include <linux/arch_topology.h>
 #include <linux/cgroup.h>
 #include <linux/cpuidle.h>
 #include <linux/pm_qos.h>
@@ -20,7 +21,6 @@
 #endif
 
 #include "../../../kernel/sched/sched.h"
-#include "../../../fs/proc/internal.h"
 
 #include <soc/xring/walt.h>
 #include "xr_walt.h"
@@ -157,6 +157,7 @@ struct walt_rq {
 	u64			frame_util;
 	u64			frame_load;
 	unsigned long		prev_capacity;
+	unsigned long		cpu_capacity_orig;
 	struct group_cpu_time	grp_time;
 	struct load_subtractions load_subs[NUM_TRACKED_WINDOWS];
 	DECLARE_BITMAP_ARRAY(top_tasks_bitmap,
@@ -175,6 +176,9 @@ struct walt_rq {
 	u32			ed_run_thres;
 	u32			ed_wait_thres;
 	u32			ed_first_run_thres;
+	bool			clk_wrap;
+	u64			clk_wrap_prev;
+	u64			clk_wrap_next;
 };
 
 DECLARE_PER_CPU(struct walt_rq, walt_rq);
@@ -206,6 +210,7 @@ struct walt_sched_cluster {
 	unsigned int		cur_freq;
 	unsigned int		max_possible_freq;
 	unsigned int		max_freq;
+	unsigned long		vote_cap;
 	u64			aggr_grp_load;
 	unsigned long		util_to_cost[SCHED_CAPACITY_SCALE];
 #if IS_ENABLED(CONFIG_XRING_DYN_EM)
@@ -265,10 +270,21 @@ extern int walt_rt_find_best_cpu(struct task_struct *task);
 extern void check_for_rt_migration(struct rq *rq, struct task_struct *p);
 
 /* walt early detected task interface */
+/* Linux 6.18 EEVDF delayed-dequeue tasks stay queued with p->on_rq == 1 */
+static inline bool walt_task_on_rq(struct task_struct *p)
+{
+	return READ_ONCE(p->on_rq) && !p->se.sched_delayed;
+}
+
+static inline bool walt_task_on_rq_queued(struct task_struct *p)
+{
+	return task_on_rq_queued(p) && !p->se.sched_delayed;
+}
+
 #define NEW_TASK_ACTIVE_TIME			100000000
 static inline bool is_new_task(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return wts->active_time < NEW_TASK_ACTIVE_TIME;
 }
@@ -384,7 +400,21 @@ extern unsigned int sysctl_sched_ravg_window_nr_ticks;
 extern unsigned int sysctl_sched_walt_rotate_big_tasks;
 extern unsigned int sysctl_sched_task_unfilter_period;
 extern unsigned int sysctl_sched_sync_hint_enable;
+extern unsigned int sysctl_sched_rt_sync_hint_enable;
 extern unsigned int sysctl_sched_asymcap_boost;
+#define WALT_MAX_RSV_TASKS		10
+extern unsigned int __read_mostly sysctl_rsv_task[WALT_MAX_RSV_TASKS];
+extern unsigned int __read_mostly sysctl_rsv_track_rt;
+extern unsigned int sysctl_vote_freq[MAX_CLUSTERS];
+extern cpumask_t rt_cpu_mask;
+extern void walt_trace_fair_arrival(struct task_struct *p, int wake_flags);
+extern void walt_trace_rt_arrival(struct task_struct *p, int wake_flags);
+extern is_qi_task_fn is_qi_task_cb;
+extern unsigned long capacity_orig_of(int cpu);
+static inline unsigned long walt_thermal_pressure(int cpu)
+{
+	return READ_ONCE(per_cpu(hw_pressure, cpu));
+}
 extern void walt_tunables(void);
 extern void walt_update_group_thresholds(void);
 extern void sched_window_nr_ticks_change(void);
@@ -398,6 +428,7 @@ extern cpumask_t cpus_for_sbt_pause;
 extern unsigned int sysctl_sched_sbt_delay_windows;
 
 DECLARE_PER_CPU(u64, idle_entry_time);
+DECLARE_PER_CPU(u64, idle_wakeup_time);
 
 /* WALT cpufreq interface */
 
@@ -491,7 +522,7 @@ static inline unsigned long capacity_curr_of(int cpu)
 
 static inline unsigned long task_util(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return wts->demand_scaled;
 }
@@ -635,7 +666,7 @@ static inline int same_freq_domain(int src_cpu, int dst_cpu)
 
 static inline unsigned long task_util_est(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return wts->demand_scaled;
 }
@@ -656,7 +687,7 @@ static inline unsigned long uclamp_task_util(struct task_struct *p)
 
 static inline int per_task_boost(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	if (wts->boost_period) {
 		if (walt_sched_clock() > wts->boost_expires) {
@@ -748,7 +779,7 @@ static inline bool is_suh_max(void)
 #define DEFAULT_CGROUP_COLOC_ID 1
 static inline bool walt_should_kick_upmigrate(struct task_struct *p, int cpu)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	struct walt_related_thread_group *rtg = wts->grp;
 
 	if (is_suh_max() && rtg && rtg->id == DEFAULT_CGROUP_COLOC_ID &&
@@ -772,7 +803,7 @@ static inline unsigned int walt_nr_rtg_high_prio(int cpu)
 
 static inline bool task_in_related_thread_group(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return (rcu_access_pointer(wts->grp) != NULL);
 }
@@ -865,7 +896,7 @@ static inline unsigned int cpu_max_freq(int cpu)
 
 static inline unsigned int task_load(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return wts->demand;
 }
@@ -879,7 +910,7 @@ static inline bool task_rtg_high_prio(struct task_struct *p)
 static inline struct walt_related_thread_group
 *task_related_thread_group(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return rcu_dereference(wts->grp);
 }
@@ -930,11 +961,6 @@ static inline void walt_irq_work_queue(struct irq_work *work)
 		irq_work_queue_on(work, cpumask_any(cpu_online_mask));
 }
 
-static inline struct task_group *css_tg(struct cgroup_subsys_state *css)
-{
-	return css ? container_of(css, struct task_group, css) : NULL;
-}
-
 /*
  * The policy of a RT boosted task (via PI mutex) still indicates it is
  * a fair task, so use prio check as well. The prio check alone is not
@@ -956,7 +982,7 @@ extern int sched_long_running_rt_task_ms_handler(const struct ctl_table *table, 
 
 static inline void walt_flag_set(struct task_struct *p, enum walt_flags feature, bool set)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	if (set)
 		wts->flags |= 1 << feature;
@@ -966,7 +992,7 @@ static inline void walt_flag_set(struct task_struct *p, enum walt_flags feature,
 
 static inline bool walt_flag_test(struct task_struct *p, enum walt_flags feature)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 
 	return !!(wts->flags & (1 << feature));
 }

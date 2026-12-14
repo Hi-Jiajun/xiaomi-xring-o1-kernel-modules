@@ -67,5 +67,6 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 ## 5. License & Compliance
 
 - **License**: `GPL-2.0-only` (see [`LICENSE`](LICENSE)).
+- **Third-Party Upstream Provenance**: Full byte-verified attribution, license basis, and firmware-array disposition for all MiCode upstream headers are documented in [`THIRD_PARTY_PROVENANCE.md`](THIRD_PARTY_PROVENANCE.md) (and [`sibling-recovered/MANIFEST.json`](sibling-recovered/MANIFEST.json)).
 - **DCO 1.1**: All commits require `Signed-off-by:` (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 - **Non-Affiliation**: Independent open-source project, not affiliated with Xiaomi Corporation or any silicon vendor; hardware identifiers are used strictly for device compatibility.

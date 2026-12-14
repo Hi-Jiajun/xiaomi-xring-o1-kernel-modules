@@ -41,7 +41,6 @@ struct vip_rq {
 	atomic_t kick_flags;
 };
 
-extern int vip_sched_init(void);
 extern void vip_init_task(struct task_struct *p);
 extern void vip_init_rq(int cpu);
 extern void vip_sched_enqueue_task_fair(struct rq *rq,
@@ -51,36 +50,43 @@ extern void vip_sched_dequeue_task_fair(struct rq *rq,
 extern void vip_sched_select_task_rq_fair(struct task_struct *p,
 		int prev_cpu, int sd_flag, int wake_flags, int *target_cpu);
 extern void vip_sched_replace_next_task_fair(struct rq *rq,
-		struct task_struct **p, struct sched_entity **se,
-		bool *repick, bool simple, struct task_struct *prev);
+		struct task_struct **p, struct task_struct *prev);
 extern void vip_sched_check_preempt_wakeup(struct rq *rq,
 		struct task_struct *p, bool *preempt, bool *nopreempt,
-		int wake_flags, struct sched_entity *se, struct sched_entity *pse,
-		int next_buddy_marked);
+		int wake_flags, struct sched_entity *se, struct sched_entity *pse);
 extern void vip_sched_schedule(struct task_struct *prev,
 		struct task_struct *next, struct rq *rq);
 extern void vip_sched_scheduler_tick(struct rq *rq);
 extern int vip_sched_newidle_balance(struct rq *rq);
 extern bool is_vip_task(struct task_struct *p);
+extern bool is_vip_cpu(int cpu);
+extern int vip_cpu_hprio(int cpu);
 extern int set_vip_prio(struct task_struct *p, int prio, bool set_orig);
 extern int set_vip_prio_locked(struct task_struct *p, int prio, bool set_orig);
-extern void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se);
+
+#define XR_VIP_TASK_VENDOR_OFFSET	0x210
 
 #if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
 static inline struct task_struct *vip_to_task(struct vip_task *vip)
 {
-	struct xr_task_struct *tmp = container_of(vip, struct xr_task_struct, vip);
-	struct task_struct *p = xrts_to_ts(tmp);
+	void *vd = (char *)vip - XR_VIP_TASK_VENDOR_OFFSET;
 
-	return p;
+#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
+	if (vd == (void *)&vendor_data_pad[0])
+		return &init_task;
+	return (struct task_struct *)((char *)vd - sizeof(struct task_struct));
+#else
+#error "CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE is required for vip_to_task"
+#endif
 }
 
 static inline struct vip_task *task_to_vip(struct task_struct *p)
 {
-	struct xr_task_struct *tmp = (struct xr_task_struct *)p->android_vendor_data1;
-	struct vip_task *vip = &tmp->vip;
+	void *vd = xr_task_vendor_data(p);
 
-	return vip;
+	if (!vd)
+		return NULL;
+	return (struct vip_task *)((char *)vd + XR_VIP_TASK_VENDOR_OFFSET);
 }
 
 static inline struct task_struct *find_process_by_pid(pid_t pid)

@@ -1,34 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# QoS Inheritance and Speedlock
+# QoS Inheritance Scheduler and Speedlock (os_cpu_qs)
 #
 
 config XRING_QOS_SCHED
-	tristate "Support for XRing QoS Sched Driver"
+	tristate "Support for XRing QoS Sched Driver (os_cpu_qs)"
 	depends on XRING_SCHED_WALT && XRING_SCHED_VIP && XRING_QOS_INHERIT
 	default n
 	help
-	  Enable scheduler based QoS inheritance.
-	  With the feature enabled, FIFO schedule policy
-	  or VIP schedule will be set to task when the
-	  task inherits the critical level QoS from the
-	  critical task. With qos speedlock feature enabled,
-	  when the task from the critical process try to
-	  hold reader rwsem and get blocked, VIP sched
-	  schedule will be set to the task until the task
-	  releases the rwsem lock.
+	  Enable scheduler based QoS inheritance (os_cpu_qs.ko).
+	  When enabled, RT/VIP scheduling policies and related thread group
+	  (RTG) draw slots are assigned to tasks carrying static or inherited
+	  critical QoS levels. With the speedlock feature enabled, non-QoS
+	  tasks belonging to high-QoS processes receive a temporary VIP boost
+	  when blocked on a reader rwsem until the lock is released.
 
 config XRING_QS_DEBUG
 	bool "Support for XRing QoS Sched Debug"
 	depends on XRING_QOS_SCHED
 	default n
 	help
-	  Enable qos sched debug.
-	  With the config enabled, the sysfs node about
-	  surfacelinger prio will be created. Since the
-	  prio of FIFO policy depends on surfacelinger's
-	  prio, we can change RT sched's prio by writing
-	  this node. Meanwhile, the timeout detect mach-
-	  anism of speedlock will be enabled. It will
-	  print the warning message once the timeout is
-	  detected.
+	  Enable qos sched debug options and speedlock timeout reporting.

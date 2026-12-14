@@ -1482,7 +1482,7 @@ out:
  * note: depends on update_running_average
  * note: must be called every window rollover
  */
-void sbt_ctl_check(void)
+static void sbt_ctl_check(void)
 {
 	static bool prev_is_sbt;
 	static int prev_is_sbt_windows;

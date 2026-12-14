@@ -65,9 +65,17 @@ struct dw_wdt {
 	u32	peri_wd0_mask;
 	u32	pctrl_wdt_debug;
 	u32	peri_wdt_clk;
+	u32	peri_crg_reg;
+	u32	clk_mask;
+	u32	rst_mask;
+	u32	clk_set;
+	u32	clk_clr;
+	u32	rst_set;
+	u32	rst_clr;
 	u32	top_time;
 	u32	top_init_time;
 	u32	restart_time;
+	bool	use_os4_crg_dt;
 	struct clk	*tclk;
 	struct clk	*pclk;
 	enum dw_wdt_rmod	rmod;

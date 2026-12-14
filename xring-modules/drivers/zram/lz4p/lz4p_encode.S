@@ -7,7 +7,6 @@
 #include <asm/assembler.h>
 
 #include "lz4p_constants.h"
-#include "asm.h"
 
 /* void lz4_encode_2gb(uint8_t ** dst_ptr,
                        size_t dst_size,
@@ -16,8 +15,6 @@
                        size_t src_size,
                        lz4_hash_entry_t hash_table[LZ4_COMPRESS_HASH_ENTRIES],
                        int skip_final_literals)                               */
-
-.globl _lz4_encode_2gb
 
 #define dst_ptr             x0
 #define dst_size            x1
@@ -29,10 +26,9 @@
 
 .text
 .p2align 4
-_lz4_encode_2gb:
+SYM_FUNC_START(_lz4_encode_2gb)
 
-    // esteblish frame
-    ARM64_STACK_PROLOG
+    // establish frame
     stp     fp, lr,    [sp, #-16]!
     mov     fp, sp
 
@@ -369,11 +365,12 @@ L_done:
 
     // clear frame
     ldp     fp, lr,    [sp], #16
-    ARM64_STACK_EPILOG
+    ret
 
 L_revert_x9_and_done:
     sub x9, x9, #1
     b L_done
+SYM_FUNC_END(_lz4_encode_2gb)
 
 .p2align 2
 L_constant:

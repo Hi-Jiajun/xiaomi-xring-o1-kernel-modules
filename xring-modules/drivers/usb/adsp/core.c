@@ -198,6 +198,8 @@ int xr_usb_adsp_stop(void *context)
 	if (ret) {
 		pr_err("failed to switch to adsp off - %d\n", ret);
 		xr_usb_adsp_hcd_died(adsp_hcd);
+		module_put(THIS_MODULE);
+		wake_up(&usb_adsp->state_wait);
 		ret = 0;
 		goto out;
 	}
@@ -241,13 +243,14 @@ static void xr_usb_adsp_state_update_notify(void *context)
 
 static int xr_usb_adsp_is_running(struct xring_usb_adsp *usb_adsp)
 {
-	int state = xr_usb_adsp_hcd_get_state(usb_adsp->adsp_hcd);
+	int state;
 
 	if (!xr_usb_adsp_hcd_valid(usb_adsp->adsp_hcd)) {
 		pr_err("invalid adsp hcd\n");
 		return -ENODEV;
 	}
 
+	state = xr_usb_adsp_hcd_get_state(usb_adsp->adsp_hcd);
 	if (state == USB_ADSP_HCD_STATE_ORIGIN) {
 		pr_err("invalid state %d\n", state);
 		return -ENOENT;
@@ -284,6 +287,11 @@ int xr_usb_adsp_handle_start(struct xring_usb_adsp *usb_adsp)
 	if (!usb_adsp->audio_udev) {
 		usb_adsp->pending_usb_start = true;
 		pr_info("usb start pending\n");
+		goto out;
+	}
+
+	if (!usb_adsp->xr_usb) {
+		ret = -ENODEV;
 		goto out;
 	}
 
@@ -329,10 +337,14 @@ int xr_usb_adsp_port_change(struct xring_usb_adsp *usb_adsp, u32 portsc)
 	ret = xr_usb_adsp_hcd_port_change(usb_adsp->adsp_hcd, portsc);
 	if (ret > 0) {
 		pr_info("usb port disconnect\n");
-		ret = xr_usb_queue_adsp_on(usb_adsp->xr_usb, false);
+		if (usb_adsp->xr_usb)
+			ret = xr_usb_queue_adsp_on(usb_adsp->xr_usb, false);
+		else
+			ret = -ENODEV;
 	} else if (ret < 0) {
 		pr_err("usb port status fault err - %d\n", ret);
-		(void)xr_usb_queue_adsp_exception(usb_adsp->xr_usb);
+		if (usb_adsp->xr_usb)
+			(void)xr_usb_queue_adsp_exception(usb_adsp->xr_usb);
 	}
 out:
 	pm_runtime_mark_last_busy(usb_adsp->dev);
@@ -541,6 +553,20 @@ static const struct usb_device_id xr_usb_adsp_quirk_non_offload[] = {
 		.idVendor = 0x2f6e,
 		.idProduct = 0x4ba0,
 	},
+	/* Fiio / OS4 non-offload quirk */
+	{
+		.match_flags = USB_DEVICE_ID_MATCH_VENDOR |
+			       USB_DEVICE_ID_MATCH_PRODUCT,
+		.idVendor = 0x2972,
+		.idProduct = 0x0047,
+	},
+	/* Shanling UA1s OS4 non-offload quirk */
+	{
+		.match_flags = USB_DEVICE_ID_MATCH_VENDOR |
+			       USB_DEVICE_ID_MATCH_PRODUCT,
+		.idVendor = 0x20b1,
+		.idProduct = 0x301f,
+	},
 	{} /* Terminating entry */
 };
 
@@ -659,7 +685,7 @@ static bool xr_usb_adsp_check_valid_udev(struct usb_device *udev)
 	    audio_ctrl_intf_count > USB_ADSP_AUDIO_CTRL_NUM ||
 	    audio_data_intf_count > USB_ADSP_MAX_AUDIO_DATA_NUM) {
 		pr_err("udev intf count err. hid_intf:%d hid_ep:%d ctrl:%d data:%d\n",
-			hid_intf_count, hid_ep_count, hid_intf_count,
+			hid_intf_count, hid_ep_count, audio_ctrl_intf_count,
 			audio_data_intf_count);
 		return false;
 	}
@@ -683,7 +709,8 @@ static void xr_usb_adsp_udev_add(struct xring_usb_adsp *usb_adsp,
 
 	usb_adsp->audio_udev = udev;
 	if (usb_adsp->pending_usb_start) {
-		if (xr_usb_queue_adsp_on(usb_adsp->xr_usb, true))
+		if (usb_adsp->xr_usb &&
+		    xr_usb_queue_adsp_on(usb_adsp->xr_usb, true))
 			pr_err("failed to queue adsp on\n");
 		usb_adsp->pending_usb_start = false;
 	}
@@ -787,12 +814,12 @@ const struct xr_usb_adsp_shared_buf *
 xr_usb_adsp_get_shared_buf(struct xring_usb_adsp *usb_adsp, u32 len)
 {
 	unsigned long free_bit;
+	unsigned long start_bit = 0;
 	u32 merge_num;
 	u32 merge_mask;
 	struct xr_usb_adsp_shared_buf *buf = NULL;
-	bool found = false;
 
-	if (!usb_adsp || len > XR_USB_ADSP_SHARED_BUF_TOTAL_SIZE)
+	if (!usb_adsp || len == 0 || len > XR_USB_ADSP_SHARED_BUF_TOTAL_SIZE)
 		return NULL;
 	if (!usb_adsp->buf_pool.virt_addr)
 		return NULL;
@@ -805,19 +832,22 @@ xr_usb_adsp_get_shared_buf(struct xring_usb_adsp *usb_adsp, u32 len)
 	merge_mask = BIT(merge_num) - 1;
 
 	spin_lock(&usb_adsp->buf_pool.lock);
-	do {
-		free_bit = find_first_zero_bit(&usb_adsp->buf_pool.usage_map,
-					       XR_USB_ADSP_SHARED_BUF_NUM);
-		if (free_bit + merge_num <= XR_USB_ADSP_SHARED_BUF_NUM &&
-		    !((usb_adsp->buf_pool.usage_map >> free_bit) & merge_mask))
-			found = true;
-	} while (!found && free_bit < XR_USB_ADSP_SHARED_BUF_NUM);
-
-	if (found) {
-		usb_adsp->buf_pool.usage_map |= merge_mask << free_bit;
-		buf = &usb_adsp->buf_pool.bufs[free_bit];
-		buf->merge_num = merge_num;
-		buf = buf->virt_addr ? buf : NULL;
+	while (start_bit + merge_num <= XR_USB_ADSP_SHARED_BUF_NUM) {
+		free_bit = find_next_zero_bit(&usb_adsp->buf_pool.usage_map,
+					      XR_USB_ADSP_SHARED_BUF_NUM,
+					      start_bit);
+		if (free_bit + merge_num > XR_USB_ADSP_SHARED_BUF_NUM)
+			break;
+		if (!((usb_adsp->buf_pool.usage_map >> free_bit) & merge_mask)) {
+			if (usb_adsp->buf_pool.bufs[free_bit].virt_addr) {
+				usb_adsp->buf_pool.usage_map |=
+					(unsigned long)merge_mask << free_bit;
+				buf = &usb_adsp->buf_pool.bufs[free_bit];
+				buf->merge_num = merge_num;
+			}
+			break;
+		}
+		start_bit = free_bit + 1;
 	}
 	spin_unlock(&usb_adsp->buf_pool.lock);
 
@@ -827,17 +857,18 @@ xr_usb_adsp_get_shared_buf(struct xring_usb_adsp *usb_adsp, u32 len)
 void xr_usb_adsp_put_shared_buf(struct xring_usb_adsp *usb_adsp,
 				const struct xr_usb_adsp_shared_buf *buf)
 {
-	u32 merge_mask;
+	unsigned long merge_mask;
 
 	if (!usb_adsp || !buf)
 		return;
 	if (!usb_adsp->buf_pool.virt_addr)
 		return;
-	if (buf->index >= XR_USB_ADSP_SHARED_BUF_NUM)
+	if (buf->index >= XR_USB_ADSP_SHARED_BUF_NUM || buf->merge_num == 0 ||
+	    buf->merge_num > XR_USB_ADSP_SHARED_BUF_NUM - buf->index)
 		return;
 
 	spin_lock(&usb_adsp->buf_pool.lock);
-	merge_mask = BIT(buf->merge_num) - 1;
+	merge_mask = (1UL << buf->merge_num) - 1UL;
 	usb_adsp->buf_pool.usage_map &= ~(merge_mask << buf->index);
 	spin_unlock(&usb_adsp->buf_pool.lock);
 }
@@ -892,7 +923,8 @@ static void xr_usb_adsp_exception_post_handler(void *priv)
 	pr_info("adsp exception post handler\n");
 
 	mutex_lock(&usb_adsp->mutex);
-	xr_usb_queue_adsp_exception(usb_adsp->xr_usb);
+	if (usb_adsp->handling_adsp_exception && usb_adsp->xr_usb)
+		xr_usb_queue_adsp_exception(usb_adsp->xr_usb);
 	mutex_unlock(&usb_adsp->mutex);
 }
 
@@ -978,9 +1010,14 @@ static int xr_usb_adsp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	usb_adsp->dev = dev;
+	mutex_init(&usb_adsp->mutex);
+	init_waitqueue_head(&usb_adsp->state_wait);
 	usb_adsp->ops.start = xr_usb_adsp_start;
 	usb_adsp->ops.stop = xr_usb_adsp_stop;
 	usb_adsp->ops.state_update_notify = xr_usb_adsp_state_update_notify;
+	/* v1 uses xr_usb_adsp_dev_pm_ops; leave ops.suspend/resume NULL per OS4 */
+	usb_adsp->ops.xhci_suspend = NULL;
+	usb_adsp->ops.xhci_resume = NULL;
 	usb_adsp->ops.context = usb_adsp;
 
 	pm_runtime_get_noresume(dev);
@@ -1029,13 +1066,11 @@ static int xr_usb_adsp_probe(struct platform_device *pdev)
 	ret = xr_usb_adsp_debugfs_init(usb_adsp);
 	if (ret) {
 		dev_err(dev, "debugfs init failed\n");
-		goto err_put_hcd;
+		goto err_put_buf;
 	}
 
 	xr_usb_adsp_register_audio_func(usb_adsp);
 
-	mutex_init(&usb_adsp->mutex);
-	init_waitqueue_head(&usb_adsp->state_wait);
 	usb_adsp->udev_nb.notifier_call = xr_usb_adsp_udev_notify;
 	usb_register_notify(&usb_adsp->udev_nb);
 
@@ -1051,6 +1086,8 @@ static int xr_usb_adsp_probe(struct platform_device *pdev)
 
 	return 0;
 
+err_put_buf:
+	xr_usb_adsp_shared_buf_exit(&usb_adsp->buf_pool);
 err_put_hcd:
 	xr_usb_adsp_hcd_destroy(dev, usb_adsp->adsp_hcd);
 	usb_adsp->adsp_hcd = NULL;
@@ -1078,6 +1115,9 @@ static void xr_usb_adsp_remove(struct platform_device *pdev)
 {
 	struct xring_usb_adsp *usb_adsp = platform_get_drvdata(pdev);
 
+	if (!usb_adsp)
+		return;
+
 	xr_usb_adsp_sysfs_exit(&pdev->dev);
 	mutex_lock(&g_usb_adsp_dev_mutex);
 	platform_set_drvdata(pdev, NULL);
@@ -1086,12 +1126,12 @@ static void xr_usb_adsp_remove(struct platform_device *pdev)
 	pm_runtime_get_sync(&pdev->dev);
 
 	xr_usb_adsp_unregister_audio_func(usb_adsp);
+	usb_unregister_notify(&usb_adsp->udev_nb);
 	xr_usb_adsp_ops_unregister(usb_adsp->xr_usb);
 	xr_usb_port_of_put(usb_adsp->xr_usb);
 	usb_adsp->xr_usb = NULL;
 
 	xr_usb_adsp_debugfs_exit(usb_adsp);
-	usb_unregister_notify(&usb_adsp->udev_nb);
 	xr_usb_adsp_hcd_destroy(&pdev->dev, usb_adsp->adsp_hcd);
 	usb_adsp->adsp_hcd = NULL;
 	xr_usb_adsp_ipc_destroy(&pdev->dev, usb_adsp->ipc);

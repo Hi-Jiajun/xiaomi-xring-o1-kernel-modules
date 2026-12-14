@@ -501,6 +501,9 @@ static int xr_gpufreq_initial_freq(struct device *dev, struct vote_mng *vote)
 	unsigned long freq_hz = 0;
 	int ret;
 
+	if (IS_ERR_OR_NULL(vote))
+		return IS_ERR(vote) ? PTR_ERR(vote) : -EINVAL;
+
 	ret = vote_mng_mode2_get_dmd(vote, XR_GPUFREQ_VOTEMNG_CH, &freq_mhz);
 	if (ret != 0)
 		dev_err(dev, "get gpufreq vote dme fail: %d\n", ret);
@@ -696,14 +699,16 @@ static int xr_gpufreq_probe(struct platform_device *plat_dev)
 	opp_count = dev_pm_opp_get_opp_count(dev);
 	if (opp_count <= 0) {
 		dev_err(dev, "opp is null %d\n", opp_count);
-		return -ENOMEM;
+		ret = opp_count < 0 ? opp_count : -ENODEV;
+		goto err_opp;
 	}
 
 	gpufreq_data->vote = vote_mng_get(dev, "gpufreq_vote");
-	if (!gpufreq_data->vote) {
-		dev_err(dev, "Failed get vote mng\n");
-		ret = -ENOMEM;
-		goto err_out;
+	if (IS_ERR_OR_NULL(gpufreq_data->vote)) {
+		ret = IS_ERR(gpufreq_data->vote) ? PTR_ERR(gpufreq_data->vote) : -ENODEV;
+		gpufreq_data->vote = NULL;
+		dev_err(dev, "Failed get vote mng: %d\n", ret);
+		goto err_opp;
 	}
 
 	INIT_LIST_HEAD(&gpufreq_data->vfreq_table);
@@ -742,8 +747,12 @@ static int xr_gpufreq_probe(struct platform_device *plat_dev)
 	return 0;
 
 err_out:
-	if (gpufreq_data->vote)
+	if (!IS_ERR_OR_NULL(gpufreq_data->vote)) {
 		vote_mng_put(dev, gpufreq_data->vote);
+		gpufreq_data->vote = NULL;
+	}
+err_opp:
+	dev_pm_opp_of_remove_table(dev);
 	return ret;
 }
 
@@ -763,9 +772,11 @@ static void xr_gpufreq_remove(struct platform_device *plat_dev)
 	if (!gpufreq_data)
 		return;
 
-	if (gpufreq_data->vote)
+	if (!IS_ERR_OR_NULL(gpufreq_data->vote)) {
 		vote_mng_put(dev, gpufreq_data->vote);
-
+		gpufreq_data->vote = NULL;
+	}
+	dev_pm_opp_of_remove_table(dev);
 }
 
 static const struct of_device_id g_xr_gpufreq_of_match[] = {

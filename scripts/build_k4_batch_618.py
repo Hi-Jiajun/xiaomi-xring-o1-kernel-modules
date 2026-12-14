@@ -75,7 +75,57 @@ UFS_WRAPPER_TMPL = """// SPDX-License-Identifier: GPL-2.0-only
 #define MODULE_SOFTDEP(x)
 #undef MODULE_LICENSE
 #define MODULE_LICENSE(x)
-#include <{inc}>
+{extra_compat}#include <{inc}>
+"""
+
+UFS_BSG_KMI6_COMPAT = """#include <linux/bsg-lib.h>
+#include <uapi/scsi/scsi_bsg_ufs.h>
+#ifdef bsg_setup_queue
+/*
+ * Linux 6.18.67+ Android KMI wrapper redirects 7-arg bsg_setup_queue() to
+ * __bsg_setup_queue() (trimmed from GKI symbol list) while keeping 6-arg
+ * bsg_setup_queue() (allocates SCSI_SENSE_BUFFERSIZE=96B) exported.
+ * Route back to the KMI-exported 6-arg symbol and fail-closed on ARPMB
+ * requests whose struct ufs_rpmb_reply (104B) exceeds job->reply_len.
+ */
+#undef bsg_setup_queue
+static bsg_job_fn *xr_ufs_bsg_inner_fn;
+static int xr_ufs_bsg_request_kmi6(struct bsg_job *job)
+{
+	bsg_job_fn *fn = READ_ONCE(xr_ufs_bsg_inner_fn);
+	const struct ufs_bsg_request *req = job->request;
+
+	if (!fn) {
+		bsg_job_done(job, -EINVAL, 0);
+		return 0;
+	}
+	if (job->request_len >= sizeof(*req) &&
+	    req->msgcode == UPIU_TRANSACTION_ARPMB_CMD &&
+	    job->reply_len < sizeof(struct ufs_rpmb_reply)) {
+		if (job->reply && job->reply_len >= sizeof(struct ufs_bsg_reply)) {
+			struct ufs_bsg_reply *rep = job->reply;
+
+			memset(job->reply, 0, job->reply_len);
+			rep->result = -E2BIG;
+		}
+		bsg_job_done(job, -E2BIG, 0);
+		return 0;
+	}
+	return fn(job);
+}
+static inline struct request_queue *xr_bsg_setup_queue_kmi6(
+	struct device *dev, const char *name, struct queue_limits *lim,
+	bsg_job_fn *job_fn, bsg_timeout_fn *timeout, int dd_job_size,
+	unsigned int reply_len)
+{
+	(void)reply_len;
+	WRITE_ONCE(xr_ufs_bsg_inner_fn, job_fn);
+	return (bsg_setup_queue)(dev, name, lim, xr_ufs_bsg_request_kmi6,
+				 timeout, dd_job_size);
+}
+#define bsg_setup_queue(dev, name, lim, job_fn, timeout, dd_job_size, reply_len) \\
+	xr_bsg_setup_queue_kmi6(dev, name, lim, job_fn, timeout, dd_job_size, reply_len)
+#endif
 """
 
 EXPECTED_MOCK_CRCS = {
@@ -256,7 +306,11 @@ def stage_xr_ufs(repo: Path, stage: Path) -> Path:
     core_dir.mkdir(parents=True, exist_ok=True)
     for name in UFS_CORE_FILES:
         sub = "host" if name == "ufshcd-pltfrm.c" else "core"
-        (core_dir / name).write_text(UFS_WRAPPER_TMPL.format(src=f"{sub}/{name}", inc=name), encoding="utf-8")
+        extra_compat = UFS_BSG_KMI6_COMPAT if name == "ufs_bsg.c" else ""
+        (core_dir / name).write_text(
+            UFS_WRAPPER_TMPL.format(src=f"{sub}/{name}", inc=name, extra_compat=extra_compat),
+            encoding="utf-8",
+        )
     return mod
 
 

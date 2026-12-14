@@ -1,0 +1,49 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Subject: [PATCH] usb: host: guard trimmed android_vh_xhci hooks in out-of-tree xring-xhci-hcd
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Linux 6.18.67 android17-6.18-lts added trace_android_vh_xhci_suspend and
+trace_android_vh_xhci_resume in drivers/usb/host/xhci-plat.c. No XRING O1
+vendor module registers these hooks and CONFIG_TRIM_UNUSED_KSYMS trims their
+tracepoint exports from the KMI-6 vmlinux symbol table. Guard both hook
+invocations under !defined(MODULE) in out-of-tree xring-xhci-hcd.ko while
+keeping kernel-patches/6.18.32/0004-usb-xring-xhci-hcd-module.patch untouched.
+
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -591,28 +591,34 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+ 	struct usb_hcd  *hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 	int ret;
++#if !defined(MODULE)
+ 	int bypass = 0;
++#endif
+ 
+ 	ret = xhci_priv_suspend_quirk(hcd);
+ 	if (ret)
+ 		return ret;
+ 
++#if !defined(MODULE)
+ 	trace_android_vh_xhci_suspend(dev, &bypass);
+ 	if (bypass)
+ 		return 0;
++#endif
+ 
+ 	return xhci_suspend(xhci, true);
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
+ {
+ 	struct usb_hcd  *hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++#if !defined(MODULE)
+ 	int	bypass = 0;
+ 
+ 	trace_android_vh_xhci_resume(dev, &bypass);
+ 	if (bypass)
+ 		return 0;
++#endif
+ 
+ 	return xhci_resume(xhci, false, true);
+ }

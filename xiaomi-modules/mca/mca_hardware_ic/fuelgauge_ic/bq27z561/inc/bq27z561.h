@@ -480,6 +480,7 @@ struct bq_fg_chip {
 	int fake_count_lowtemp;
 	int update_fw_status;
 	int max_pow;
+	bool vendor_identified;
 
 };
 

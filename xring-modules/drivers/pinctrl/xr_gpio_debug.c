@@ -479,6 +479,10 @@ static struct syscore_ops gpio_sr_debug_syscore_ops = {
 	.suspend = xr_gpio_sr_debug_suspend,
 };
 
+#ifndef GPIO_DYNAMIC_BASE
+#define GPIO_DYNAMIC_BASE	512
+#endif
+
 static u32 cal_io_soft_num(int gpio)
 {
 	int i;

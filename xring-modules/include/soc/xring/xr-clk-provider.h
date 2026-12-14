@@ -31,9 +31,9 @@ enum mainbus_rate {
 };
 
 #if IS_ENABLED(CONFIG_XRING_CLK_PERIDVFS)
-int peribus_set_rate(unsigned int rate);
+int peribus_set_rate(unsigned int ch, unsigned int rate);
 #else
-static inline int peribus_set_rate(unsigned int rate) {return 0;}
+static inline int peribus_set_rate(unsigned int ch, unsigned int rate) { return 0; }
 #endif
 
 #if IS_ENABLED(CONFIG_XRING_CLK_MEDIADVFS)

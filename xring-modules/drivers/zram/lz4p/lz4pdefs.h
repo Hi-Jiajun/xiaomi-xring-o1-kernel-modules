@@ -5,7 +5,7 @@
 #ifndef __LZ4PDEFS_H__
 #define __LZ4PDEFS_H__
 
-#include <asm/unaligned.h>
+#include <linux/unaligned.h>
 
 #include <linux/bitops.h>
 #include <linux/string.h>	 /* memset, memcpy */
@@ -170,7 +170,7 @@ static FORCE_INLINE unsigned int LZ4_count(
 {
 	const BYTE *const pStart = pIn;
 
-	while (likely(pIn < pInLimit - (STEPSIZE - 1))) {
+	while (likely((size_t)(pInLimit - pIn) >= STEPSIZE)) {
 		size_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
 
 		if (!diff) {
@@ -185,14 +185,14 @@ static FORCE_INLINE unsigned int LZ4_count(
 	}
 
 #if LZ4_ARCH64
-	if ((pIn < (pInLimit - 3))
+	if (((size_t)(pInLimit - pIn) >= 4)
 		&& (LZ4_read32(pMatch) == LZ4_read32(pIn))) {
 		pIn += 4;
 		pMatch += 4;
 	}
 #endif
 
-	if ((pIn < (pInLimit - 1))
+	if (((size_t)(pInLimit - pIn) >= 2)
 		&& (LZ4_read16(pMatch) == LZ4_read16(pIn))) {
 		pIn += 2;
 		pMatch += 2;

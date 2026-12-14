@@ -152,7 +152,7 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p)
 
 static inline bool walt_task_skip_min_cpu(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 
 	return (sched_boost_type != CONSERVATIVE_BOOST) &&
 		walt_get_rtg_status(p) && wts->unfilter;
@@ -290,7 +290,7 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
 	return false;
 }
 
-bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
+static bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 		struct task_struct *p)
 {
 	struct walt_rq *prev_wrq = &per_cpu(walt_rq, prev_cpu);
@@ -348,7 +348,7 @@ static void walt_find_best_target(struct sched_domain *sd,
 	unsigned int target_nr_rtg_high_prio = UINT_MAX;
 	bool rtg_high_prio_task = task_rtg_high_prio(p);
 	cpumask_t visit_cpus, prefer_cpus;
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 	int packing_cpu;
 
 	/* Find start CPU based on boost value */
@@ -588,7 +588,7 @@ static void walt_find_best_target(struct sched_domain *sd,
 out:
 	trace_sched_find_best_target(p, min_task_util, start_cpu, cpumask_bits(candidates)[0],
 			     most_spare_cap_cpu, order_index, end_index,
-			     fbt_env->skip_cpu, task_on_rq_queued(p), least_nr_cpu,
+			     fbt_env->skip_cpu, walt_task_on_rq_queued(p), least_nr_cpu,
 			     cpu_rq_runnable_cnt);
 }
 
@@ -597,7 +597,7 @@ cpu_util_next_walt(int cpu, struct task_struct *p, int dst_cpu)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
 	unsigned long util = wrq->walt_stats.cumulative_runnable_avg_scaled;
-	bool queued = task_on_rq_queued(p);
+	bool queued = walt_task_on_rq_queued(p);
 
 	/*
 	 * When task is queued,
@@ -638,7 +638,7 @@ static inline u64
 cpu_util_next_walt_prs(int cpu, struct task_struct *p, int dst_cpu, bool prev_dst_same_cluster,
 											u64 *prs)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *) xr_task_vendor_data(p);
 	long util = prs[cpu];
 
 	if (wts->prev_window) {
@@ -822,9 +822,9 @@ walt_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd,
 
 static inline int wake_to_idle(struct task_struct *p)
 {
-	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts = (struct walt_task_struct *)xr_task_vendor_data(p);
 	struct walt_task_struct *cur_wts =
-		(struct walt_task_struct *)current->android_vendor_data1;
+		(struct walt_task_struct *)xr_task_vendor_data(current);
 
 	return (cur_wts->wake_up_idle || wts->wake_up_idle);
 }
@@ -1078,6 +1078,8 @@ walt_select_task_rq_fair(void *unused, struct task_struct *p, int prev_cpu,
 	if (unlikely(walt_disabled))
 		return;
 
+	walt_trace_fair_arrival(p, wake_flags);
+
 #if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
 	vip_sched_select_task_rq_fair(p, prev_cpu, sd_flag, wake_flags, target_cpu);
 	if (*target_cpu >= 0)
@@ -1098,10 +1100,9 @@ walt_select_task_rq_fair(void *unused, struct task_struct *p, int prev_cpu,
 
 static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct task_struct *p,
 					  bool *preempt, bool *nopreempt, int wake_flags,
-					  struct sched_entity *se, struct sched_entity *pse,
-					  int next_buddy_marked)
+					  struct sched_entity *se, struct sched_entity *pse)
 {
-	struct walt_task_struct *wts_p = (struct walt_task_struct *)p->android_vendor_data1;
+	struct walt_task_struct *wts_p = (struct walt_task_struct *)xr_task_vendor_data(p);
 
 	if (unlikely(walt_disabled))
 		return;
@@ -1110,30 +1111,24 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
 		set_vip_prio_locked(p, VIP_PRIO_RESERVED, true);
 
 #if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
-	vip_sched_check_preempt_wakeup(rq, p, preempt, nopreempt, wake_flags, se, pse,
-			next_buddy_marked);
-	if (*preempt || *nopreempt)
-		return;
+	vip_sched_check_preempt_wakeup(rq, p, preempt, nopreempt, wake_flags, se, pse);
 #endif
 }
 
 static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct task_struct **p,
-					    struct sched_entity **se, bool *repick, bool simple,
 					    struct task_struct *prev)
 {
 	if (unlikely(walt_disabled))
 		return;
 
 #if IS_ENABLED(CONFIG_XRING_SCHED_VIP)
-	vip_sched_replace_next_task_fair(rq, p, se, repick, simple, prev);
-	if (*repick)
-		return;
+	vip_sched_replace_next_task_fair(rq, p, prev);
 #endif
 }
 
 void walt_cfs_init(void)
 {
 	XRING_VH_REGISTER(android_rvh_select_task_rq_fair, walt_select_task_rq_fair, NULL);
-	XRING_VH_REGISTER(android_rvh_check_preempt_wakeup, walt_cfs_check_preempt_wakeup, NULL);
+	XRING_VH_REGISTER(android_rvh_check_preempt_wakeup_fair, walt_cfs_check_preempt_wakeup, NULL);
 	XRING_VH_REGISTER(android_rvh_replace_next_task_fair, walt_cfs_replace_next_task_fair, NULL);
 }

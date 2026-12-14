@@ -856,7 +856,7 @@ static struct platform_driver dpu_cmdlist_platform_driver = {
 	.probe = cmdlist_pdev_probe,
 	.remove = cmdlist_pdev_remove,
 	.driver = {
-		.name = "xring_dpu_cmdlist",
+		.name = "cmdlist",
 		.of_match_table = cmdlist_dt_match,
 		.suppress_bind_attrs = true,
 	},

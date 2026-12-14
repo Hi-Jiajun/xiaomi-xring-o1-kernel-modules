@@ -1,4 +1,20 @@
-obj-$(CONFIG_XRING_QOS_INHERIT) := xr-qi.o
-xr-qi-$(CONFIG_XRING_QOS_INHERIT) := qi.o
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Clean-room OS-CPU QoS Inherit module (os_cpu_qi.ko).
+# Scoped strictly to xring-modules/drivers/cpu_sched/qis/qi/.
 
-ccflags-y += -I$(KERNEL_SRC)/../xring-modules/include
+obj-$(CONFIG_XRING_QOS_INHERIT) := os_cpu_qi.o
+os_cpu_qi-y := \
+	qi.o \
+	qi_utils.o \
+	qi_binder.o \
+	qi_mutex.o \
+	qi_rwsem.o \
+	qi_percpu_rwsem.o \
+	qi_futex.o \
+	qi_fuse.o \
+	qi_rcu.o \
+	qi_stats.o \
+	qi_sysctl.o
+
+ccflags-y += -I$(srctree) -I$(src) -I$(src)/../../../../../include -Werror=missing-prototypes

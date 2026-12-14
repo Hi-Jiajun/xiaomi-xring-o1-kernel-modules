@@ -64,7 +64,11 @@ struct xring_regulator_ip {
 	spinlock_t lock;
 	void *gpc_priv;
 	struct hwspinlock *hwlock;
+	int smc_mode;
 };
+
+#define XR_REGL_SMC_MODE_ATF	1
+#define XR_REGL_SMC_MODE_XSP	2
 
 #define REGULATOR_NORMAL_MODE                            0x0
 #define REGULATOR_LOW_POWER_MODE                         0x1
