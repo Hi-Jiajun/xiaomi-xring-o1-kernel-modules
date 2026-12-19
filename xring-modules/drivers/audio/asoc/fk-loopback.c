@@ -39,7 +39,7 @@
 #include "../acore/fk-acore-api.h"
 #include "../common/fk-audio-log.h"
 
-#define DRV_NAME "fk-loopback"
+#define DRV_NAME "xr-loopback"
 
 #define PLAYBACK_MIN_NUM_PERIODS	2
 #define PLAYBACK_MAX_NUM_PERIODS	8
@@ -365,7 +365,7 @@ MODULE_DEVICE_TABLE(of, fk_loopback_dt_match);
 
 static struct platform_driver fk_loopback_driver = {
 	.driver = {
-		.name = "fk-loopback-dsp",
+		.name = "xr-loopback-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_loopback_dt_match,
 		.suppress_bind_attrs = true,

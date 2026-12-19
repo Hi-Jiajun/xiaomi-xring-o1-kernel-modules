@@ -3,10 +3,13 @@
  * Copyright (C) 2022-2025, X-Ring technologies Inc., All rights reserved.
  */
 
+#include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <soc/xring/display/panel_event_notifier.h>
 #include <soc/xring/sensorhub/ipc/shub_ipc_drv.h>
 #include <soc/xring/sensorhub/shub_boot_prepare.h>
 #include <soc/xring/sensorhub/shub_notifier.h>
@@ -21,6 +24,7 @@
 #include <dt-bindings/xring/platform-specific/sensorhub_dfx.h>
 #include <dt-bindings/xring/platform-specific/lpis_actrl.h>
 #include <asm/io.h>
+#include "firq.h"
 #include "shub_dfx_priv.h"
 
 enum {
@@ -29,17 +33,42 @@ enum {
 	SH_BOOT_STATE
 };
 
-#define AP_SR_IPC_CHN_SH       IPC_VC_AO_NS_SH_AP_DEFAULT
+#define AP_SR_IPC_CHN_SH        IPC_VC_AO_NS_SH_AP_DEFAULT
+#define SH_BOOT_FIRQ_CHANNEL    2
+#define SH_BOOT_IPC_RETRY_MAX   10
+#define SH_BOOT_LPCTRL_IPC_TAG  0x17
+#define SH_BOOT_LPCTRL_IPC_CMD  5
+#define SH_SCREEN_IPC_TAG       0x12
+#define SH_SCREEN_CMD_ON        3
+#define SH_SCREEN_CMD_OFF       4
+#define SH_FIRQ_BOOT_READY_BIT  BIT(0)
+#define SH_FIRQ_OS_READY_BIT    BIT(1)
+#define SH_FIRQ_ALL_READY_BIT   BIT(2)
+
+enum {
+	SHUB_BOOT_STATE_IDLE = 0,
+	SHUB_BOOT_STATE_BUSY = 1,
+	SHUB_BOOT_STATE_PROBED = 2,
+};
 
 static struct ipc_notifier_info g_sh_boot_msg;
+static uint32_t g_sh_boot_state;
+static void *g_panel_cookie;
+static atomic_t g_shub_drv_state = ATOMIC_INIT(SHUB_BOOT_STATE_IDLE);
 
 static int aoc_power_sync_reg_reset(void)
 {
-	int      val;
-	void __iomem  *baseaddr;
+	uint32_t addr;
+	uint32_t val;
+	void __iomem *baseaddr;
 
-	baseaddr = ioremap(SH_XRISP_AP_CAM_POWER_STATUS_BASE,
-		SH_XRISP_AP_CAM_POWER_STATUS_SIZE);
+	addr = get_shub_regs_addr("sh_aoc_on");
+	if (addr == 0) {
+		pr_err("%s get null addr\n", __func__);
+		return -ENOENT;
+	}
+
+	baseaddr = ioremap(addr, SH_XRISP_AP_CAM_POWER_STATUS_SIZE);
 	if (unlikely(baseaddr == NULL)) {
 		pr_err("aoc reg iomap failed");
 		return -ENOMEM;
@@ -55,8 +84,7 @@ static int aoc_power_sync_reg_reset(void)
 	writel(val, baseaddr);
 	pr_info("set aoc power sync_reg[%ld]=[0x%x]", SH_XRISP_SH_CAM_CRASH_STATUS_MASK, val);
 
-	if (likely(baseaddr))
-		iounmap(baseaddr);
+	iounmap(baseaddr);
 	return 0;
 }
 
@@ -65,7 +93,12 @@ static void shub_wdt_sw_init(void)
 	bool flag = is_switch_on(SWITCH_SHUB_WDT);
 	struct sh_bsp_dts *bsp_dts = shub_get_bsp_dts();
 
-	bsp_dts->wdt_switch = flag ? 1 : 0;
+	if (!bsp_dts) {
+		pr_err("bsp_dts is null\n");
+		return;
+	}
+
+	WRITE_ONCE(bsp_dts->wdt_switch, flag ? 1 : 0);
 	pr_warn("%s flag=%u\n", __func__, flag);
 }
 
@@ -89,11 +122,79 @@ static int shub_boot_atomic_ipc_cb(struct ipc_pkt *pkt, uint16_t tag, uint8_t cm
 	return ret;
 }
 
-static int shub_boot_probe(struct platform_device *pdev)
+static void notifier_blank_unblank_callcack(
+	enum xring_panel_event_tag tag,
+	struct xring_panel_event_notification *notification,
+	void *client_data)
+{
+	int ret;
+
+	(void)tag;
+	(void)client_data;
+	if (!notification)
+		return;
+
+	if (notification->type == DRM_PANEL_EVENT_BLANK) {
+		ret = sh_ipc_send_msg_async(AP_SR_IPC_CHN_SH, SH_SCREEN_IPC_TAG,
+					    SH_SCREEN_CMD_OFF, NULL, 0, NULL, NULL);
+		if (ret < 0)
+			pr_err("[shub_boot]:screen off notify failed,ret=%x\n", ret);
+	} else if (notification->type == DRM_PANEL_EVENT_UNBLANK) {
+		ret = sh_ipc_send_msg_async(AP_SR_IPC_CHN_SH, SH_SCREEN_IPC_TAG,
+					    SH_SCREEN_CMD_ON, NULL, 0, NULL, NULL);
+		if (ret < 0)
+			pr_err("[shub_boot]:screen on notify failed,ret=%x\n", ret);
+	} else {
+		pr_err("[shub_boot]:unsupported notifier type: %d\n",
+		       notification->type);
+	}
+}
+
+static int shub_boot_atomic_firq_cb(uint32_t buf_addr, uint32_t buf_size)
 {
 	int ret = 0;
 
+	pr_warn("[shub_boot]:boot fq cb var=%u len=%u\n", buf_addr, buf_size);
+	if (buf_addr & SH_FIRQ_BOOT_READY_BIT) {
+		WRITE_ONCE(g_sh_boot_state, buf_addr);
+		ret = shub_boot_atomic_notifier_call_chain(1);
+		if (buf_addr & SH_FIRQ_ALL_READY_BIT)
+			recovery_msg_handler(ACTION_SH_RECOVERY_ALL_READY);
+		pr_warn("[shub_boot]:boot rc state=%u ntf ret=%d\n",
+			(unsigned int)(buf_addr & SH_FIRQ_ALL_READY_BIT), ret);
+		return ret;
+	}
+
+	if (buf_addr & SH_FIRQ_OS_READY_BIT) {
+		recovery_msg_handler(ACTION_SH_RECOVERY_OS_READY);
+		return 0;
+	}
+
+	pr_warn("[shub_boot]:undef boot fq msg=%u\n", buf_addr);
+	return 0;
+}
+
+static int shub_boot_probe(struct platform_device *pdev)
+{
+	void *cookie;
+	int ret = 0;
+	int i;
+
+	if (!pdev)
+		return -EINVAL;
+
+	if (atomic_cmpxchg_acquire(&g_shub_drv_state, SHUB_BOOT_STATE_IDLE,
+				   SHUB_BOOT_STATE_BUSY) != SHUB_BOOT_STATE_IDLE)
+		return -EBUSY;
+
+	WRITE_ONCE(g_sh_boot_state, 0);
 	shub_wdt_sw_init();
+
+	ret = firq_sh_recv_cb_register(SH_BOOT_FIRQ_CHANNEL, shub_boot_atomic_firq_cb);
+	if (ret != 0) {
+		pr_warn("[shub_boot]:reg fq cb nok=%d!\n", ret);
+		goto _err_node;
+	}
 
 	g_sh_boot_msg.callback = shub_boot_atomic_ipc_cb;
 	g_sh_boot_msg.arg = NULL;
@@ -101,6 +202,7 @@ static int shub_boot_probe(struct platform_device *pdev)
 		TAG_SH_PM_AP_SR, &g_sh_boot_msg);
 	if (ret != 0) {
 		pr_warn("register ipc notifier err, ret = %d!\n", ret);
+		firq_sh_recv_cb_unregister(SH_BOOT_FIRQ_CHANNEL);
 		goto _err_node;
 	}
 
@@ -108,42 +210,93 @@ static int shub_boot_probe(struct platform_device *pdev)
 	shub_timesync_init();
 	shub_timesync_start();
 
-	ret = sh_ipc_send_msg_sync(AP_SR_IPC_CHN_SH, TAG_SH_PM_AP_SR, CMD_SH_PM_AP_SR_ON, NULL, 0);
+	for (i = 0; i < SH_BOOT_IPC_RETRY_MAX; i++) {
+		ret = sh_ipc_send_msg_sync(AP_SR_IPC_CHN_SH, SH_BOOT_LPCTRL_IPC_TAG,
+					   SH_BOOT_LPCTRL_IPC_CMD, NULL, 0);
+		if (ret == -EAGAIN || ret == -EBUSY) {
+			if (i + 1 < SH_BOOT_IPC_RETRY_MAX)
+				usleep_range(1000, 1500);
+			continue;
+		}
+		break;
+	}
 	if (ret < 0) {
-		pr_err("ap->lpctrl ipc failed, ret=0x%x\n", ret);
+		pr_err("[shub_boot]:ap->lpctrl ipc failed, ret=%d\n", ret);
 		sh_unregister_recv_notifier(IPC_VC_AO_NS_SH_AP_DEFAULT,
 			TAG_SH_PM_AP_SR, &g_sh_boot_msg);
+		firq_sh_recv_cb_unregister(SH_BOOT_FIRQ_CHANNEL);
 		sh_timesync_cancel();
 		goto _err_node;
 	}
+
 	if (aoc_power_sync_reg_reset())
-		pr_err("%s failed!\n", __func__);
+		pr_err("[shub_boot]:shub aoc reset reg failed!\n");
 	else
-		pr_info("%s success!\n", __func__);
+		pr_info("[shub_boot]:shub aoc reset reg success!\n");
+
+	cookie = xring_dsi_panel_event_notifier_register_with_id(
+		XRING_PANEL_EVENT_TAG_PRIMARY,
+		XRING_PANEL_EVENT_CLIENT_SENSORHUB_NOTIFIER,
+		DSI_PANEL_ID_PRIMARY,
+		notifier_blank_unblank_callcack,
+		NULL);
+	if (IS_ERR_OR_NULL(cookie)) {
+		pr_warn("[shub_boot]:panel event notifier register failed\n");
+		WRITE_ONCE(g_panel_cookie, NULL);
+	} else {
+		smp_store_release(&g_panel_cookie, cookie);
+	}
+
+	atomic_set_release(&g_shub_drv_state, SHUB_BOOT_STATE_PROBED);
+	pr_info("[shub_boot]:shub boot probe end. ret:%d\n", ret);
+	return ret;
 
 _err_node:
-	pr_info("shub boot probe end\n");
+	WRITE_ONCE(g_sh_boot_state, 0);
+	atomic_set_release(&g_shub_drv_state, SHUB_BOOT_STATE_IDLE);
+	pr_info("[shub_boot]:shub boot probe end. ret:%d\n", ret);
 	return ret;
 }
 
 static void shub_boot_remove(struct platform_device *pdev)
 {
+	void *cookie;
 	int ret = 0;
+
+	(void)pdev;
+	if (atomic_cmpxchg_acquire(&g_shub_drv_state, SHUB_BOOT_STATE_PROBED,
+				   SHUB_BOOT_STATE_BUSY) != SHUB_BOOT_STATE_PROBED)
+		return;
+	smp_mb();
+
+	cookie = xchg(&g_panel_cookie, NULL);
+	if (!IS_ERR_OR_NULL(cookie))
+		xring_panel_event_notifier_unregister(cookie);
+
+	ret = firq_sh_recv_cb_unregister(SH_BOOT_FIRQ_CHANNEL);
+	if (ret != 0)
+		pr_warn("[shub_boot]:unreg fq cb nok=%d\n", ret);
 
 	ret = sh_unregister_recv_notifier(IPC_VC_AO_NS_SH_AP_DEFAULT,
 		TAG_SH_PM_AP_SR, &g_sh_boot_msg);
 	if (ret != 0)
 		pr_warn("unregister ipc notifier err,ret = %d!\n", ret);
 	sh_timesync_cancel();
+	WRITE_ONCE(g_sh_boot_state, 0);
+	atomic_set_release(&g_shub_drv_state, SHUB_BOOT_STATE_IDLE);
 
-	pr_info("shub boot remove end!\n");
-
+	pr_info("[shub_boot]:shub boot remove end!\n");
 }
 
 #if IS_ENABLED(CONFIG_PM_SLEEP)
 static int shub_boot_suspend(struct device *dev)
 {
 	int ret = 0;
+
+	if (!dev)
+		return -EINVAL;
+	if (atomic_read_acquire(&g_shub_drv_state) != SHUB_BOOT_STATE_PROBED)
+		return 0;
 
 	sh_timesync_cancel();
 
@@ -160,7 +313,17 @@ static int shub_boot_resume(struct device *dev)
 {
 	int ret = 0;
 
+	if (!dev)
+		return -EINVAL;
+	if (atomic_read_acquire(&g_shub_drv_state) != SHUB_BOOT_STATE_PROBED)
+		return 0;
+
 	shub_timesync_start();
+	smp_mb();
+	if (atomic_read_acquire(&g_shub_drv_state) != SHUB_BOOT_STATE_PROBED) {
+		sh_timesync_cancel();
+		return 0;
+	}
 
 	dev_info(dev, "%s s\n", __func__);
 	ret = sh_ipc_send_msg_sync(AP_SR_IPC_CHN_SH, TAG_SH_PM_AP_SR, CMD_SH_PM_AP_SR_ON, NULL, 0);
@@ -216,4 +379,4 @@ module_init(shub_boot_drv_init);
 module_exit(shub_boot_drv_exit);
 MODULE_DESCRIPTION("X-Ring SensorHub boot and timesync driver");
 MODULE_LICENSE("Dual BSD/GPL");
-MODULE_SOFTDEP("pre: shub_sensor");
+MODULE_SOFTDEP("pre: shub_sensor xr_firq xring-drm");

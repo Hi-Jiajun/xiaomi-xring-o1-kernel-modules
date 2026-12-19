@@ -11,6 +11,7 @@
 
 extern bool check_and_handle_signals(struct task_struct *task);
 extern atomic_t rproc_stop;
+extern atomic_t ramlog_init_done;
 
 #define FAILED_BLK_LPOS	\
 {				\

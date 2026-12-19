@@ -18,6 +18,10 @@
 
 #define CA_KMALLOC_RETRY_TIMES	  (3)
 #define CA_KMALLOC_RETRY_DELAY_MS (3)
+#define XRISP_CA_SHM_ORDER	  (7)
+#define XRISP_CA_SHM_MAX_SIZE	  (0x64000)
+
+struct sg_table_pa;
 
 #define FIRMWARE_BOOT_ADDR (0x80000000)
 #define FIRMWARE_LOAD_SIZE (0x1400000)
@@ -68,9 +72,13 @@ struct xrisp_ca_private {
 	struct dentry *dentry;
 	struct xrisp_ca_rsv_mem meminfo;
 	struct mutex nsbuf_map_mtx;
+	struct sg_table_pa *ca_shm;
 };
 
 struct device *xrisp_ca_get_dev(void);
+
+int xrisp_ca_shm_reserve(struct xrisp_ca_private *xrisp_pvt);
+void xrisp_ca_shm_free(struct xrisp_ca_private *xrisp_pvt);
 
 int xrisp_ca_debugfs_init(struct xrisp_ca_private *xrisp_ca);
 void xrisp_ca_debugfs_exit(struct xrisp_ca_private *xrisp_ca);

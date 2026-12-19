@@ -151,11 +151,31 @@ int mtk_ctrl_vq_color_cleanup(struct mtk_ctrl_blk *ctrl_blk, unsigned char peer_
 
 static bool mtk_ctrl_vqs_is_empty(struct trb_srv *srv)
 {
-	int i;
+	struct mtk_ctrl_trans *trans = srv->trans;
+	struct sk_buff *skb;
+	struct virtq *vq;
+	struct trb *trb;
+	int end, idx, i;
 
-	for (i = srv->vq_start; i < srv->vq_cnt; i++) {
-		if (!skb_queue_empty(&srv->trans->skb_list[i]))
-			return false;
+	if (!trans)
+		return true;
+
+	end = min(srv->vq_start + srv->vq_cnt, VQ_NUM);
+	for (i = srv->vq_start; i < end; i++) {
+		skb = skb_peek(&trans->skb_list[i]);
+		if (!skb)
+			continue;
+
+		trb = (struct trb *)skb->cb;
+		if (trb->cmd == TRB_CMD_TX) {
+			vq = trans->vq_tbl + i;
+			idx = (vq->hif_id >> HIF_CLASS_SHIFT) & (HIF_CLASS_WIDTH - 1);
+			if (idx >= 0 && idx < HIF_CLASS_NUM &&
+			    trans->ops[idx] && trans->ops[idx]->get_tx_budget &&
+			    trans->ops[idx]->get_tx_budget(trans->dev[idx], vq) <= 0)
+				continue;
+		}
+		return false;
 	}
 
 	return true;
@@ -170,16 +190,20 @@ static void mtk_ctrl_vq_flush(struct trb_srv *srv, int vqno)
 	while (!skb_queue_empty(&trans->skb_list[vqno])) {
 		skb = skb_dequeue(&trans->skb_list[vqno]);
 		trb = (struct trb *)skb->cb;
-		trb->status = -EIO;
+		WRITE_ONCE(trb->status, -EIO);
 		trb->trb_complete(skb);
 	}
 }
 
 static void mtk_ctrl_vqs_flush(struct trb_srv *srv)
 {
-	int i;
+	int end, i;
 
-	for (i = srv->vq_start; i < srv->vq_cnt; i++)
+	if (!srv || !srv->trans)
+		return;
+
+	end = min(srv->vq_start + srv->vq_cnt, VQ_NUM);
+	for (i = srv->vq_start; i < end; i++)
 		mtk_ctrl_vq_flush(srv, i);
 }
 
@@ -195,7 +219,7 @@ static void mtk_ctrl_trb_process(struct trb_srv *srv)
 	int err;
 	int i;
 	if (!trans) {
-		MTK_ERR(trans->mdev, "trans is NULL\n");
+		pr_err("mtk_ctrl_trb_process: trans is NULL\n");
 		return;
 	}
 	for (i = srv->vq_start; i < srv->vq_start + srv->vq_cnt; i++) {
@@ -330,9 +354,11 @@ static void mtk_ctrl_trb_srv_exit(struct mtk_ctrl_trans *trans)
 
 	for (i = 0; i < TRB_SRV_NUM; i++) {
 		srv = trans->trb_srv[i];
+		if (!srv)
+			continue;
 		kthread_stop(srv->trb_thread);
+		WRITE_ONCE(trans->trb_srv[i], NULL);
 		devm_kfree(trans->mdev->dev, srv);
-		trans->trb_srv[i] = NULL;
 	}
 }
 

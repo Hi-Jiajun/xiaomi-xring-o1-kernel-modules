@@ -280,7 +280,7 @@ static struct snd_soc_dai_link fk_common_dai_links[] = {
 		.ignore_suspend = 1,
 		/* this dainlink has playback support */
 		.ignore_pmdown_time = 1,
-		.id = FK_FRONTEND_DAI_XR_MULTICHS,
+		.id = FK_FRONTEND_DAI_XR_SPATIAL,
 		SND_SOC_DAILINK_REG(xr_spatial),
 	},
 
@@ -473,6 +473,7 @@ static struct snd_soc_dai_link fk_i2s_be_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(xr_i2s4_tx),
 	},
+#ifdef AUDIO_ROUTES_RESERVE
 	{
 		.name = "XR_I2S9_TX",
 		.capture_only = 1,
@@ -483,7 +484,6 @@ static struct snd_soc_dai_link fk_i2s_be_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(xr_i2s9_tx),
 	},
-#ifdef AUDIO_ROUTES_RESERVE
 	{
 		.name = "XR_I2S5_RX",
 		.playback_only = 1,

@@ -87,10 +87,10 @@ static struct dai_format aif_dev_cfg[] = {
 	[FK_XR_TDM5_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
 	[FK_XR_TDM6_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
 	[FK_XR_TDM6_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
-	[FK_XR_TDM7_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_8},
-	[FK_XR_TDM7_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_8},
-	[FK_XR_TDM8_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_8},
-	[FK_XR_TDM8_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_8},
+	[FK_XR_TDM7_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
+	[FK_XR_TDM7_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
+	[FK_XR_TDM8_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
+	[FK_XR_TDM8_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
 	[FK_XR_TDM9_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
 	[FK_XR_TDM9_TX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_4},
 	[FK_XR_TDM7_8_RX] = {PORT_RATE_48KHZ, PORT_BITS_16, PORT_CHANNELS_8},
@@ -116,8 +116,8 @@ static const struct snd_soc_dapm_route i2s_route_capture[] = {
 	{"XR_I2S1_TX", NULL, "XR_I2S1 Capture"},
 	{"XR_I2S2_TX", NULL, "XR_I2S2 Capture"},
 	{"XR_I2S3_TX", NULL, "XR_I2S3 Capture"},
-	{"XR_I2S9_TX", NULL, "XR_I2S9 Capture"},
 #ifdef AUDIO_ROUTES_RESERVE
+	{"XR_I2S9_TX", NULL, "XR_I2S9 Capture"},
 	{"XR_I2S0_TX", NULL, "XR_I2S0 Capture"},
 	{"XR_I2S4_TX", NULL, "XR_I2S4 Capture"},
 	{"XR_I2S5_TX", NULL, "XR_I2S5 Capture"},
@@ -745,7 +745,7 @@ static struct snd_soc_dai_driver fk_dai_multi_i2s_dai[] = {
 };
 
 static const struct snd_soc_component_driver fk_multi_i2s_dai_component = {
-	.name		= "fk-dai-multi-i2s",
+	.name		= "xr-dai-multi-i2s",
 };
 static int fk_dai_i2s_dev_probe(struct platform_device *pdev)
 {
@@ -1372,7 +1372,7 @@ static struct snd_soc_dai_driver fk_dai_tdm_dai[] = {
 };
 
 static const struct snd_soc_component_driver fk_tdm_dai_component = {
-	.name		= "fk-dai-tdm",
+	.name		= "xr-dai-tdm",
 };
 
 static int fk_dai_tdm_dev_probe(struct platform_device *pdev)
@@ -1431,7 +1431,7 @@ static int fk_dai_vad_i2s_remove(struct snd_soc_dai *dai)
 
 
 static const struct snd_soc_component_driver fk_vad_i2s_dai_component = {
-	.name		= "fk-dai-vad-i2s",
+	.name		= "xr-dai-vad-i2s",
 };
 
 int fk_dai_vad_i2s_startup(struct snd_pcm_substream *substream,
@@ -1575,7 +1575,7 @@ static const struct snd_kcontrol_new fk_disp_codec_rx_controls[] = {
 
 /*mi2s0 component for DP*/
 static const struct snd_soc_component_driver fk_mi2s0_dai_component = {
-	.name		= "fk-dai-mi2s0",
+	.name		= "xr-dai-mi2s0",
 	//.probe = fk_disp_audio_codec_rx_probe,
 	//.remove =  fk_disp_audio_codec_rx_remove,
 	.controls = fk_disp_codec_rx_controls,
@@ -1654,7 +1654,7 @@ static struct platform_driver fk_dai_mi2s0_driver = {
 	.probe  = fk_dai_mi2s0_dev_probe,
 	.remove  = fk_dai_mi2s0_dev_remove,
 	.driver = {
-		.name = "fk-dai-dev-mi2s0",
+		.name = "xr-dai-dev-mi2s0",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_mi2s0_dev_dt_match,
 		.suppress_bind_attrs = true,
@@ -1672,7 +1672,7 @@ static struct platform_driver fk_dai_i2s = {
 	.probe  = fk_dai_i2s_probe,
 	.remove = fk_dai_i2s_remove,
 	.driver = {
-		.name = "fk-dai-i2s",
+		.name = "xr-dai-i2s",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_i2s_dt_match,
 		.suppress_bind_attrs = true,
@@ -1690,7 +1690,7 @@ static struct platform_driver fk_dai_i2s_driver = {
 	.probe  = fk_dai_i2s_dev_probe,
 	.remove  = fk_dai_i2s_dev_remove,
 	.driver = {
-		.name = "fk-dai-dev-i2s",
+		.name = "xr-dai-dev-i2s",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_i2s_dev_dt_match,
 		.suppress_bind_attrs = true,
@@ -1708,7 +1708,7 @@ static struct platform_driver fk_dai_vad_i2s_driver = {
 	.probe  = fk_dai_vad_i2s_dev_probe,
 	.remove  = fk_dai_vad_i2s_dev_remove,
 	.driver = {
-		.name = "fk-dai-dev-vad-i2s",
+		.name = "xr-dai-dev-vad-i2s",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_vad_i2s_dev_dt_match,
 		.suppress_bind_attrs = true,
@@ -1726,7 +1726,7 @@ static struct platform_driver fk_dai_tdm_driver = {
 	.probe  = fk_dai_tdm_dev_probe,
 	.remove  = fk_dai_tdm_dev_remove,
 	.driver = {
-		.name = "fk-dai-dev-tdm",
+		.name = "xr-dai-dev-tdm",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_tdm_dev_dt_match,
 		.suppress_bind_attrs = true,
@@ -1828,7 +1828,7 @@ static struct snd_soc_dai_driver fk_dai_audio_usb[] = {
 };
 
 static const struct snd_soc_component_driver fk_dai_audio_usb_component = {
-	.name = "fk-dai-audio-usb",
+	.name = "xr-dai-audio-usb",
 };
 
 static int fk_dai_audio_usb_dev_probe(struct platform_device *pdev)
@@ -1876,7 +1876,7 @@ static struct platform_driver fk_dai_audio_usb_driver = {
 	.probe  = fk_dai_audio_usb_dev_probe,
 	.remove  = fk_dai_audio_usb_dev_remove,
 	.driver = {
-		.name = "fk-dai-audio-usb-dev",
+		.name = "xr-dai-audio-usb-dev",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_audio_usb_dt_match,
 		.suppress_bind_attrs = true,

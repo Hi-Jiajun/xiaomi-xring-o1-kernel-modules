@@ -414,6 +414,8 @@ node_put:
 
 static void xr_usb_depopulate_dwc3(struct xring_usb *xr_usb)
 {
+	if (!xr_usb || !xr_usb->dwc3)
+		return;
 	device_release_driver(&xr_usb->dwc3->dev);
 	put_device(&xr_usb->dwc3->dev);
 	/* pm wakeup unlock */
@@ -710,6 +712,8 @@ exit:
 	return ret;
 }
 
+static void xr_usb_enter_lpmode(struct xring_usb *xr_usb);
+
 static void xr_usb_hardware_exit(struct xring_usb *xr_usb)
 {
 	int ret;
@@ -740,9 +744,7 @@ static void xr_usb_hardware_exit(struct xring_usb *xr_usb)
 			dev_err(xr_usb->dev, "failed to assert resets\n");
 	}
 
-	ret = xr_usb_enter_standby(xr_usb);
-	if (ret)
-		dev_err(xr_usb->dev, "failed to init standby\n");
+	xr_usb_enter_lpmode(xr_usb);
 
 	atomic_dec(&xr_usb->vote_status);
 	sys_state_doz2nor_unvote(VOTER_DOZAP_USB);
@@ -767,11 +769,8 @@ static void xr_usb_enter_lpmode(struct xring_usb *xr_usb)
 		if (ret) {
 			dev_err(xr_usb->dev, "failed to enter lpstate:%d\n",
 				xr_usb->lpstate);
-			xr_usb_plat_powerdown(xr_usb->plat, xr_usb);
 			return;
 		}
-	} else if (xr_usb->lpstate == LP_POWERDOWN) {
-		xr_usb_plat_powerdown(xr_usb->plat, xr_usb);
 	} else if (xr_usb->lpstate > LP_P4PG) {
 		dev_err(xr_usb->dev, "failed to enter lpstate:%d\n",
 			xr_usb->lpstate);
@@ -2227,14 +2226,17 @@ static void xr_usb_teardown(struct xring_usb *xr_usb)
 {
 	struct usb_event_info event = { 0 };
 
+	if (!xr_usb)
+		return;
+
 	pm_runtime_get_sync(xr_usb->dev);
 
+	xr_usb_unregister_kprobes(xr_usb);
 	xr_usb_sysfs_exit(xr_usb->dev);
 	usb_unregister_notify(&xr_usb->udev_nb);
 	unregister_pm_notifier(&xr_usb->pm_notify);
 
 	xr_usb_debugfs_exit(&xr_usb->debugfs_root);
-	xr_usb_unregister_kprobes(xr_usb);
 	spin_lock(&xr_usb->lock);
 	xr_usb->removing = true;
 	spin_unlock(&xr_usb->lock);
@@ -2280,6 +2282,9 @@ static void xr_usb_remove(struct platform_device *pdev)
 static void xr_usb_shutdown(struct platform_device *pdev)
 {
 	struct xring_usb *xr_usb = platform_get_drvdata(pdev);
+
+	if (!xr_usb)
+		return;
 
 	dev_info(xr_usb->dev, "enter\n");
 	xr_usb_teardown(xr_usb);

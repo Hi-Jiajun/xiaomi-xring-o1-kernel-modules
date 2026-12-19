@@ -837,6 +837,13 @@ exit:
 #if CFG_MTK_WIFI_FW_LOG_MMIO || CFG_MTK_WIFI_FW_LOG_EMI
 irqreturn_t pcie_fw_log_top_handler(int irq, void *dev_instance)
 {
+	struct GLUE_INFO *prGlueInfo = (struct GLUE_INFO *)dev_instance;
+
+	if (!prGlueInfo || test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)) {
+		disable_irq_nosync(irq);
+		return IRQ_NONE;
+	}
+
 	return IRQ_WAKE_THREAD;
 }
 
@@ -846,15 +853,21 @@ irqreturn_t pcie_fw_log_thread_handler(int irq, void *dev_instance)
 	struct ADAPTER *prAdapter = NULL;
 
 	prGlueInfo = (struct GLUE_INFO *)dev_instance;
+	if (!prGlueInfo) {
+		DBGLOG_LIMITED(HAL, WARN, "NULL prGlueInfo.\n");
+		disable_irq_nosync(irq);
+		return IRQ_NONE;
+	}
 
 	if (test_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag)) {
-		DBGLOG(HAL, WARN, "GLUE_FLAG_HALT skip INT\n");
+		DBGLOG_LIMITED(HAL, WARN, "GLUE_FLAG_HALT skip INT\n");
+		disable_irq_nosync(irq);
 		return IRQ_NONE;
 	}
 
 	prAdapter = prGlueInfo->prAdapter;
 	if (!prAdapter) {
-		DBGLOG(HAL, WARN, "NULL prAdapter.\n");
+		DBGLOG_LIMITED(HAL, WARN, "NULL prAdapter.\n");
 		return IRQ_NONE;
 	}
 

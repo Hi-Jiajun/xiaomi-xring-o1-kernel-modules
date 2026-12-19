@@ -233,6 +233,7 @@ struct vcmd_core_reg_wr_cfg {
 #define HW_ID_1_5_0                0x43421500
 #define HW_ID_1_5_2                0x43421502
 #define HW_ID_1_5_3                0x43421503
+#define HW_ID_1_5_5                0x43421505
 #define HW_ID_1_5_9                0x43421509
 
 /* VCE HW ID */
@@ -425,6 +426,40 @@ struct exchange_parameter {
 	u32 slice_en; //slice enable
 	u64 frequency; //frequency
 	u64 timestamp; // input timestamp
+};
+
+/*
+ * OS4.0.5.0 xring_venc.ko (libvpuenc.so) 64-byte exchange payload for
+ * HANTRO_IOCH_RESERVE_CMDBUF (0xc0086b1d) and HANTRO_IOCH_LINK_RUN_CMDBUF
+ * (0x80086b1e). Legacy / U-3a 48-byte struct exchange_parameter above is
+ * preserved intact for dual-consumer binary compatibility.
+ */
+#define VCMD_OS4_FLAG_PRIORITY      (1U << 0)
+#define VCMD_OS4_FLAG_HAS_END_CMD   (1U << 1)
+#define VCMD_WAIT_FREEZING_RET      0x100
+
+struct venc_clk_info {
+	u32 format;
+	u32 width;
+	u32 height;
+	u32 fps;
+	u8 boost;
+	u8 boost_pad[3];
+};
+
+struct exchange_parameter_os4 {
+	u64 interrupt_ctrl;
+	u16 module_type;
+	u16 cmdbuf_size;
+	u16 cmdbuf_id;
+	u16 core_id;
+	u16 core_mask;
+	u16 flags;
+	u32 slice_num;
+	u32 slice_en;
+	struct venc_clk_info clk_info;
+	u64 timestamp;
+	u64 reserved;
 };
 
 typedef struct CoreWaitOut {

@@ -24,6 +24,7 @@
 #include <linux/sysfs.h>
 #include <linux/kobject.h>
 #include <linux/sched/clock.h>
+#include <linux/sched/task.h>
 #include <soc/xring/xrisp/xrisp.h>
 #include "soc/xring/xr_timestamp.h"
 #include "cam_sysfs/xrisp_sysfs.h"
@@ -47,8 +48,11 @@ static ktime_t ramlog_utc;
 static u64 ramlog_stamp;
 atomic_t rproc_stop;
 atomic_t reader_stop;
+atomic_t ramlog_init_done;
 static struct task_struct *user_task;
-static spinlock_t global_task_lock;
+static DEFINE_SPINLOCK(global_task_lock);
+static unsigned int lrb_active_readers;
+static DECLARE_WAIT_QUEUE_HEAD(lrb_readers_wq);
 static int default_ramlog_level;
 static int default_ramlog_enable;
 
@@ -282,11 +286,16 @@ bool check_and_handle_signals(struct task_struct *task)
 /* The caller is responsible for making sure @size is greater than 0. */
 static int ramlog_print(char __user *buf, int size)
 {
+	struct ramlog_ringbuffer *rb;
 	struct lrb_info info;
 	struct lrb_record r;
 	char *text;
 	int len = 0;
 	u64 seq;
+
+	rb = READ_ONCE(lrb);
+	if (atomic_read(&rproc_stop) == 1 || !rb)
+		return -1;
 
 	text = kmalloc(CONSOLE_LOG_MAX, GFP_KERNEL);
 	if (!text)
@@ -302,8 +311,8 @@ static int ramlog_print(char __user *buf, int size)
 #if RAMLOG_DEBUG
 	ramlog_debug("check seq valid, syslog_seq:%lx\n", syslog_seq);
 #endif
-	while (!lrb_read_valid_seq(lrb, &seq, NULL)) {
-		if ((atomic_read(&rproc_stop) == 1) || !lrb) {
+	while (!lrb_read_valid_seq(rb, &seq, NULL)) {
+		if ((atomic_read(&rproc_stop) == 1) || !READ_ONCE(lrb)) {
 			kfree(text);
 			return -1;
 		}
@@ -337,12 +346,12 @@ static int ramlog_print(char __user *buf, int size)
 			return -1;
 		}
 
-		if (atomic_read(&rproc_stop) == 1) {
+		if (atomic_read(&rproc_stop) == 1 || !READ_ONCE(lrb)) {
 			kfree(text);
 			return -1;
 		}
 
-		if (!lrb_read_valid(lrb, syslog_seq, &r))
+		if (!lrb_read_valid(rb, syslog_seq, &r))
 			break;
 
 		if (r.info->seq != syslog_seq) {
@@ -396,33 +405,89 @@ int do_xrisp_ramlog(int type, char __user *buf, int len, int source)
 
 	switch (type) {
 	case RAMLOG_ACTION_CLOSE: /* Close log */
-		spin_lock(&global_task_lock);
-		if (user_task)
+		{
+			struct task_struct *old_task;
+
+			spin_lock(&global_task_lock);
+			old_task = user_task;
 			user_task = NULL;
-		spin_unlock(&global_task_lock);
-		atomic_set(&reader_stop, 1);
+			atomic_set(&reader_stop, 1);
+			spin_unlock(&global_task_lock);
+			if (old_task)
+				put_task_struct(old_task);
+		}
 		smp_mb(); //up reader_stop
 		ramlog_info("ramlog reader close\n");
 		break;
 	case RAMLOG_ACTION_OPEN: /* Open log */
-		if (!lrb) {
+		if (!READ_ONCE(lrb)) {
 			ramlog_err("ISP FW is not start, open ramlog fail\n");
 			return -EFAULT;
 		}
-		spin_lock(&global_task_lock);
-		if (!user_task) {
-			user_task = current;
+		{
+			struct ramlog_ringbuffer *rb;
+			int timeout = 3000;
+			bool wake;
+			u64 seq;
+
+			while (timeout > 0 && atomic_read_acquire(&ramlog_init_done) == 0) {
+				if (atomic_read(&rproc_stop) == 1 || !READ_ONCE(lrb))
+					break;
+				usleep_range(1000, 1001);
+				timeout--;
+			}
+
+			spin_lock(&global_task_lock);
+			if (user_task) {
+				spin_unlock(&global_task_lock);
+				ramlog_err("ramlog cannot be opened twice\n");
+				return -EFAULT;
+			}
+			rb = READ_ONCE(lrb);
+			if (atomic_read(&ramlog_init_done) != 1 || !rb ||
+			    atomic_read(&rproc_stop) == 1) {
+				spin_unlock(&global_task_lock);
+				ramlog_err("ramlog not ready or stopped, open fail\n");
+				return -EFAULT;
+			}
+			user_task = get_task_struct(current);
+			atomic_set(&reader_stop, 0);
+			lrb_active_readers++;
 			spin_unlock(&global_task_lock);
-		} else {
+
+			/*
+			 * Pin rb via lrb_active_readers across lrb_get_first_seq() outside the
+			 * spinlock so xring_edr_ramlog_stop() waits for this reader before
+			 * returning to release the DMA buffer, while still allowing SIGUSR2.
+			 */
+			seq = lrb_get_first_seq(rb);
+
+			spin_lock(&global_task_lock);
+			lrb_active_readers--;
+			wake = (lrb_active_readers == 0);
+			if (atomic_read(&ramlog_init_done) != 1 || READ_ONCE(lrb) != rb ||
+			    user_task != current || atomic_read(&rproc_stop) == 1) {
+				struct task_struct *old_task = NULL;
+
+				if (user_task == current) {
+					old_task = user_task;
+					user_task = NULL;
+					atomic_set(&reader_stop, 1);
+				}
+				spin_unlock(&global_task_lock);
+				if (wake)
+					wake_up_all(&lrb_readers_wq);
+				if (old_task)
+					put_task_struct(old_task);
+				smp_mb();
+				return -EFAULT;
+			}
+			syslog_seq = seq;
 			spin_unlock(&global_task_lock);
-			ramlog_err("ramlog cannot be opened twice\n");
-			return -EFAULT;
+			if (wake)
+				wake_up_all(&lrb_readers_wq);
+			ramlog_info("syslog_seq set to:0x%llx\n", seq);
 		}
-		if (atomic_read(&rproc_stop) == 1)
-			return -EFAULT;
-		/* set syslog_seq */
-		syslog_seq = lrb_get_first_seq(lrb);
-		ramlog_info("syslog_seq set to:0x%llx\n", syslog_seq);
 
 		break;
 	case RAMLOG_ACTION_READ: /* Read from log */
@@ -432,36 +497,79 @@ int do_xrisp_ramlog(int type, char __user *buf, int len, int source)
 			return 0;
 		if (!access_ok(buf, len))
 			return -EFAULT;
-		if (atomic_read(&rproc_stop) == 1)
-			return -EINVAL;
-		error = ramlog_print(buf, len);
+		{
+			bool wake;
+
+			spin_lock(&global_task_lock);
+			if (atomic_read(&ramlog_init_done) != 1 || !READ_ONCE(lrb) ||
+			    atomic_read(&rproc_stop) == 1) {
+				spin_unlock(&global_task_lock);
+				return -EINVAL;
+			}
+			lrb_active_readers++;
+			spin_unlock(&global_task_lock);
+
+			error = ramlog_print(buf, len);
+
+			spin_lock(&global_task_lock);
+			lrb_active_readers--;
+			wake = (lrb_active_readers == 0);
+			spin_unlock(&global_task_lock);
+			if (wake)
+				wake_up_all(&lrb_readers_wq);
+		}
 		break;
 	case RAMLOG_ACTION_SIZE_UNREAD:
-		if (!lrb_read_valid_info(lrb, syslog_seq, &info, NULL)) {
-			/* No unread messages. */
-			return 0;
-		}
+		{
+			struct ramlog_ringbuffer *rb;
+			bool wake;
 
-		if (info.seq != syslog_seq) {
-			/* messages are gone, move to first one */
-			ramlog_info("syslog_seq:%llu move to %lu\n", syslog_seq, info.seq);
-			syslog_seq = info.seq;
-		}
+			spin_lock(&global_task_lock);
+			rb = READ_ONCE(lrb);
+			if (atomic_read(&ramlog_init_done) != 1 || !rb ||
+			    atomic_read(&rproc_stop) == 1) {
+				spin_unlock(&global_task_lock);
+				return 0;
+			}
+			lrb_active_readers++;
+			spin_unlock(&global_task_lock);
 
-		if (source == RAMLOG_FROM_PROC) {
-			/*
-			 * Short-cut for poll(/"proc/kmsg") which simply checks
-			 * for pending data, not the size; return the count of
-			 * records, not the length.
-			 */
-			error = lrb_next_seq(lrb) - syslog_seq;
-		} else {
-			unsigned int line_count = 0;
-			u64 seq = 0;
+			if (!lrb_read_valid_info(rb, syslog_seq, &info, NULL)) {
+				/* No unread messages. */
+				error = 0;
+				goto out_size_unread;
+			}
 
-			lrb_for_each_info(syslog_seq, lrb, seq, &info, &line_count)
-				error += get_record_print_text_size(&info, line_count, true, true);
-			//TODO?
+			if (info.seq != syslog_seq) {
+				/* messages are gone, move to first one */
+				ramlog_info("syslog_seq:%llu move to %lu\n", syslog_seq, info.seq);
+				syslog_seq = info.seq;
+			}
+
+			if (source == RAMLOG_FROM_PROC) {
+				/*
+				 * Short-cut for poll(/"proc/kmsg") which simply checks
+				 * for pending data, not the size; return the count of
+				 * records, not the length.
+				 */
+				u64 next = lrb_next_seq(rb);
+
+				error = (atomic_read(&rproc_stop) == 1) ? 0 : (next - syslog_seq);
+			} else {
+				unsigned int line_count = 0;
+				u64 seq = 0;
+
+				lrb_for_each_info(syslog_seq, rb, seq, &info, &line_count)
+					error += get_record_print_text_size(&info, line_count, true, true);
+				//TODO?
+			}
+out_size_unread:
+			spin_lock(&global_task_lock);
+			lrb_active_readers--;
+			wake = (lrb_active_readers == 0);
+			spin_unlock(&global_task_lock);
+			if (wake)
+				wake_up_all(&lrb_readers_wq);
 		}
 		break;
 	default:
@@ -761,11 +869,17 @@ int xring_edr_ramlog_start(void *priv)
 	char *data_rb = NULL;
 
 	ramlog_debug("ramlog start\n");
+	spin_lock(&global_task_lock);
+	if (lrb_active_readers != 0) {
+		spin_unlock(&global_task_lock);
+		ramlog_err("ramlog start with %u active readers\n", lrb_active_readers);
+		return -EBUSY;
+	}
+	atomic_set(&ramlog_init_done, 0);
+	WRITE_ONCE(lrb, NULL);
 	atomic_set(&rproc_stop, 0);
 	atomic_set(&reader_stop, 0);
-
-	// init user_task lock
-	spin_lock_init(&global_task_lock);
+	spin_unlock(&global_task_lock);
 
 	if (xrisp_rproc_ramlog_avail()) {
 		xr_ramlog_mem_map = xrisp_rproc_ramlog_addr();
@@ -786,7 +900,6 @@ int xring_edr_ramlog_start(void *priv)
 		return -1;
 	}
 
-	lrb = (struct ramlog_ringbuffer *)xr_ramlog_mem_map;
 	descs = (struct lrb_desc *)(xr_ramlog_mem_map + DESCS_OFFSET);
 	infos = (struct lrb_info *)(xr_ramlog_mem_map + INFOS_OFFSET);
 	data_rb = (char *)(xr_ramlog_mem_map + DATA_RING_BUF_OFFSET);
@@ -795,16 +908,25 @@ int xring_edr_ramlog_start(void *priv)
 	xrisp_ramlog_ringbuffer_init(data_rb, descs, infos);
 #ifdef CONFIG_XRING_ISP_EDR_TRACE
 #define RAM_TRACE_BUF_OFFSET 0x600000
-	ramtrace_buf = xr_ramlog_mem_map + RAM_TRACE_BUF_OFFSET;
+	if (xr_ramlog_mem_size > RAM_TRACE_BUF_OFFSET)
+		ramtrace_buf = xr_ramlog_mem_map + RAM_TRACE_BUF_OFFSET;
+	else
+		ramtrace_buf = NULL;
 #endif
 	wdt_buf = xr_ramlog_mem_map + EDR_WDT_BUF_OFFSET;
 	ramlog_info("wdt_buf addr:0x%pK", wdt_buf);
+	spin_lock(&global_task_lock);
+	WRITE_ONCE(lrb, (struct ramlog_ringbuffer *)xr_ramlog_mem_map);
+	atomic_set_release(&ramlog_init_done, 1);
+	spin_unlock(&global_task_lock);
 
 	return 0;
 }
 
 void xring_edr_ramlog_stop(void *priv, bool crashed)
 {
+	struct task_struct *target;
+
 	ramlog_info("ramlog stop\n");
 
 	/*
@@ -813,30 +935,34 @@ void xring_edr_ramlog_stop(void *priv, bool crashed)
 	 */
 #ifdef CONFIG_DEBUG_SPINLOCK
 	if (READ_ONCE(global_task_lock.rlock.magic) != SPINLOCK_MAGIC) {
-		lrb = NULL;
+		atomic_set(&ramlog_init_done, 0);
+		atomic_set(&rproc_stop, 1);
+		WRITE_ONCE(lrb, NULL);
 		return;
 	}
 #endif
 	ramlog_info("rproc sta: [%d]", atomic_read(&rproc_stop));
 	spin_lock(&global_task_lock);
-	if (user_task) {
-		send_sig(SIGUSR2, user_task, 0);
-		spin_unlock(&global_task_lock);
-		int timeout = 1000;
+	atomic_set(&ramlog_init_done, 0);
+	atomic_set(&rproc_stop, 1);
+	WRITE_ONCE(lrb, NULL);
+	target = user_task;
+	user_task = NULL;
+	spin_unlock(&global_task_lock);
 
-		while (timeout > 0 && (atomic_read(&reader_stop) == 0)) {
-			timeout -= 1;
-			usleep_range(1000, 1001);
-		}
-		ramlog_info("ramlog reader exit before rproc stop sta[%d][%d]",
-			    atomic_read(&reader_stop), timeout);
+	if (target) {
+		send_sig(SIGUSR2, target, 0);
+		put_task_struct(target);
+	}
+
+	wait_event(lrb_readers_wq, ({
+		bool drained;
+
 		spin_lock(&global_task_lock);
-		user_task = NULL;
+		drained = (lrb_active_readers == 0);
 		spin_unlock(&global_task_lock);
-	} else
-		spin_unlock(&global_task_lock);
-
-	lrb = NULL;
+		drained;
+	}));
 }
 
 static ssize_t ramlog_level_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -859,7 +985,7 @@ static ssize_t ramlog_level_store(struct kobject *kobj, struct kobj_attribute *a
 	if (err)
 		return err;
 
-	if (value < 0 || value > 4)
+	if (value < 0 || value > 5)
 		return -EINVAL;
 
 	default_ramlog_level = value;
@@ -948,6 +1074,11 @@ void ramlog_loglevel_set(int level)
 {
 	int err;
 	ramlog_ipc_t msg;
+
+	if (level < 0 || level > 5) {
+		ramlog_err("Ramlog level illegal, level=%d not in rang [%d, %d]", level, 0, 5);
+		return;
+	}
 
 	default_ramlog_level = level;
 	if (!lrb) {

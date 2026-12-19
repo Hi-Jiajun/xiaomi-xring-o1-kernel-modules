@@ -111,13 +111,13 @@ int AXIFEFlush(volatile unsigned char *hwregs)
 		ioread32((void __iomem *)(hwregs + 0x8C)));
 
 	//polling read flush status(swreg[0]). If it is set to 1, means flush is completed.
-	while (!(ioread32(((void __iomem *)(hwregs + AXI_REG0_SW_HWCFG)))) >> 31) {
+	while (!(((u32)ioread32((void __iomem *)(hwregs + AXI_REG0_SW_HWCFG))) >> 31)) {
 		loop_cnt++;
-		mdelay(10); // wait 10ms
-		if (loop_cnt > 20) { // too long
+		if (loop_cnt > 20) { // too long (200ms max)
 			vdec_axife_klog(LOGLVL_ERROR, "AXI FE: too long before axife flushed successfully\n");
 			return -1;
 		}
+		mdelay(10); // wait 10ms
 	}
 #endif
 	return 0;

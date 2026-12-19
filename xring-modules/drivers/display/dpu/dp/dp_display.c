@@ -55,6 +55,10 @@ int dp_handle_hpd_event(enum dp_hpd_event hpd_event)
 		return -EINVAL;
 	}
 
+	DP_INFO("hpd event=%d power=%d combo=%d orient=%d\n",
+			hpd_event, display->power->state,
+			display->status.combo_mode, display->status.orientation);
+
 	if (display->power->state != DP_POWER_STATE_ON) {
 		DP_ERROR("displayport hardware module is in power-off state\n");
 		return -EBUSY;
@@ -82,6 +86,11 @@ int dp_manage_power(bool power_on, enum dp_orientation orientation, unsigned int
 
 	if (!power_on) {
 		display->power->funcs->off(display->power);
+#if IS_ENABLED(CONFIG_SWITCH_FSA4480)
+		rc = fsa4480_switch_event_set(event);
+		if (rc)
+			DP_ERROR("failed to reset fsa4480 i2c device (%d)\n", rc);
+#endif
 		return 0;
 	}
 
@@ -119,7 +128,15 @@ int dp_manage_power(bool power_on, enum dp_orientation orientation, unsigned int
 	dp_hw_sctrl_set_g_combo_mode(combo_mode);
 	dp_hw_sctrl_set_g_orientation(orientation);
 
-	display->power->funcs->on(display->power);
+	{
+		int ret = display->power->funcs->on(display->power);
+
+		if (ret) {
+			DP_ERROR("dp power on failed: ret=%d combo=%d orient=%d\n",
+					ret, combo_mode, orientation);
+			return ret;
+		}
+	}
 
 	return 0;
 }
@@ -491,20 +508,43 @@ void dp_display_video_stream_self_test(struct dp_display *display)
 		DP_INFO("* DP self test is off *\n");
 }
 
-void dp_display_video_stream_on(struct dp_display *display)
+int dp_display_video_stream_on(struct dp_display *display)
 {
-	struct dp_hw_tmg *hw_tmg = display->hw_modules.hw_tmg;
-	struct dp_panel *panel = display->panel;
-	struct dp_ctrl *ctrl = display->ctrl;
-	struct dp_panel_video_info *video_info = &panel->video_info;
-	struct dp_panel_dsc_info *dsc_info = &panel->dsc_info;
+	struct dp_hw_tmg *hw_tmg;
+	struct dp_panel *panel;
+	struct dp_ctrl *ctrl;
+	struct dp_panel_video_info *video_info;
+	struct dp_panel_dsc_info *dsc_info;
+	unsigned long flags;
+	int ret;
+
+	if (!display) {
+		DP_ERROR("display is NULL\n");
+		return -EINVAL;
+	}
+
+	spin_lock_irqsave(&display->lock, flags);
+	if (display->status.is_video_stream_on) {
+		spin_unlock_irqrestore(&display->lock, flags);
+		DP_INFO("dp video stream is already on\n");
+		return 0;
+	}
+	spin_unlock_irqrestore(&display->lock, flags);
+
+	hw_tmg = display->hw_modules.hw_tmg;
+	panel = display->panel;
+	ctrl = display->ctrl;
+	video_info = &panel->video_info;
+	dsc_info = &panel->dsc_info;
 
 	dpu_power_get_helper(BIT(DPU_PARTITION_0));
 
 	/* set ipi clock frequency */
-	if (dp_display_ipi_clock_on(display, &video_info->timing, dsc_info->dsc_en)) {
-		DP_ERROR("failed to set ipi clock\n");
-		return;
+	ret = dp_display_ipi_clock_on(display, &video_info->timing, dsc_info->dsc_en);
+	if (ret) {
+		DP_ERROR("failed to set ipi clock, ret %d\n", ret);
+		dpu_power_put_helper(BIT(DPU_PARTITION_0));
+		return ret;
 	}
 
 	/* configure dptx video stream */
@@ -523,8 +563,12 @@ void dp_display_video_stream_on(struct dp_display *display)
 	/* update status */
 	display->status.timing = &video_info->timing;
 	display->status.is_dsc_enabled = dsc_info->dsc_en;
+	spin_lock_irqsave(&display->lock, flags);
+	display->status.is_video_stream_on = true;
+	spin_unlock_irqrestore(&display->lock, flags);
 
 	DP_INFO("* DP video stream is on *\n");
+	return 0;
 }
 
 void dp_display_send_black_frame(struct dp_display *display)
@@ -538,9 +582,26 @@ void dp_display_send_black_frame(struct dp_display *display)
 
 void dp_display_video_stream_off(struct dp_display *display)
 {
-	struct dp_hw_tmg *hw_tmg = display->hw_modules.hw_tmg;
-	struct dp_ctrl *ctrl = display->ctrl;
+	struct dp_hw_tmg *hw_tmg;
+	struct dp_ctrl *ctrl;
+	unsigned long flags;
+	bool was_on;
 	bool obufen_updated;
+
+	if (!display) {
+		DP_ERROR("display is NULL\n");
+		return;
+	}
+
+	spin_lock_irqsave(&display->lock, flags);
+	was_on = display->status.is_video_stream_on;
+	display->status.is_video_stream_on = false;
+	spin_unlock_irqrestore(&display->lock, flags);
+	if (!was_on)
+		return;
+
+	hw_tmg = display->hw_modules.hw_tmg;
+	ctrl = display->ctrl;
 
 	display->status.timing = NULL;
 	display->status.is_dsc_enabled = false;
@@ -656,17 +717,27 @@ static void dp_display_lp_delayed_work_handle(struct kthread_work *work)
 	DP_INFO("dp lp mode enter\n");
 }
 
-void dp_display_lp_exit(struct dp_display *display)
+int dp_display_lp_exit(struct dp_display *display)
 {
-	struct dp_power *power = display->power;
-	struct dp_ctrl *ctrl = display->ctrl;
-	struct dp_panel_video_info *video_info = &display->panel->video_info;
-	struct dp_link_phy_status *phy_status = &ctrl->link->phy_status;
+	struct dp_power *power;
+	struct dp_ctrl *ctrl;
+	struct dp_panel_video_info *video_info;
+	struct dp_link_phy_status *phy_status;
 	int ret = 0;
+
+	if (!display) {
+		DP_ERROR("display is NULL\n");
+		return -EINVAL;
+	}
+
+	power = display->power;
+	ctrl = display->ctrl;
+	video_info = &display->panel->video_info;
+	phy_status = &ctrl->link->phy_status;
 
 	/* power isn`t in low power mode */
 	if (!power->is_lpm_enable)
-		return;
+		return 0;
 
 	drm_dp_dpcd_writeb(&display->aux->base, DP_SET_POWER, DP_SET_POWER_D0);
 
@@ -683,8 +754,15 @@ void dp_display_lp_exit(struct dp_display *display)
 		}
 	}
 
-	dp_display_video_stream_on(display);
+	ret = dp_display_video_stream_on(display);
+	if (ret) {
+		DP_ERROR("failed to enable dp video stream on lp exit, ret %d\n", ret);
+		power->funcs->lpm_enable(power);
+		return ret;
+	}
+
 	DP_INFO("dp lp mode exit\n");
+	return 0;
 }
 
 static int dp_display_work_init(struct dp_display *display)
@@ -751,7 +829,7 @@ int dp_display_init(struct platform_device *pdev, struct dp_display *display)
 		goto err_hpd;
 	}
 
-	ret = dp_power_init(display, &display->power);
+	ret = dp_power_init(display, &pdev->dev, &display->power);
 	if (ret) {
 		DP_ERROR("failed to init dp power\n");
 		goto err_power;

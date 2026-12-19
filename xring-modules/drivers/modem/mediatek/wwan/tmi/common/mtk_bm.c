@@ -519,8 +519,11 @@ int mtk_bm_exit(struct mtk_md_dev *mdev)
 	flush_workqueue(bm->pool_reload_workqueue_l);
 	destroy_workqueue(bm->pool_reload_workqueue_l);
 
-	if (unlikely(!list_empty(&bm->pool_list)))
+	if (unlikely(!list_empty(&bm->pool_list))) {
 		MTK_BUG(mdev);
+		mtk_bm_debugfs_remove(bm->dentry);
+		return -EBUSY;
+	}
 
 	mtk_bm_debugfs_remove(bm->dentry);
 

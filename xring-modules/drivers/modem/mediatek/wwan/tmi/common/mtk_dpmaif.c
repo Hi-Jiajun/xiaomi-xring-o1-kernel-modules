@@ -517,9 +517,10 @@ struct mtk_dpmaif_ctlb {
 
 	enum dpmaif_state dpmaif_state;
 	bool dpmaif_pm_ready;
+	bool dpmaif_rpm_suspended;
 	bool dpmaif_user_ready;
-	bool dpmaif_suspending;
 	bool trans_enabled;
+	atomic_t doorbell_pending;
 	/* lock for enable/disable routine */
 	struct mutex trans_ctl_lock;
 	const struct dpmaif_res_cfg *res_cfg;
@@ -2450,12 +2451,53 @@ static void mtk_dpmaif_doorbell_work(struct work_struct *work)
 	struct dpmaif_bat_ring *bat_ring;
 	struct mtk_dpmaif_ctlb *dcb;
 	unsigned int doorbell_cnt;
-	int i, ret;
+	int i, ret, rpm_ret;
 
 	dcb = container_of(work, struct mtk_dpmaif_ctlb, doorbell_work);
 	trace_mtk_tput_data_tx("tx p6");
 
-	pm_runtime_get_sync(DCB_TO_DEV(dcb));
+	if (!READ_ONCE(dcb->dpmaif_pm_ready)) {
+		atomic_set(&dcb->doorbell_pending, 1);
+		smp_mb();
+		if (READ_ONCE(dcb->dpmaif_pm_ready) && dcb->doorbell_wq)
+			queue_work(dcb->doorbell_wq, &dcb->doorbell_work);
+		else if (READ_ONCE(dcb->dpmaif_rpm_suspended))
+			pm_request_resume(DCB_TO_DEV(dcb));
+		return;
+	}
+
+	rpm_ret = pm_runtime_get_if_active(DCB_TO_DEV(dcb));
+	if (rpm_ret == 0) {
+		int req_ret;
+
+		atomic_set(&dcb->doorbell_pending, 1);
+		smp_mb();
+		/*
+		 * Never block in synchronous runtime-PM get here: rpm_suspend()
+		 * runs mtk_dpmaif_suspend() -> cancel_work_sync() on this
+		 * work item while in RPM_SUSPENDING, which would ABBA deadlock.
+		 */
+		if (READ_ONCE(dcb->dpmaif_pm_ready) ||
+		    READ_ONCE(dcb->dpmaif_rpm_suspended)) {
+			req_ret = pm_request_resume(DCB_TO_DEV(dcb));
+			if ((req_ret == -EINPROGRESS || req_ret == 1 ||
+			     req_ret == 0) &&
+			    READ_ONCE(dcb->dpmaif_pm_ready) && dcb->doorbell_wq)
+				mtk_dpmaif_book_doorbell_work(dcb,
+							      req_ret == 0 ? 10 : 1);
+		}
+		return;
+	}
+	if (!READ_ONCE(dcb->dpmaif_pm_ready)) {
+		atomic_set(&dcb->doorbell_pending, 1);
+		smp_mb();
+		if (READ_ONCE(dcb->dpmaif_pm_ready) && dcb->doorbell_wq)
+			queue_work(dcb->doorbell_wq, &dcb->doorbell_work);
+		if (rpm_ret > 0)
+			goto put_sync;
+		return;
+	}
+	atomic_set(&dcb->doorbell_pending, 0);
 	mtk_pm_ds_lock(DCB_TO_MDEV(dcb), MTK_USER_DPMAIF);
 
 	ret = mtk_pm_ds_wait_complete(DCB_TO_MDEV(dcb), MTK_USER_DPMAIF);
@@ -2560,7 +2602,10 @@ static void mtk_dpmaif_doorbell_work(struct work_struct *work)
 
 out:
 	mtk_pm_ds_unlock(DCB_TO_MDEV(dcb), MTK_USER_DPMAIF, false);
-	pm_runtime_put_sync(DCB_TO_DEV(dcb));
+put_sync:
+	/* Use async put so the worker cannot synchronously self-suspend and deadlock. */
+	if (rpm_ret > 0)
+		pm_runtime_put(DCB_TO_DEV(dcb));
 }
 #endif
 
@@ -2571,12 +2616,34 @@ static void mtk_dpmaif_tx_doorbell(struct work_struct *work)
 	struct mtk_dpmaif_ctlb *dcb;
 	unsigned int to_submit_cnt;
 	struct dpmaif_txq *txq;
-	int ret;
+	int ret, rpm_ret;
 
 	txq = container_of(dwork, struct dpmaif_txq, doorbell_work);
 	dcb = txq->dcb;
 
-	pm_runtime_get_sync(DCB_TO_DEV(dcb));
+	if (!READ_ONCE(dcb->dpmaif_pm_ready)) {
+		atomic_set(&dcb->doorbell_pending, 1);
+		smp_mb();
+		if (READ_ONCE(dcb->dpmaif_rpm_suspended))
+			pm_request_resume(DCB_TO_DEV(dcb));
+		return;
+	}
+
+	rpm_ret = pm_runtime_get_if_active(DCB_TO_DEV(dcb));
+	if (rpm_ret == 0) {
+		atomic_set(&dcb->doorbell_pending, 1);
+		smp_mb();
+		if (READ_ONCE(dcb->dpmaif_pm_ready) ||
+		    READ_ONCE(dcb->dpmaif_rpm_suspended))
+			pm_request_resume(DCB_TO_DEV(dcb));
+		return;
+	}
+	if (!READ_ONCE(dcb->dpmaif_pm_ready)) {
+		atomic_set(&dcb->doorbell_pending, 1);
+		if (rpm_ret > 0)
+			pm_runtime_put(DCB_TO_DEV(dcb));
+		return;
+	}
 	mtk_pm_ds_lock(DCB_TO_MDEV(dcb), MTK_USER_DPMAIF);
 
 	ret = mtk_pm_ds_wait_complete(DCB_TO_MDEV(dcb), MTK_USER_DPMAIF);
@@ -2607,7 +2674,8 @@ static void mtk_dpmaif_tx_doorbell(struct work_struct *work)
 
 out:
 	mtk_pm_ds_unlock(DCB_TO_MDEV(dcb), MTK_USER_DPMAIF, false);
-	pm_runtime_put_sync(DCB_TO_DEV(dcb));
+	if (rpm_ret > 0)
+		pm_runtime_put(DCB_TO_DEV(dcb));
 
 	trace_mtk_tput_data_tx("tx p6");
 }
@@ -2899,8 +2967,7 @@ static int mtk_dpmaif_sw_wait_txq_stop(struct mtk_dpmaif_ctlb *dcb, struct dpmai
 
 #ifndef CONFIG_REG_ACCESS_OPTIMIZE
 	/* Wait tx doorbell work done. */
-	if (!dcb->dpmaif_suspending)
-		flush_delayed_work(&txq->doorbell_work);
+	flush_delayed_work(&txq->doorbell_work);
 #endif
 
 	MTK_INFO(DCB_TO_MDEV(dcb),
@@ -2922,9 +2989,13 @@ static void mtk_dpmaif_sw_wait_tx_stop(struct mtk_dpmaif_ctlb *dcb)
 		mtk_dpmaif_sw_wait_txq_stop(dcb, &dcb->txqs[i]);
 
 #ifdef CONFIG_REG_ACCESS_OPTIMIZE
-	/* Wait send doorbell work done. */
-	if (!dcb->dpmaif_suspending)
-		flush_work(&dcb->doorbell_work);
+	/* Wait/cancel send doorbell work safely without blocking on a frozen wq. */
+	if (dcb->doorbell_wq) {
+		if (hrtimer_cancel(&dcb->doorbell_timer))
+			atomic_set(&dcb->doorbell_pending, 1);
+		if (cancel_work_sync(&dcb->doorbell_work))
+			atomic_set(&dcb->doorbell_pending, 1);
+	}
 #endif
 }
 
@@ -3023,7 +3094,7 @@ static int mtk_dpmaif_tx_res_init(struct mtk_dpmaif_ctlb *dcb)
 
 #ifndef CONFIG_REG_ACCESS_OPTIMIZE
 	dcb->tx_doorbell_wq = alloc_workqueue("dpmaif_tx_doorbell_wq_%s",
-					      WQ_FREEZABLE | WQ_UNBOUND |
+					      WQ_UNBOUND |
 					      WQ_MEM_RECLAIM | WQ_HIGHPRI,
 					      txq_cnt, DCB_TO_DEV_STR(dcb));
 	if (!dcb->tx_doorbell_wq) {
@@ -3091,7 +3162,7 @@ static int mtk_dpmaif_doorbell_task_init(struct mtk_dpmaif_ctlb *dcb)
 {
 	dcb->doorbell_wq =
 		alloc_workqueue("dpmaif_doorbell_wq_%s",
-				WQ_HIGHPRI | WQ_FREEZABLE | WQ_UNBOUND | WQ_MEM_RECLAIM,
+				WQ_HIGHPRI | WQ_UNBOUND | WQ_MEM_RECLAIM,
 				 1, DCB_TO_DEV_STR(dcb));
 
 	if (!dcb->doorbell_wq) {
@@ -3109,10 +3180,14 @@ static int mtk_dpmaif_doorbell_task_init(struct mtk_dpmaif_ctlb *dcb)
 
 static void mtk_dpmaif_doorbell_task_exit(struct mtk_dpmaif_ctlb *dcb)
 {
+	WRITE_ONCE(dcb->dpmaif_rpm_suspended, false);
+	WRITE_ONCE(dcb->dpmaif_pm_ready, false);
+	smp_mb();
 	hrtimer_cancel(&dcb->doorbell_timer);
 
 	if (dcb->doorbell_wq) {
 		flush_workqueue(dcb->doorbell_wq);
+		hrtimer_cancel(&dcb->doorbell_timer);
 		destroy_workqueue(dcb->doorbell_wq);
 		dcb->doorbell_wq = NULL;
 	}
@@ -3751,6 +3826,10 @@ static int mtk_dpmaif_tx_srvs_init(struct mtk_dpmaif_ctlb *dcb)
 			MTK_WARN(DCB_TO_MDEV(dcb),
 				 "Invalid vq_cnt of tx_srv%u\n", tx_srv->id);
 			MTK_BUG(DCB_TO_MDEV(dcb));
+			devm_kfree(DCB_TO_DEV(dcb), dcb->tx_srvs);
+			dcb->tx_srvs = NULL;
+			ret = -EINVAL;
+			goto free_tx_srvs;
 		}
 	}
 
@@ -3824,9 +3903,6 @@ static void mtk_dpmaif_trans_disable(struct mtk_dpmaif_ctlb *dcb)
 {
 	bool io_err = false;
 
-	/* Wait tx doorbell and tx done work complete */
-	mtk_dpmaif_sw_wait_tx_stop(dcb);
-
 	/* Stop dpmaif hw tx and rx. */
 	if (!mtk_hw_mmio_check(DCB_TO_MDEV(dcb))) {
 		if (mtk_dpmaif_drv_stop_queue(dcb->drv_info, DPMAIF_TX) < 0) {
@@ -3843,8 +3919,11 @@ static void mtk_dpmaif_trans_disable(struct mtk_dpmaif_ctlb *dcb)
 			mtk_dpmaif_common_err_handle(dcb, true);
 	}
 
-	/* Disable all dpmaif L1 interrupt. */
+	/* Disable all dpmaif L1 interrupt before draining tx/doorbell work. */
 	mtk_dpmaif_disable_irq(dcb);
+
+	/* Wait tx doorbell and tx done work complete */
+	mtk_dpmaif_sw_wait_tx_stop(dcb);
 
 	/* Stop and wait rx handle done  */
 	mtk_dpmaif_sw_stop_rx(dcb);
@@ -4785,7 +4864,9 @@ static void mtk_dpmaif_sw_reset(struct mtk_dpmaif_ctlb *dcb)
 	mtk_dpmaif_bat_res_reset(&dcb->bat_info);
 	mtk_dpmaif_tx_vqs_reset(dcb);
 	memset(&dcb->traffic_stats, 0x00, sizeof(struct dpmaif_traffic_stats));
-	dcb->dpmaif_pm_ready = true;
+	WRITE_ONCE(dcb->dpmaif_rpm_suspended, false);
+	WRITE_ONCE(dcb->dpmaif_pm_ready, true);
+	atomic_set(&dcb->doorbell_pending, 0);
 	dcb->dpmaif_user_ready = false;
 	dcb->trans_enabled = false;
 	dcb->dump_flag = 0;
@@ -4901,9 +4982,21 @@ static int mtk_dpmaif_suspend(struct mtk_md_dev *mdev, void *param, bool is_runt
 	struct dpmaif_rxq *rxq;
 	int i;
 
-	dcb->dpmaif_pm_ready = false;
-	dcb->dpmaif_suspending = true;
-	mtk_dpmaif_trans_ctl(dcb, false);
+	WRITE_ONCE(dcb->dpmaif_rpm_suspended, is_runtime);
+	WRITE_ONCE(dcb->dpmaif_pm_ready, false);
+	smp_mb();
+#ifdef CONFIG_REG_ACCESS_OPTIMIZE
+	if (dcb->doorbell_wq) {
+		if (hrtimer_cancel(&dcb->doorbell_timer))
+			atomic_set(&dcb->doorbell_pending, 1);
+		if (cancel_work_sync(&dcb->doorbell_work))
+			atomic_set(&dcb->doorbell_pending, 1);
+		if (hrtimer_cancel(&dcb->doorbell_timer))
+			atomic_set(&dcb->doorbell_pending, 1);
+	}
+#endif
+	if (is_runtime && atomic_read(&dcb->doorbell_pending))
+		pm_request_resume(DCB_TO_DEV(dcb));
 	for (i = 0; i < dcb->res_cfg->rxq_cnt; i++) {
 		rxq = &dcb->rxqs[i];
 		MTK_INFO(DCB_TO_MDEV(dcb), "== dump rxq%d=0x%llx ==\n", i, (u64)rxq);
@@ -4920,7 +5013,6 @@ static int mtk_dpmaif_suspend(struct mtk_md_dev *mdev, void *param, bool is_runt
 			 mtk_dpmaif_drv_get_ring_idx(dcb->drv_info, DPMAIF_BAT_WIDX, 0),
 			 mtk_dpmaif_drv_get_ring_idx(dcb->drv_info, DPMAIF_BAT_RIDX, 0));
 
-	dcb->dpmaif_suspending = false;
 	MTK_INFO(DCB_TO_MDEV(dcb), "dpmaif suspend done");
 
 	return 0;
@@ -4938,7 +5030,9 @@ static int mtk_dpmaif_resume(struct mtk_md_dev *mdev, void *param, bool is_runti
 	 * Since host driver will run re-init flow, we will get back to normal.
 	 */
 	if (!dev_is_reset) {
-		dcb->dpmaif_pm_ready = true;
+		WRITE_ONCE(dcb->dpmaif_rpm_suspended, false);
+		WRITE_ONCE(dcb->dpmaif_pm_ready, true);
+		smp_mb();
 		for (i = 0; i < dcb->res_cfg->rxq_cnt; i++) {
 			rxq = &dcb->rxqs[i];
 			MTK_INFO(DCB_TO_MDEV(dcb), "== dump rxq%d=0x%llx ==\n", i, (u64)rxq);
@@ -4955,6 +5049,40 @@ static int mtk_dpmaif_resume(struct mtk_md_dev *mdev, void *param, bool is_runti
 				 mtk_dpmaif_drv_get_ring_idx(dcb->drv_info, DPMAIF_BAT_WIDX, 0),
 				 mtk_dpmaif_drv_get_ring_idx(dcb->drv_info, DPMAIF_BAT_RIDX, 0));
 		mtk_dpmaif_trans_ctl(dcb, true);
+
+		for (i = 0; i < dcb->res_cfg->rxq_cnt; i++) {
+			if (dcb->rxqs[i].pit_cnt_err_intr_set) {
+				dcb->rxqs[i].pit_cnt_err_intr_set = false;
+				mtk_dpmaif_drv_intr_complete(dcb->drv_info,
+							     DPMAIF_INTR_DL_PITCNT_LEN_ERR, i, 0);
+			}
+		}
+		if (dcb->bat_info.normal_bat_ring.bat_cnt_err_intr_set) {
+			dcb->bat_info.normal_bat_ring.bat_cnt_err_intr_set = false;
+			mtk_dpmaif_drv_intr_complete(dcb->drv_info,
+						     DPMAIF_INTR_DL_BATCNT_LEN_ERR, 0, 0);
+		}
+		if (dcb->bat_info.frag_bat_enabled &&
+		    dcb->bat_info.frag_bat_ring.bat_cnt_err_intr_set) {
+			dcb->bat_info.frag_bat_ring.bat_cnt_err_intr_set = false;
+			mtk_dpmaif_drv_intr_complete(dcb->drv_info,
+						     DPMAIF_INTR_DL_FRGCNT_LEN_ERR, 0, 0);
+		}
+#ifdef CONFIG_REG_ACCESS_OPTIMIZE
+		if (atomic_xchg(&dcb->doorbell_pending, 0) && dcb->doorbell_wq)
+			queue_work(dcb->doorbell_wq, &dcb->doorbell_work);
+#else
+		if (atomic_xchg(&dcb->doorbell_pending, 0) && dcb->tx_doorbell_wq) {
+			for (i = 0; i < dcb->res_cfg->txq_cnt; i++) {
+				if (atomic_read(&dcb->txqs[i].to_submit_cnt) > 0)
+					queue_delayed_work(dcb->tx_doorbell_wq,
+							   &dcb->txqs[i].doorbell_work, 0);
+			}
+		}
+#endif
+	} else {
+		WRITE_ONCE(dcb->dpmaif_rpm_suspended, false);
+		atomic_set(&dcb->doorbell_pending, 0);
 	}
 
 	MTK_INFO(DCB_TO_MDEV(dcb),
@@ -4968,6 +5096,9 @@ static int mtk_dpmaif_suspend_late(struct mtk_md_dev *mdev, void *param, bool is
 	struct mtk_dpmaif_ctlb *dcb = param;
 	struct dpmaif_rxq *rxq;
 	int i;
+
+	mtk_dpmaif_trans_ctl(dcb, false);
+	MTK_INFO(DCB_TO_MDEV(dcb), "dpmaif suspend late done.\n");
 
 	for (i = 0; i < dcb->res_cfg->rxq_cnt; i++) {
 		rxq = &dcb->rxqs[i];
@@ -5228,7 +5359,9 @@ static int mtk_dpmaif_sw_init(struct mtk_data_blk *data_blk)
 	data_blk->dcb = dcb;
 	dcb->data_blk = data_blk;
 	dcb->dpmaif_state = DPMAIF_STATE_PWROFF;
-	dcb->dpmaif_pm_ready = true;
+	WRITE_ONCE(dcb->dpmaif_rpm_suspended, false);
+	WRITE_ONCE(dcb->dpmaif_pm_ready, true);
+	atomic_set(&dcb->doorbell_pending, 0);
 	dcb->dpmaif_user_ready = false;
 	dcb->trans_enabled = false;
 	dcb->dump_flag = 0;

@@ -3,6 +3,8 @@ obj-$(CONFIG_XRING_SH_BOOT) := shub_boot.o
 
 ifdef TOP
 ccflags-y += -I$(TOP)/xring-modules/drivers/sensorhub/dfx
+ccflags-y += -I$(TOP)/xring-modules/drivers/sensorhub/firq
 else
 ccflags-y += -I$(abspath $(src)/../dfx)
+ccflags-y += -I$(abspath $(src)/../firq)
 endif

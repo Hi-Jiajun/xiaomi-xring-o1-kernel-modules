@@ -747,6 +747,461 @@ static inline void xring_k5_venc_dvfs_defaults(struct xring_k5_vpu_dvfs_cfg *cfg
 	cfg->bitrate_enabled = false;
 }
 
+/*
+ * Part 2b: VENC OS4.0.5.0 Dual-ABI (64B libvpuenc.so + 48B legacy/U-3a),
+ * prologue RREG/JMP synthesis, and DVFS pixel-rate selection helpers.
+ */
+#define XRING_K5_VENC_HW_ID_1_5_5           0x43421505U
+#define XRING_K5_VENC_PROLOGUE_RREG_OPCODE  0xb0010068U
+#define XRING_K5_VENC_WAIT_FREEZING_RET     0x100
+#define XRING_K5_VENC_WAIT_ERESTARTSYS      (-512)
+#define XRING_K5_VENC_UFBC_WREG_HEADER      0x08081c08U
+#define XRING_K5_VENC_OS4_FLAG_PRIORITY     (1U << 0)
+#define XRING_K5_VENC_OS4_FLAG_HAS_END_CMD  (1U << 1)
+
+#define XRING_K5_VENC_ABI_UNKNOWN           0U
+#define XRING_K5_VENC_ABI_LEGACY_48B        1U
+#define XRING_K5_VENC_ABI_OS4_64B           2U
+
+struct xring_k5_venc_clk_info {
+	u32 format;
+	u32 width;
+	u32 height;
+	u32 fps;
+	u8 boost;
+	u8 boost_pad[3];
+};
+
+struct xring_k5_venc_wfd_offsets {
+	u32 out_lsb;
+	u32 out_msb;
+	u32 tbl_lsb;
+	u32 tbl_msb;
+	u32 min_bytes;
+};
+
+struct xring_k5_venc_exchange_legacy {
+	u64 interrupt_ctrl;
+	u16 module_type;
+	u16 cmdbuf_size;
+	u16 priority;
+	u16 cmdbuf_id;
+	u16 core_id;
+	u16 core_mask;
+	u16 has_end_cmd;
+	u32 slice_num;
+	u32 slice_en;
+	u64 frequency;
+	u64 timestamp;
+};
+
+struct xring_k5_venc_exchange_os4 {
+	u64 interrupt_ctrl;
+	u16 module_type;
+	u16 cmdbuf_size;
+	u16 cmdbuf_id;
+	u16 core_id;
+	u16 core_mask;
+	u16 flags;
+	u32 slice_num;
+	u32 slice_en;
+	struct xring_k5_venc_clk_info clk_info;
+	u64 timestamp;
+	u64 reserved;
+};
+
+XRING_K5_STATIC_ASSERT(sizeof(struct xring_k5_venc_clk_info) == 20U,
+		       "xring_k5_venc_clk_info must be 20B");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_clk_info, boost) == 0x10U,
+		       "clk_info boost +0x10");
+XRING_K5_STATIC_ASSERT(sizeof(struct xring_k5_venc_exchange_legacy) == 48U,
+		       "xring_k5_venc_exchange_legacy must be 48B");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, priority) == 0x0cU,
+		       "legacy priority +0x0c");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, cmdbuf_id) == 0x0eU,
+		       "legacy cmdbuf_id +0x0e");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, core_id) == 0x10U,
+		       "legacy core_id +0x10");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, core_mask) == 0x12U,
+		       "legacy core_mask +0x12");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, has_end_cmd) == 0x14U,
+		       "legacy has_end_cmd +0x14");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, slice_num) == 0x18U,
+		       "legacy slice_num +0x18");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, frequency) == 0x20U,
+		       "legacy frequency +0x20");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_legacy, timestamp) == 0x28U,
+		       "legacy timestamp +0x28");
+
+XRING_K5_STATIC_ASSERT(sizeof(struct xring_k5_venc_exchange_os4) == 64U,
+		       "xring_k5_venc_exchange_os4 must be 64B");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, interrupt_ctrl) == 0x00U,
+		       "os4 interrupt_ctrl +0x00");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, module_type) == 0x08U,
+		       "os4 module_type +0x08");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, cmdbuf_size) == 0x0aU,
+		       "os4 cmdbuf_size +0x0a");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, cmdbuf_id) == 0x0cU,
+		       "os4 cmdbuf_id +0x0c");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, core_id) == 0x0eU,
+		       "os4 core_id +0x0e");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, core_mask) == 0x10U,
+		       "os4 core_mask +0x10");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, flags) == 0x12U,
+		       "os4 flags +0x12");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, slice_num) == 0x14U,
+		       "os4 slice_num +0x14");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, slice_en) == 0x18U,
+		       "os4 slice_en +0x18");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, clk_info) == 0x1cU,
+		       "os4 clk_info +0x1c");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, timestamp) == 0x30U,
+		       "os4 timestamp +0x30");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_venc_exchange_os4, reserved) == 0x38U,
+		       "os4 reserved +0x38");
+
+static inline u16 xring_k5_le16_read(const u8 *p)
+{
+	return (u16)((u16)p[0] | ((u16)p[1] << 8));
+}
+
+/*
+ * Unambiguously classify RESERVE_CMDBUF payload from its 48-byte common prefix
+ * before reading bytes [48..63]:
+ *   - OS4 libvpuenc.so::EWLReserveCmdbuf unconditionally writes cmdbuf_id=0xFFFF
+ *     at +0x0c (where legacy/U-3a stores priority in {0, 1}).
+ *   - Even if an OS4 caller passes cmdbuf_id=0 at +0x0c, OS4 sets core_mask!=0
+ *     at +0x10 and flags in [0..3] at +0x12, whereas legacy/U-3a keeps core_id=0
+ *     at +0x10 during RESERVE_CMDBUF.
+ */
+static inline u8 xring_k5_venc_detect_exchange_abi(const u8 raw48[48])
+{
+	u16 field_0c;
+	u16 field_10;
+	u16 field_12;
+
+	if (!raw48)
+		return XRING_K5_VENC_ABI_UNKNOWN;
+
+	field_0c = xring_k5_le16_read(raw48 + 0x0cU);
+	field_10 = xring_k5_le16_read(raw48 + 0x10U);
+	field_12 = xring_k5_le16_read(raw48 + 0x12U);
+
+	if (field_0c >= 2U)
+		return XRING_K5_VENC_ABI_OS4_64B;
+	if (field_10 != 0U && field_12 <= 3U)
+		return XRING_K5_VENC_ABI_OS4_64B;
+	return XRING_K5_VENC_ABI_LEGACY_48B;
+}
+
+static inline u16 xring_k5_venc_os4_reserve_prologue_words(u32 hw_version_id)
+{
+	return (hw_version_id < XRING_K5_VENC_HW_ID_1_5_5) ? 8U : 4U;
+}
+
+static inline u16 xring_k5_venc_prologue_rreg_offset(u32 hw_version_id,
+						     bool has_jmp_cmd)
+{
+	return (hw_version_id < XRING_K5_VENC_HW_ID_1_5_5 && has_jmp_cmd) ?
+	       16U : 0U;
+}
+
+static inline u16 xring_k5_venc_link_next_len(u32 hw_version_id,
+					      u32 cmdbuf_size_bytes,
+					      bool has_jmp_cmd)
+{
+	if (hw_version_id < XRING_K5_VENC_HW_ID_1_5_5 && has_jmp_cmd)
+		return 2U;
+	return (u16)(((u64)cmdbuf_size_bytes + 7ULL) >> 3);
+}
+
+static inline int xring_k5_venc_wait_freezing_ret(u8 abi_mode)
+{
+	/*
+	 * OS4 libvpuenc.so::EWLWaitCmdbuf explicitly checks rc == 0x100 to
+	 * retry across task freezer events. Legacy/U-3a treats any rc >= 0 as
+	 * job completion, so it MUST receive -ERESTARTSYS for kernel restart.
+	 */
+	if (abi_mode == XRING_K5_VENC_ABI_OS4_64B)
+		return XRING_K5_VENC_WAIT_FREEZING_RET;
+	return XRING_K5_VENC_WAIT_ERESTARTSYS;
+}
+
+static inline int xring_k5_venc_wfd_cmdbuf_offsets(u32 word12,
+						   struct xring_k5_venc_wfd_offsets *out)
+{
+	if (!out)
+		return -EINVAL;
+	if (word12 == XRING_K5_VENC_UFBC_WREG_HEADER) {
+		out->out_lsb = 30U;
+		out->out_msb = 81U;
+		out->tbl_lsb = 32U;
+		out->tbl_msb = 80U;
+		out->min_bytes = 82U * 4U;
+	} else {
+		out->out_lsb = 20U;
+		out->out_msb = 71U;
+		out->tbl_lsb = 22U;
+		out->tbl_msb = 70U;
+		out->min_bytes = 72U * 4U;
+	}
+	return 0;
+}
+
+static inline int xring_k5_venc_select_dvfs_rate(const struct xring_k5_vpu_dvfs_cfg *cfg,
+						 u32 width,
+						 u32 height,
+						 u32 fps,
+						 u8 boost,
+						 bool low_temp,
+						 u32 *out_rate_hz)
+{
+	u64 wh;
+	u64 pps;
+	u32 selected;
+
+	if (!cfg || !out_rate_hz)
+		return -EINVAL;
+	if (cfg->clk_rate[0] == 0U || cfg->clk_rate[1] < cfg->clk_rate[0] ||
+	    cfg->clk_rate[2] < cfg->clk_rate[1])
+		return -EINVAL;
+
+	if (boost != 0U) {
+		selected = cfg->clk_rate[2];
+	} else if (width == 0U || height == 0U || fps == 0U) {
+		selected = cfg->clk_rate[0];
+	} else {
+		wh = (u64)width * (u64)height;
+		if (wh > ((~0ULL) / (u64)fps))
+			pps = ~0ULL;
+		else
+			pps = wh * (u64)fps;
+
+		if (pps <= (u64)cfg->pixel_level[0])
+			selected = cfg->clk_rate[0];
+		else if (pps <= (u64)cfg->pixel_level[1])
+			selected = cfg->clk_rate[1];
+		else
+			selected = cfg->clk_rate[2];
+	}
+
+	if (low_temp && cfg->low_temp_rate > 0U && selected > cfg->low_temp_rate)
+		selected = cfg->low_temp_rate;
+
+	*out_rate_hz = selected;
+	return 0;
+}
+
+/*
+ * Part 2c: VDEC OS4.0.5.0 Dual-ABI (56B libvpudec.so + 40B legacy/U-3a),
+ * prologue RREG/JMP synthesis, and DVFS rate selection helpers.
+ */
+#define XRING_K5_VDEC_HW_ID_1_5_5           0x43421505U
+#define XRING_K5_VDEC_PROLOGUE_RREG_OPCODE  0xb0010068U
+#define XRING_K5_VDEC_OS4_FLAG_PRIORITY     (1U << 0)
+#define XRING_K5_VDEC_OS4_FLAG_HAS_END_CMD  (1U << 1)
+
+#define XRING_K5_VDEC_ABI_UNKNOWN           0U
+#define XRING_K5_VDEC_ABI_LEGACY_40B        1U
+#define XRING_K5_VDEC_ABI_OS4_56B           2U
+
+struct xring_k5_vdec_clk_info {
+	u8 boost;
+	u8 secure;
+	u8 pad[2];
+	u32 format;
+	u32 width;
+	u32 height;
+	u32 fps;
+	u32 bitrate;
+};
+
+struct xring_k5_vdec_exchange_legacy {
+	u64 interrupt_ctrl;
+	u16 module_type;
+	u16 cmdbuf_size;
+	u16 priority;
+	u16 cmdbuf_id;
+	u16 core_id;
+	u16 core_mask;
+	u16 has_end_cmd;
+	u16 pad0;
+	u64 owner;
+	u64 frequency;
+};
+
+struct xring_k5_vdec_exchange_os4 {
+	u64 owner;
+	u64 interrupt_ctrl;
+	u16 module_type;
+	u16 cmdbuf_size;
+	u16 cmdbuf_id;
+	u16 core_id;
+	u16 core_mask;
+	u16 flags;
+	struct xring_k5_vdec_clk_info clk_info;
+	u8 pad[4];
+};
+
+XRING_K5_STATIC_ASSERT(sizeof(struct xring_k5_vdec_clk_info) == 24U,
+		       "xring_k5_vdec_clk_info must be 24B");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, boost) == 0x00U,
+		       "vdec clk_info boost +0x00");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, secure) == 0x01U,
+		       "vdec clk_info secure +0x01");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, format) == 0x04U,
+		       "vdec clk_info format +0x04");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, width) == 0x08U,
+		       "vdec clk_info width +0x08");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, height) == 0x0cU,
+		       "vdec clk_info height +0x0c");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, fps) == 0x10U,
+		       "vdec clk_info fps +0x10");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_clk_info, bitrate) == 0x14U,
+		       "vdec clk_info bitrate +0x14");
+
+XRING_K5_STATIC_ASSERT(sizeof(struct xring_k5_vdec_exchange_legacy) == 40U,
+		       "xring_k5_vdec_exchange_legacy must be 40B");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, module_type) == 0x08U,
+		       "vdec legacy module_type +0x08");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, cmdbuf_size) == 0x0aU,
+		       "vdec legacy cmdbuf_size +0x0a");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, cmdbuf_id) == 0x0eU,
+		       "vdec legacy cmdbuf_id +0x0e");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, core_id) == 0x10U,
+		       "vdec legacy core_id +0x10");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, core_mask) == 0x12U,
+		       "vdec legacy core_mask +0x12");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, owner) == 0x18U,
+		       "vdec legacy owner +0x18");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_legacy, frequency) == 0x20U,
+		       "vdec legacy frequency +0x20");
+
+XRING_K5_STATIC_ASSERT(sizeof(struct xring_k5_vdec_exchange_os4) == 56U,
+		       "xring_k5_vdec_exchange_os4 must be 56B");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, owner) == 0x00U,
+		       "vdec os4 owner +0x00");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, interrupt_ctrl) == 0x08U,
+		       "vdec os4 interrupt_ctrl +0x08");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, module_type) == 0x10U,
+		       "vdec os4 module_type +0x10");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, cmdbuf_size) == 0x12U,
+		       "vdec os4 cmdbuf_size +0x12");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, cmdbuf_id) == 0x14U,
+		       "vdec os4 cmdbuf_id +0x14");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, core_id) == 0x16U,
+		       "vdec os4 core_id +0x16");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, core_mask) == 0x18U,
+		       "vdec os4 core_mask +0x18");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, flags) == 0x1aU,
+		       "vdec os4 flags +0x1a");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, clk_info) == 0x1cU,
+		       "vdec os4 clk_info +0x1c");
+XRING_K5_STATIC_ASSERT(offsetof(struct xring_k5_vdec_exchange_os4, pad) == 0x34U,
+		       "vdec os4 pad +0x34");
+
+/*
+ * Classify VDEC RESERVE_CMDBUF payload strictly from its 40-byte common prefix
+ * before reading bytes [40..55]:
+ *   - OS4 libvpudec.so::DWLReserveCmdBuf writes module_type=2 (VCD) at +0x10,
+ *     cmdbuf_size=0x2000 at +0x12, core_id=0 at +0x16, and flags in [0..3] at +0x1a.
+ *   - Legacy / U-3a 40B callers keep core_id=0 at +0x10 and core_mask (typically
+ *     0x0001) at +0x12 during RESERVE_CMDBUF, and store a 64-bit owner pointer
+ *     across [+0x18..+0x1f].
+ */
+static inline u8 xring_k5_vdec_detect_exchange_abi(const u8 raw40[40])
+{
+	u16 field_10;
+	u16 field_12;
+	u16 field_16;
+	u16 field_1a;
+
+	if (!raw40)
+		return XRING_K5_VDEC_ABI_UNKNOWN;
+
+	field_10 = xring_k5_le16_read(raw40 + 0x10U);
+	field_12 = xring_k5_le16_read(raw40 + 0x12U);
+	field_16 = xring_k5_le16_read(raw40 + 0x16U);
+	field_1a = xring_k5_le16_read(raw40 + 0x1aU);
+
+	if ((field_16 == 0U || field_16 == 0xffffU) && field_1a <= 3U) {
+		if (field_10 == 2U && field_12 >= 0x20U && field_12 <= 0x2000U)
+			return XRING_K5_VDEC_ABI_OS4_56B;
+		if (field_10 > 0U && field_10 < 5U &&
+		    field_12 >= 0x100U && field_12 <= 0x2000U)
+			return XRING_K5_VDEC_ABI_OS4_56B;
+	}
+	return XRING_K5_VDEC_ABI_LEGACY_40B;
+}
+
+static inline u16 xring_k5_vdec_os4_reserve_prologue_words(u32 hw_version_id)
+{
+	return (hw_version_id < XRING_K5_VDEC_HW_ID_1_5_5) ? 8U : 4U;
+}
+
+static inline u16 xring_k5_vdec_prologue_rreg_offset(u32 hw_version_id,
+						     bool has_jmp_cmd)
+{
+	return (hw_version_id < XRING_K5_VDEC_HW_ID_1_5_5 && has_jmp_cmd) ?
+	       16U : 0U;
+}
+
+static inline u16 xring_k5_vdec_link_next_len(u32 hw_version_id,
+					      u32 cmdbuf_size_bytes,
+					      bool has_jmp_cmd)
+{
+	if (hw_version_id < XRING_K5_VDEC_HW_ID_1_5_5 && has_jmp_cmd)
+		return 2U;
+	return (u16)(((u64)cmdbuf_size_bytes + 7ULL) >> 3);
+}
+
+static inline int xring_k5_vdec_select_dvfs_rate(const struct xring_k5_vpu_dvfs_cfg *cfg,
+						 const struct xring_k5_vdec_clk_info *info,
+						 bool low_temp,
+						 u32 *out_rate_hz)
+{
+	u64 wh;
+	u64 pps;
+	u32 selected;
+
+	if (!cfg || !info || !out_rate_hz)
+		return -EINVAL;
+	if (cfg->clk_rate[0] == 0U || cfg->clk_rate[1] < cfg->clk_rate[0] ||
+	    cfg->clk_rate[2] < cfg->clk_rate[1])
+		return -EINVAL;
+
+	if (info->boost != 0U) {
+		selected = cfg->clk_rate[2];
+		if (low_temp && cfg->low_temp_rate > 0U && selected > cfg->low_temp_rate)
+			selected = cfg->low_temp_rate;
+		*out_rate_hz = selected;
+		return 0;
+	}
+	if (info->width == 0U || info->height == 0U || info->fps == 0U) {
+		if (info->bitrate == 0U) {
+			selected = cfg->clk_rate[0];
+			if (low_temp && cfg->low_temp_rate > 0U &&
+			    selected > cfg->low_temp_rate)
+				selected = cfg->low_temp_rate;
+			*out_rate_hz = selected;
+			return 0;
+		}
+		return xring_k5_vpu_dvfs_select_rate(cfg, 0ULL, info->bitrate,
+						     info->format, info->secure != 0U,
+						     low_temp, out_rate_hz);
+	}
+
+	wh = (u64)info->width * (u64)info->height;
+	if (wh > ((~0ULL) / (u64)info->fps))
+		pps = ~0ULL;
+	else
+		pps = wh * (u64)info->fps;
+
+	return xring_k5_vpu_dvfs_select_rate(cfg, pps, info->bitrate,
+					     info->format, info->secure != 0U,
+					     low_temp, out_rate_hz);
+}
+
 /* =========================================================================
  * Part 3: Audio ASoC / ADSP (/dev/xring_audio_cal, SHM, Mailbox, IPC Wire)
  * ========================================================================= */

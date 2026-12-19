@@ -39,7 +39,7 @@
 #include "../acore/fk-acore-api.h"
 #include "fk-incall.h"
 
-#define DRV_NAME "fk-incall"
+#define DRV_NAME "xr-incall"
 
 #define PLAYBACK_MIN_NUM_PERIODS    2
 #define PLAYBACK_MAX_NUM_PERIODS    8
@@ -427,7 +427,7 @@ static const struct of_device_id fk_incall_dt_match[] = {
 MODULE_DEVICE_TABLE(of, fk_incall_dt_match);
 static struct platform_driver fk_incall_driver = {
 	.driver = {
-		.name = "fk-incall-dsp",
+		.name = "xr-incall-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_incall_dt_match,
 		.suppress_bind_attrs = true,

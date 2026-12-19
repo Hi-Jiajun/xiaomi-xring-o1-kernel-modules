@@ -25,6 +25,35 @@
 
 #include "../common/fk-audif-dev.h"
 
+/* Ultra-fast AUDIF hardware operations exported by xring_audio_hw_soc.ko */
+extern int xr_audif_open(struct acore_stream *ac_strm);
+extern int xr_audif_close(struct acore_stream *ac_strm);
+extern void xr_audif_start(struct acore_stream *ac_strm);
+extern void xr_audif_stop(struct acore_stream *ac_strm);
+extern int xr_audif_ap_dma_alloc(struct acore_stream *ac_strm);
+extern int xr_audif_ar_dma_alloc(struct acore_stream *ac_strm);
+extern int xr_audif_ap_buf_put(struct acore_stream *ac_strm, struct buf_blk p_buf);
+extern int xr_audif_ar_buf_put(struct acore_stream *ac_strm, struct buf_blk p_buf);
+
+#ifndef XRING_AUDIO_ASOC_HOST_TEST
+static_assert(offsetof(struct acore_stream, sess_id) == 0x10);
+static_assert(offsetof(struct acore_stream, adsp_sc_t) == 0x1c);
+static_assert(offsetof(struct acore_stream, cap_lock) == 0x28);
+static_assert(offsetof(struct acore_stream, play_lock) == 0x50);
+static_assert(offsetof(struct acore_stream, cb) == 0x78);
+static_assert(offsetof(struct acore_stream, priv) == 0x80);
+static_assert(offsetof(struct acore_stream, fmt) == 0x8c);
+static_assert(offsetof(struct acore_stream, state) == 0x104);
+static_assert(offsetof(struct acore_stream, strm_dir) == 0x108);
+static_assert(offsetof(struct acore_stream, put_block_no) == 0x10c);
+static_assert(offsetof(struct acore_stream, rel_block_no) == 0x110);
+static_assert(offsetof(struct acore_stream, total_len) == 0x118);
+static_assert(offsetof(struct acore_stream, smem.periods_size) == 0x138);
+static_assert(offsetof(struct acore_stream, smem.periods_num) == 0x13c);
+static_assert(offsetof(struct acore_stream, strm_data_list) == 0x198);
+static_assert(offsetof(struct acore_stream, cur_buf) == 0x1a8);
+#endif
+
 #define AUDIF_FIFO_EMPTY_VALUE			(0)
 #define AUDIF_FIFO_FULL_WATERMARK		(384)
 #define AUDIF_FIFO_FULL_VALUE			(512)
@@ -192,43 +221,24 @@ void fk_acore_data_type_fill(struct acore_stream *ac_strm, struct data_type *typ
  ************************************************************************/
 void fk_acore_process_startup(struct acore_stream *ac_strm)
 {
-	struct data_type type = {0};
-	int ap_fifo_watermark = 0;
+	int ret = 0;
+
+	if (!ac_strm)
+		return;
 
 	ac_strm->audif_clk_status = audif_clk_status_read();
 	if (ac_strm->audif_clk_status)
 		return;
 
 	AUD_LOG_INFO(AUD_CORE, "put process start cond ");
-	if (ac_strm->strm_dir == STRM_DIR_PLAYBACK) {
-		/* fill data info and register to audif driver */
-		fk_acore_data_type_fill(ac_strm, (struct data_type *)&type);
-		audif_ap_fifo_write_register(fk_acore_playback_data_trigger, ac_strm,
-			(struct data_type *)&type);
+	if (ac_strm->strm_dir == STRM_DIR_PLAYBACK)
+		ret = xr_audif_ap_dma_alloc(ac_strm);
+	else
+		ret = xr_audif_ar_dma_alloc(ac_strm);
 
-		/* set AP fifo empty watermark */
-		ap_fifo_watermark = AUDIF_FIFO_FULL_WATERMARK;
-		audif_fifo_empty_watermark_ap_set(ap_fifo_watermark);
-		/* flush ap fifo */
-		audif_fifo_clr_ap_enable();
-
-	} else {
-		/* fill data info and register to audif driver */
-		fk_acore_data_type_fill(ac_strm, (struct data_type *)&type);
-		audif_ar_fifo_read_register(fk_acore_capture_data_trigger, ac_strm,
-			(struct data_type *)&type);
-
-		/* set AR fifo full watermark */
-		if ((ac_strm->smem.periods_size > AUDIF_FIFO_EMPTY_VALUE) &&
-			(ac_strm->smem.periods_size < AUDIF_FIFO_FULL_VALUE)) {
-			audif_fifo_empty_watermark_ap_set(ac_strm->smem.periods_size);
-		} else {
-			audif_fifo_empty_watermark_ap_set(AUDIF_FIFO_FULL_WATERMARK);
-		}
-
-		/* enable ar fifo */
-		audif_ad_fifo_enable_ar(true);
-	}
+	if (ret < 0)
+		AUD_LOG_ERR(AUD_CORE, "xr_audif dma alloc failed: dir=%d ret=%d",
+			    ac_strm->strm_dir, ret);
 }
 
 /************************************************************************
@@ -241,22 +251,16 @@ void fk_acore_process_startup(struct acore_stream *ac_strm)
 void fk_acore_process_start(struct acore_stream *ac_strm)
 {
 #ifndef SIMULATE_DEBUG
+	if (!ac_strm)
+		return;
+
 	ac_strm->audif_clk_status = audif_clk_status_read();
 	if (ac_strm->audif_clk_status)
 		return;
 
 	AUD_LOG_INFO(AUD_CORE, "put process start cond ");
-	if (ac_strm->strm_dir == STRM_DIR_PLAYBACK) {
-		/* unmask ap interrupt */
-		//audif_aempty_ap_mask_enable(true);
-		ac_strm->work_on = true;
-		audif_ap_schedule_work();
-	} else {
-		/* unmask ar interrupt */
-		//audif_afull_ar_mask_enable(true);
-		ac_strm->work_on = true;
-		audif_ar_schedule_work();
-	}
+	ac_strm->work_on = true;
+	xr_audif_start(ac_strm);
 #endif
 }
 
@@ -269,33 +273,17 @@ void fk_acore_process_start(struct acore_stream *ac_strm)
  ************************************************************************/
 void fk_acore_process_stop(struct acore_stream *ac_strm)
 {
+	if (!ac_strm)
+		return;
+
 	ac_strm->audif_clk_status = audif_clk_status_read();
 	if (ac_strm->audif_clk_status)
 		return;
 
 	AUD_LOG_INFO(AUD_CORE, "put process stop cond ");
 #ifndef SIMULATE_DEBUG
-	if (ac_strm->strm_dir == STRM_DIR_PLAYBACK) {
-		ac_strm->work_on = false;
-		/* disable audio if ap fifo interrupt */
-		audif_aempty_ap_mask_enable(false);
-
-		/* flush ap fifo */
-		audif_fifo_clr_ap_enable();
-		audif_ap_fifo_write_unregister();
-
-		fk_acore_playback_data_flush(ac_strm);
-	} else {
-		ac_strm->work_on = false;
-		/* disable ar fifo interrupt and stop data thread */
-		audif_afull_ar_mask_enable(false);
-
-		/* disable ar fifo */
-		audif_ad_fifo_enable_ar(false);
-		audif_ar_fifo_read_unregister();
-
-		fk_acore_capture_data_flush(ac_strm);
-	}
+	ac_strm->work_on = false;
+	xr_audif_stop(ac_strm);
 #endif
 }
 
@@ -337,49 +325,15 @@ static void fk_acore_playback_done(struct acore_stream *ac_strm, struct buf_blk 
  ************************************************************************/
 int fk_acore_playback_buf_put(struct acore_stream *ac_strm, struct buf_blk p_buf)
 {
-	int ret = EOK;
-	struct data_list_node *data_node = NULL;
-	int blk_num = 0;
-	int blk_buf_bytes = 0;
-	int i = 0;
+	if (!ac_strm)
+		return -EINVAL;
 
 	if (ac_strm->strm_dir != STRM_DIR_PLAYBACK) {
 		AUD_LOG_ERR(AUD_CORE, "dir(%d) unexpect.", ac_strm->strm_dir);
 		return -EINVAL;
 	}
 
-	blk_buf_bytes = ac_strm->smem.periods_size *
-		fk_acore_get_bytes_per_sample(ac_strm);
-	blk_num = p_buf.size / blk_buf_bytes;
-
-	for (i = 0; i < blk_num; i++) {
-		data_node = kzalloc(sizeof(struct data_list_node), GFP_KERNEL);
-		if (!data_node) {
-			AUD_LOG_ERR(AUD_CORE, "alloc data node failure.");
-			return -ENOMEM;
-		}
-
-		/* fill data node info */
-		data_node->p_buf.vir_addr = p_buf.vir_addr + (i * blk_buf_bytes);
-		data_node->p_buf.phy_addr = p_buf.phy_addr + (i * blk_buf_bytes);
-		data_node->p_buf.size = blk_buf_bytes;
-		data_node->p_buf.result = 0;
-
-		/* add data node to tail of list */
-		list_add_tail(&data_node->data_list, &ac_strm->strm_data_list);
-
-		/* update put block number */
-		atomic_inc(&ac_strm->put_block_no);
-
-		if ((atomic_read(&ac_strm->put_block_no) % 50) == 1)
-			AUD_LOG_DBG(AUD_CORE, "blk_num(%d) size(%d) count(%d)",
-				blk_num, p_buf.size, atomic_read(&ac_strm->put_block_no));
-	}
-
-	if (ac_strm->state == ACORE_STATE_PREPARE)
-		fk_acore_playback_data_trigger(ac_strm);
-
-	return ret;
+	return xr_audif_ap_buf_put(ac_strm, p_buf);
 }
 
 /************************************************************************
@@ -526,11 +480,8 @@ static void fk_acore_capture_done(struct acore_stream *ac_strm, struct buf_blk p
  ************************************************************************/
 int fk_acore_capture_buf_put(struct acore_stream *ac_strm, struct buf_blk p_buf)
 {
-	int ret = EOK;
-	struct data_list_node *data_node = NULL;
-	int blk_num = 0;
-	int blk_buf_bytes = 0;
-	int i = 0;
+	if (!ac_strm)
+		return -EINVAL;
 
 	if (ac_strm->strm_dir != STRM_DIR_CAPTURE) {
 		AUD_LOG_ERR(AUD_CORE, "dir(%d) unexpect.",
@@ -538,33 +489,7 @@ int fk_acore_capture_buf_put(struct acore_stream *ac_strm, struct buf_blk p_buf)
 		return -EINVAL;
 	}
 
-	blk_buf_bytes = ac_strm->smem.periods_size *
-		fk_acore_get_bytes_per_sample(ac_strm);
-	blk_num = p_buf.size / blk_buf_bytes;
-	AUD_LOG_DBG_LIM(AUD_CORE, "blk_num(%d) size(%d) p_size(%d)",
-		blk_num, p_buf.size, ac_strm->smem.periods_size);
-
-	for (i = 0; i  < blk_num; i++) {
-		data_node = kzalloc(sizeof(struct data_list_node), GFP_KERNEL);
-		if (!data_node) {
-			AUD_LOG_ERR(AUD_CORE, "alloc data node failure.");
-			return -ENOMEM;
-		}
-
-		/* fill data node info */
-		data_node->p_buf.vir_addr = p_buf.vir_addr + (i * blk_buf_bytes);
-		data_node->p_buf.phy_addr = p_buf.phy_addr + (i * blk_buf_bytes);
-		data_node->p_buf.size = blk_buf_bytes;
-		data_node->p_buf.result = 0;
-
-		/* add data node to tail of list */
-		list_add_tail(&data_node->data_list, &ac_strm->strm_data_list);
-
-		/* update put block number */
-		atomic_inc(&ac_strm->put_block_no);
-	}
-
-	return ret;
+	return xr_audif_ar_buf_put(ac_strm, p_buf);
 }
 
 /************************************************************************
@@ -676,7 +601,8 @@ void fk_acore_capture_data_trigger(void *priv)
  ************************************************************************/
 int fk_acore_create_data_proc(struct acore_stream *ac_strm)
 {
-	int ret = EOK;
+	if (!ac_strm)
+		return -EINVAL;
 
 	AUD_LOG_INFO(AUD_CORE, "enter");
 
@@ -686,7 +612,7 @@ int fk_acore_create_data_proc(struct acore_stream *ac_strm)
 	ac_strm->cur_buf.vir_addr = NULL;
 	ac_strm->cur_buf.size = 0;
 
-	return ret;
+	return xr_audif_open(ac_strm);
 }
 
 /************************************************************************
@@ -700,10 +626,11 @@ int fk_acore_create_data_proc(struct acore_stream *ac_strm)
  ************************************************************************/
 int fk_acore_destroy_data_proc(struct acore_stream *ac_strm)
 {
-	int ret = EOK;
+	if (!ac_strm)
+		return -EINVAL;
 
 	AUD_LOG_INFO(AUD_CORE, "enter");
 
-	return ret;
+	return xr_audif_close(ac_strm);
 }
 

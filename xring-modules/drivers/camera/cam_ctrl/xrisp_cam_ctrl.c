@@ -180,6 +180,7 @@ static int xrisp_wait_isp_service_online(uint32_t msecs)
 static int xrisp_isp_power_up(struct xrisp_power_up *powerup_set)
 {
 	int ret = 0;
+	uint32_t log_info = EDR_RAMLOG | EDR_LOGCAT | EDR_KERNEL_KMSG | EDR_OFFLINELOG;
 	KTIME_DEBUG_DEFINE_START();
 
 	if (powerup_set->scene >= XRISP_BOOT_SCENE_MAX) {
@@ -191,8 +192,10 @@ static int xrisp_isp_power_up(struct xrisp_power_up *powerup_set)
 	reinit_completion(&g_cam_ctrl.isp_service_online);
 	xrisp_store_pipergltr_set(powerup_set->domain, MAX_XISP_DOMAIN_NUM);
 	ret = xrisp_rproc_async_boot(powerup_set->scene);
-	if (ret)
+	if (ret) {
+		edr_drv_submit_api(EDR_MCU, EDR_FW_BOOT_ERROR, log_info, 1, 0);
 		return ret;
+	}
 
 	ret = xrisp_rpmsg_wait_complete(ISP_RPSMG_WAIT_TIME_MS);
 	if (ret)
@@ -208,6 +211,8 @@ static int xrisp_isp_power_up(struct xrisp_power_up *powerup_set)
 	return 0;
 
 isp_powerdown:
+	edr_drv_submit_api(EDR_MCU, EDR_FW_BOOT_ERROR, log_info, 1, 0);
+	edr_dump_log_complete();
 	if (xrisp_rproc_is_running())
 		xrisp_rproc_shutdown();
 	return ret;
@@ -352,10 +357,9 @@ int xrisp_cam_cmd_ioctl(void *arg)
 		ret = xrisp_isp_power_up(&isp_powerup_set);
 		mutex_unlock(&g_cam_ctrl.ctrl_lock);
 
-		if (ret) {
-			edr_drv_submit_api(EDR_MCU, EDR_FW_BOOT_ERROR, log_info, 1, 0);
+		if (ret)
 			XRISP_PR_ERROR("CAMERA_IOC_CMD_ISP_POWER_UP failed");
-		} else
+		else
 			XRISP_PR_INFO("CAMERA_IOC_CMD_ISP_POWER_UP success");
 	} break;
 
@@ -789,6 +793,7 @@ int xrisp_ipc_cpc_handler(void *data, unsigned int len)
 
 	case DRV_ISP_SERVICE_ONLINE: {
 		complete(&g_cam_ctrl.isp_service_online);
+		XRISP_PR_KEY("isp service online done");
 	} break;
 
 	case DRV_ISP_PARKLENS_COMPLETE: {

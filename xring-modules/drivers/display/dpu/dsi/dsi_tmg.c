@@ -150,7 +150,8 @@ error:
 
 inline void dsi_tmg_destroy(struct dsi_tmg *tmg)
 {
-	kfree(tmg);
+	if (!IS_ERR_OR_NULL(tmg))
+		kfree(tmg);
 }
 
 int dsi_tmg_enable(struct dsi_tmg *tmg)

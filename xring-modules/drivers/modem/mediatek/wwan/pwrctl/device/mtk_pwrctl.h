@@ -41,6 +41,8 @@ enum pwrctl_flags {
 	PWRCTL_FLAG_MAXNUM = PWRCTL_PMIC_FAULTB
 };
 
+struct gpio_desc;
+
 /* struct pwrctl_gpio - The GPIO description.
  * @pmic_en: The pin connects to PMIC_EN, for power on/off device.
  * @mode_ctrl: The pin connects to PMIC_RST, for warm reset or soft off.
@@ -49,12 +51,12 @@ enum pwrctl_flags {
  * @faultb: The pin is used to monitor FAULTB.
  */
 struct pwrctl_gpio {
-	int pmic_en;
-	int mode_ctrl;
-	int reboot;
-	int modem_dump;
-	int faultb;
-	int pcie_wake;
+	struct gpio_desc *pmic_en;
+	struct gpio_desc *mode_ctrl;
+	struct gpio_desc *reboot;
+	struct gpio_desc *modem_dump;
+	struct gpio_desc *faultb;
+	struct gpio_desc *pcie_wake;
 };
 
 struct pwrctl_irq {
@@ -72,6 +74,8 @@ struct pwrctl_dev_mngr {
 	struct work_struct eint_work;
 	struct work_struct faultb_work;
 	struct work_struct pcie_wake_work;
+	struct work_struct mdee_work;
+	atomic_t mdee_pending;
 	struct mutex notify_lock;
 };
 
@@ -90,9 +94,13 @@ int mtk_pwrctl_set_suspend_skip(bool flag);
 
 /* Function for warm reset device with sysrst of PMIC_RST*/
 int mtk_pwrctl_fldr(void);
+int mtk_pwrctl_fldr_remove_rescan(void);
 
 /* Function for code reset device device */
 int mtk_pwrctl_pldr(void);
+
+/* Function to trigger modem exception dump */
+int mtk_pwrctl_trigger_MDEE(void);
 
 /* for debug */
 int mtk_pwrctl_remove_dev(void);

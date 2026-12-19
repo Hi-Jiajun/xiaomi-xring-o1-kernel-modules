@@ -660,6 +660,7 @@ static void dp_encoder_enable(struct drm_encoder *encoder)
 	struct dpu_crtc *crtc;
 	struct dp_panel_video_info *video_info;
 	struct dp_panel_dsc_info *dsc_info;
+	int ret;
 
 	DP_DEBUG("dp encoder enable\n");
 
@@ -692,14 +693,23 @@ static void dp_encoder_enable(struct drm_encoder *encoder)
 		if (!dp_display_check_tmg_timing(&video_info->timing, dsc_info->dsc_en))
 			DP_ERROR("timing is unsupported for timing engine hardware module\n");
 
-		dp_display_video_stream_on(display);
+		ret = dp_display_video_stream_on(display);
+		if (ret) {
+			DP_ERROR("failed to enable dp video stream, ret %d\n", ret);
+			dp_display_clear_video_info(display);
+			return;
+		}
 
 		/* consume the flag provided by hpd */
 		display->hpd->first_on = false;
 	}
 
 	kthread_cancel_delayed_work_sync(&display->lp_delayed_work.base);
-	dp_display_lp_exit(display);
+	ret = dp_display_lp_exit(display);
+	if (ret) {
+		DP_ERROR("failed to exit dp lp mode, ret %d\n", ret);
+		return;
+	}
 
 	dp_display_video_stream_self_test(display);
 

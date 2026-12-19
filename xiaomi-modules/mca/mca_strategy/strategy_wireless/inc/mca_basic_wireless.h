@@ -20,6 +20,7 @@
 #ifndef __MCA_BASIC_WIRELESS_H__
 #define __MCA_BASIC_WIRELESS_H__
 
+#include <linux/mutex.h>
 #include <linux/wait.h>
 #include <mca/strategy/strategy_wireless_class.h>
 
@@ -334,6 +335,10 @@ struct strategy_basic_wireless_proc_data {
 	u8 renegociation_cnt;
 	u8 start_wls_loop_cnt;
 	u8 set_tx_voltage_cnt;
+	u8 auth_sync_cnt;
+	bool auth_finish_pending;
+	bool compat_num_valid;
+	int compat_num;
 	bool qc_enable;
 	bool high_soc_fcc_set;
 	bool start_vout_check_flag;
@@ -382,6 +387,9 @@ struct strategy_wireless_dev {
 	struct list_head header;
 	wait_queue_head_t wait_que;
 	spinlock_t list_lock;
+	struct mutex auth_lock;
+	int published_max_power;
+	int published_qc_type;
 
 	//voter
 	struct mca_votable *input_limit_voter;	//ICL

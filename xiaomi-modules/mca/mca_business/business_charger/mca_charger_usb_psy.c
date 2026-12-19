@@ -52,8 +52,10 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		union power_supply_propval *val)
 {
 	int rc = 0;
-	int bus_vol, bus_curr = 0;
+	int bus_vol = 0, bus_curr = 0;
 	struct usb_psy_info *info = power_supply_get_drvdata(psy);
+
+	val->intval = 0;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
@@ -67,19 +69,34 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		val->intval = info->online;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		(void)platform_class_buckchg_ops_get_usb_sns_volt(MAIN_BUCK_CHARGER, &bus_vol);
-		val->intval = bus_vol;
+		if (platform_class_buckchg_ops_get_usb_sns_volt(MAIN_BUCK_CHARGER, &bus_vol) == 0 &&
+		    bus_vol > 0) {
+			/* ADC_VAC returns mV; expose Linux power_supply ABI uV consistently. */
+			val->intval = (bus_vol <= 30000) ? (bus_vol * 1000) : bus_vol;
+		}
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		(void)platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &bus_vol);
-		val->intval = bus_vol;
+		if (platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &bus_vol) == 0)
+			val->intval = bus_vol;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		(void)platform_class_buckchg_ops_get_bus_curr(MAIN_BUCK_CHARGER, &bus_curr);
-		val->intval = bus_curr;
+		if (platform_class_buckchg_ops_get_bus_curr(MAIN_BUCK_CHARGER, &bus_curr) == 0)
+			val->intval = bus_curr;
 		break;
-	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CURRENT_MAX: {
+		int online = 0;
+		int icl = 0;
+
+		(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+			STRATEGY_STATUS_TYPE_ONLINE, &online);
+		if (online > 0 &&
+		    platform_class_buckchg_ops_get_input_curr_lmt(MAIN_BUCK_CHARGER, &icl) == 0 &&
+		    icl > 0) {
+			/* Expose Linux power_supply ABI uA consistently (buckchg ops returns mA). */
+			val->intval = (icl <= 20000) ? (icl * 1000) : icl;
+		}
 		break;
+	}
 	case POWER_SUPPLY_PROP_TYPE:
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:

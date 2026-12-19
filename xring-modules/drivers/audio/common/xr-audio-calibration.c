@@ -247,7 +247,7 @@ static struct platform_driver xr_audio_ipc_platform_driver = {
 	.probe  = xr_audio_ipc_drv_probe,
 	.remove = xr_audio_ipc_drv_remove,
 	.driver = {
-		.name           = "xr-audio-ipc-drv",
+		.name           = "xr-audio-ipc",
 		.of_match_table = xr_audio_ipc_of_match,
 	},
 };
@@ -288,7 +288,7 @@ static struct platform_driver xr_audio_mbx_platform_driver = {
 	.probe  = xr_audio_mbx_drv_probe,
 	.remove = xr_audio_mbx_drv_remove,
 	.driver = {
-		.name           = "xr-audio-mbx-drv",
+		.name           = "xr-audio-mbx",
 		.of_match_table = xr_audio_mbx_of_match,
 	},
 };

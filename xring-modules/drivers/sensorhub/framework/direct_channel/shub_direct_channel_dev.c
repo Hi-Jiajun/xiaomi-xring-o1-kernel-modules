@@ -116,7 +116,7 @@ static int direct_channel_mmap(struct file *filp, struct vm_area_struct *vma)
 
 	if (filp->private_data)
 		return -EEXIST;
-	if (size == 0)
+	if (size == 0 || size > SHUB_NS_DDR_SDC_MEM_SIZE || !PAGE_ALIGNED(size))
 		return -EINVAL;
 
 	node = kzalloc(sizeof(struct shm_node), GFP_KERNEL);

@@ -74,8 +74,10 @@
 #define MODID_ISP_CIS_CAM_PROBE_ERROR            0x81fffd37
 #define MODID_ISP_EEPROM_CAM_PROBE_ERROR         0x81fffd38
 
-extern wait_queue_head_t wq;
+extern struct edr_node *edr_data;
 extern struct edr_event new_event;
+
+bool xrisp_edr_attach_logpath(u32 modid, const char *log_dir);
 
 static struct mdr_exception_info_s g_isp_exception[56] = {
 	[0] = {

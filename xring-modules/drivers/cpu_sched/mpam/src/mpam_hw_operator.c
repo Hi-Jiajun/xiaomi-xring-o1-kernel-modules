@@ -381,6 +381,36 @@ int mpam_set_partid_cpor_config(struct mpam_msc *msc, u16 partid, u32 val)
 	return 0;
 }
 
+int mpam_get_partid_cpor_config(struct mpam_msc *msc, u16 partid, u32 *reg)
+{
+	unsigned long flags;
+	u32 orig_sel;
+	u32 sel;
+	u32 val = 0U;
+
+	if (IS_ERR_OR_NULL(msc) || !reg)
+		return -ENODEV;
+	if (!mpam_partid_check(partid))
+		return -EINVAL;
+	if (!mpam_has_feature(mpam_feat_cpor_part, &msc->prop))
+		return -EOPNOTSUPP;
+
+	cpuidle_pause_and_lock();
+	spin_lock_irqsave(&msc->part_sel_lock, flags);
+	if (!msc->config_lock) {
+		orig_sel = __mpam_read_reg(msc, MPAMCFG_PART_SEL);
+		sel = orig_sel;
+		FIELD_SET(sel, MPAMCFG_PART_SEL_PARTID_SEL, partid);
+		__mpam_write_reg(msc, MPAMCFG_PART_SEL, sel);
+		val = __mpam_read_reg(msc, MPAMCFG_CPBM);
+		__mpam_write_reg(msc, MPAMCFG_PART_SEL, orig_sel);
+	}
+	spin_unlock_irqrestore(&msc->part_sel_lock, flags);
+	cpuidle_resume_and_unlock();
+	*reg = val;
+	return 0;
+}
+
 int mpam_set_partid_mbw_config(struct mpam_msc *msc, u16 partid, u32 val)
 {
 	unsigned long flags;
@@ -406,6 +436,36 @@ int mpam_set_partid_mbw_config(struct mpam_msc *msc, u16 partid, u32 val)
 	}
 	spin_unlock_irqrestore(&msc->part_sel_lock, flags);
 	cpuidle_resume_and_unlock();
+	return 0;
+}
+
+int mpam_get_partid_mbw_config(struct mpam_msc *msc, u16 partid, u32 *reg)
+{
+	unsigned long flags;
+	u32 orig_sel;
+	u32 sel;
+	u32 val = 0U;
+
+	if (IS_ERR_OR_NULL(msc) || !reg)
+		return -ENODEV;
+	if (!mpam_partid_check(partid))
+		return -EINVAL;
+	if (!mpam_has_feature(mpam_feat_mbw_prop, &msc->prop))
+		return -EOPNOTSUPP;
+
+	cpuidle_pause_and_lock();
+	spin_lock_irqsave(&msc->part_sel_lock, flags);
+	if (!msc->config_lock) {
+		orig_sel = __mpam_read_reg(msc, MPAMCFG_PART_SEL);
+		sel = orig_sel;
+		FIELD_SET(sel, MPAMCFG_PART_SEL_PARTID_SEL, partid);
+		__mpam_write_reg(msc, MPAMCFG_PART_SEL, sel);
+		val = __mpam_read_reg(msc, MPAMCFG_MBW_PROP);
+		__mpam_write_reg(msc, MPAMCFG_PART_SEL, orig_sel);
+	}
+	spin_unlock_irqrestore(&msc->part_sel_lock, flags);
+	cpuidle_resume_and_unlock();
+	*reg = val;
 	return 0;
 }
 

@@ -25,6 +25,7 @@
 #include <linux/errno.h>
 #include <linux/ioctl.h>
 #include <linux/ktime.h>
+#include <linux/delay.h>
 #include <linux/sched/clock.h>
 
 #include "xrisp_common.h"
@@ -39,20 +40,21 @@
 #define DEVICE_MINOR 0
 #define DEVICE_COUNT 1
 
-#define MDR_BUFFER_SIZE XRISP_RPROC_DFXMEM_SIZE
-
-DECLARE_WAIT_QUEUE_HEAD(wq);
+#define MDR_BUFFER_SIZE     XRISP_RPROC_DFXMEM_SIZE
+#define EDR_EVENT_QUEUE_MAX 256U
 
 DECLARE_WAIT_QUEUE_HEAD(sync_wq);
 static atomic_t sync_done = ATOMIC_INIT(0);
 
-static struct edr_node *edr_data;
+struct edr_node *edr_data;
 static dev_t edr_dev;
 static struct cdev edr_cdev;
 static struct class *edr_class;
 static struct device *edr_device;
 
 static bool g_edr_event_inited;
+static unsigned int edr_queue_len;
+static unsigned long edr_drop_cnt;
 
 static uint64_t edr_stamp;
 struct tm edr_time;
@@ -71,71 +73,149 @@ static int edr_release(struct inode *inode, struct file *filp)
 
 static ssize_t edr_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
+	struct edr_event *node = NULL;
+	struct edr_event out_ev;
 	ssize_t ret = 0;
 
-	while (edr_data->head == NULL) {
+	if (!edr_data)
+		return -ENODEV;
+	if (count < sizeof(struct edr_event))
+		return -EINVAL;
+
+	mutex_lock(&edr_data->lock);
+	while (list_empty(&edr_data->head)) {
+		mutex_unlock(&edr_data->lock);
 		if (filp->f_flags & O_NONBLOCK)
 			return -EAGAIN;
-		if (wait_event_interruptible(wq, edr_data->head != NULL))
+		if (wait_event_interruptible(edr_data->wq, !list_empty(&edr_data->head)))
 			return -ERESTARTSYS;
+		mutex_lock(&edr_data->lock);
 	}
 
-	if (copy_to_user(buf, edr_data->head, sizeof(struct edr_event)))
-		ret = -EFAULT;
-	else
-		ret = sizeof(struct edr_event);
+	node = list_first_entry(&edr_data->head, struct edr_event, list);
+	memset(&out_ev, 0, sizeof(out_ev));
+	memcpy(&out_ev, node, sizeof(out_ev));
+	memset(&out_ev.list, 0, sizeof(out_ev.list));
 
-	edr_data->head = NULL;
+	if (copy_to_user(buf, &out_ev, sizeof(out_ev))) {
+		ret = -EFAULT;
+	} else {
+		list_del(&node->list);
+		if (edr_queue_len > 0)
+			edr_queue_len--;
+		kfree(node);
+		ret = sizeof(struct edr_event);
+	}
+	mutex_unlock(&edr_data->lock);
 
 	return ret;
 }
 
 struct edr_event new_event = { 0 };
 
+static void edr_enqueue_locked(struct edr_node *data, struct edr_event *node)
+{
+	while (edr_queue_len >= EDR_EVENT_QUEUE_MAX && !list_empty(&data->head)) {
+		struct edr_event *oldest = list_first_entry(&data->head, struct edr_event, list);
+
+		list_del(&oldest->list);
+		kfree(oldest);
+		edr_queue_len--;
+		edr_drop_cnt++;
+		if (edr_drop_cnt == 1 || (edr_drop_cnt & 63UL) == 0)
+			edr_warn("edr event queue full (%u), dropped oldest (total=%lu)",
+				 EDR_EVENT_QUEUE_MAX, edr_drop_cnt);
+	}
+	list_add_tail(&node->list, &data->head);
+	edr_queue_len++;
+}
+
+bool xrisp_edr_attach_logpath(u32 modid, const char *log_dir)
+{
+	struct edr_node *data = READ_ONCE(edr_data);
+	struct edr_event *node;
+	bool attached = false;
+
+	if (!data || !log_dir)
+		return false;
+
+	mutex_lock(&data->lock);
+	strscpy(new_event.logpath, log_dir, sizeof(new_event.logpath));
+	list_for_each_entry(node, &data->head, list) {
+		if (!node->reset || node->logpath[0] != '\0')
+			continue;
+		if ((uint32_t)xrisp_exception_to_mdr(node->type, node->sub_type) == modid) {
+			strscpy(node->logpath, log_dir, sizeof(node->logpath));
+			attached = true;
+			break;
+		}
+	}
+	mutex_unlock(&data->lock);
+
+	return attached;
+}
+
 static void submit_api(struct edr_event *event)
 {
+	struct edr_node *data = READ_ONCE(edr_data);
+	struct edr_event *node;
+	uint16_t ev_type;
+	uint16_t ev_sub_type;
+	uint8_t ev_reset;
+
 	if (event == NULL) {
 		edr_err("event is null");
 		return;
 	}
-	new_event.type = event->type;
-	new_event.sub_type = event->sub_type;
-	new_event.log_info = event->log_info;
-	new_event.timestamp = event->timestamp;
-	new_event.reset = event->reset;
-	new_event.frame_id = event->frame_id;
+	if (!data)
+		return;
 
-	memset(new_event.logpath, '\0', sizeof(new_event.logpath));
+	node = kzalloc(sizeof(*node), GFP_ATOMIC);
+	if (!node)
+		return;
+
+	ev_type = event->type;
+	ev_sub_type = event->sub_type;
+	ev_reset = event->reset;
+
+	node->type = ev_type;
+	node->sub_type = ev_sub_type;
+	node->log_info = event->log_info;
+	node->timestamp = event->timestamp;
+	node->reset = ev_reset;
+	node->frame_id = event->frame_id;
+	memset(node->logpath, '\0', sizeof(node->logpath));
 
 #if EDR_DEBUG
 	edr_debug("edr submit: ");
-	edr_debug("type[%d]", new_event.type);
-	edr_debug("subtype[%d]", new_event.sub_type);
-	edr_debug("loginfo[%d]", new_event.log_info);
-	edr_debug("timestamp[%llu]", new_event.timestamp);
-	edr_debug("reset[%d]", new_event.reset);
-	edr_debug("frame_id[%llu]", new_event.frame_id);
-	edr_debug("logpath[%s][%lu]", new_event.logpath, sizeof(struct edr_event));
+	edr_debug("type[%d]", node->type);
+	edr_debug("subtype[%d]", node->sub_type);
+	edr_debug("loginfo[%d]", node->log_info);
+	edr_debug("timestamp[%llu]", node->timestamp);
+	edr_debug("reset[%d]", node->reset);
+	edr_debug("frame_id[%llu]", node->frame_id);
+	edr_debug("logpath[%s][%lu]", node->logpath, sizeof(struct edr_event));
 #endif
-	spin_lock(&edr_data->lock);
-	edr_data->head = &new_event;
-	spin_unlock(&edr_data->lock);
+	mutex_lock(&data->lock);
+	edr_enqueue_locked(data, node);
+	mutex_unlock(&data->lock);
 
 	if (mdr_submit_control) {
-		if (new_event.type == EDR_DVFS || new_event.type == EDR_FAULT_INJECT_ACK || new_event.type == EDR_POWER_ON || new_event.type == EDR_EXIT) {
-			wake_up_interruptible(&wq);
+		if (ev_type == EDR_DVFS || ev_type == EDR_FAULT_INJECT_ACK ||
+		    ev_type == EDR_POWER_ON || ev_type == EDR_EXIT || !ev_reset) {
+			wake_up_interruptible(&data->wq);
 			return;
 		}
 		//type/subtype translate to modid
 		uint32_t modid;
 
-		modid = xrisp_exception_to_mdr(new_event.type, new_event.sub_type);
+		modid = xrisp_exception_to_mdr(ev_type, ev_sub_type);
 		if (modid > MODID_ISP_EEPROM_CAM_PROBE_ERROR)
 			return;
 		//submit modid exception to mdr
 		mdr_system_error(modid, 0, 0);
 	} else {
-		wake_up_interruptible(&wq);
+		wake_up_interruptible(&data->wq);
 		return;
 	}
 }
@@ -158,39 +238,67 @@ void edr_drv_submit_api(uint16_t type, uint16_t subtype, uint32_t loginfo, uint8
 }
 EXPORT_SYMBOL_GPL(edr_drv_submit_api);
 
-static struct edr_event value = { 0 };
+int edr_dump_log_complete(void)
+{
+	int timeout = 2000;
+
+	while (timeout > 0 && atomic_read(&sync_done) != 1) {
+		usleep_range(1000, 1001);
+		timeout--;
+	}
+
+	if (atomic_read(&sync_done) == 0) {
+		edr_err("wait ramlog catch timeout");
+		return -ETIMEDOUT;
+	}
+
+	atomic_set(&sync_done, 0);
+	edr_info("wait ramlog catch complete");
+	return 0;
+}
 
 static void submit_api_sync(struct edr_event *event)
 {
+	struct edr_node *data = READ_ONCE(edr_data);
+	struct edr_event *node;
+
 	if (event == NULL) {
 		edr_err("event is null");
 		return;
 	}
-	value.type = event->type;
-	value.sub_type = event->sub_type;
-	value.log_info = event->log_info;
-	value.timestamp = event->timestamp;
-	value.reset = event->reset;
-	value.frame_id = event->frame_id;
+	if (!data)
+		return;
 
-	strscpy(value.logpath, event->logpath, sizeof(value.logpath) - 1);
-	value.logpath[sizeof(value.logpath) - 1] = '\0';
+	node = kzalloc(sizeof(*node), GFP_ATOMIC);
+	if (!node)
+		return;
 
-	edr_info("type[%d]", value.type);
-	edr_info("subtype[%d]", value.sub_type);
-	edr_info("loginfo[%d]", value.log_info);
-	edr_info("logpath[%s]", value.logpath);
+	node->type = event->type;
+	node->sub_type = event->sub_type;
+	node->log_info = event->log_info;
+	node->timestamp = event->timestamp;
+	node->reset = event->reset;
+	node->frame_id = event->frame_id;
 
-	spin_lock(&edr_data->lock);
-	edr_data->head = &value;
-	spin_unlock(&edr_data->lock);
+	strscpy(node->logpath, event->logpath, sizeof(node->logpath));
 
-	wake_up_interruptible(&wq);
+	edr_info("type[%d]", node->type);
+	edr_info("subtype[%d]", node->sub_type);
+	edr_info("loginfo[%d]", node->log_info);
+	edr_info("logpath[%s]", node->logpath);
+
+	mutex_lock(&data->lock);
+	edr_enqueue_locked(data, node);
+	mutex_unlock(&data->lock);
+
+	wake_up_interruptible(&data->wq);
 }
 int edr_drv_submit_api_sync(uint16_t type, uint16_t subtype, uint32_t loginfo, char *path)
 {
 	struct edr_event data = { 0 };
 	char sub_path[256] = { 0 };
+	size_t len;
+	char *last_slash;
 
 	edr_stamp = local_clock() / 1000;
 	data.type = type;
@@ -203,21 +311,18 @@ int edr_drv_submit_api_sync(uint16_t type, uint16_t subtype, uint32_t loginfo, c
 	if (path == NULL)
 		return -1;
 
-	strscpy(sub_path, path, sizeof(sub_path) - 1);
-	int len = strlen(path);
+	strscpy(sub_path, path, sizeof(sub_path));
+	len = strnlen(sub_path, sizeof(sub_path) - 1);
 
-	if (path[len - 1] == '/')
-		path[len - 1] = '\0';
+	if (len > 0 && sub_path[len - 1] == '/')
+		sub_path[len - 1] = '\0';
 
-	char *last_slash = strrchr(path, '/');
+	last_slash = strrchr(sub_path, '/');
 
-	if (last_slash != NULL) {
-		strscpy(data.logpath, last_slash + 1, sizeof(data.logpath) - 1);
-		data.logpath[sizeof(data.logpath) - 1] = '\0';
-	} else {
-		strscpy(data.logpath, path, sizeof(data.logpath) - 1);
-		data.logpath[sizeof(data.logpath) - 1] = '\0';
-	}
+	if (last_slash != NULL)
+		strscpy(data.logpath, last_slash + 1, sizeof(data.logpath));
+	else
+		strscpy(data.logpath, sub_path, sizeof(data.logpath));
 
 	submit_api_sync(&data);
 	// wait_event_interruptible_timeout wait for ack
@@ -243,11 +348,14 @@ static ssize_t edr_write(struct file *filp, const char __user *buf, size_t count
 	int ret;
 	char message[20];
 
+	if (count == 0 || count > sizeof(message))
+		return -EINVAL;
+
 	if (copy_from_user(message, buf, count))
 		return -EFAULT;
 
 	edr_info("edr write");
-	event = kmalloc(sizeof(struct edr_event), GFP_KERNEL);
+	event = kzalloc(sizeof(struct edr_event), GFP_KERNEL);
 	if (event == NULL)
 		return -ENOMEM;
 
@@ -285,13 +393,15 @@ static unsigned int edr_poll(struct file *filp, poll_table *wait)
 {
 	unsigned int mask = 0;
 
-	//edr_info("edr poll");
-	poll_wait(filp, &wq, wait);
+	if (!edr_data)
+		return 0;
 
-	spin_lock(&edr_data->lock);
-	if (edr_data->head != NULL)
+	poll_wait(filp, &edr_data->wq, wait);
+
+	mutex_lock(&edr_data->lock);
+	if (!list_empty(&edr_data->head))
 		mask |= POLLIN | POLLRDNORM;
-	spin_unlock(&edr_data->lock);
+	mutex_unlock(&edr_data->lock);
 
 	return mask;
 }
@@ -415,6 +525,7 @@ static const struct file_operations edr_fops = {
 
 int xring_edr_event_init(void)
 {
+	struct edr_node *data;
 	int ret;
 
 	edr_info("event init");
@@ -423,25 +534,25 @@ int xring_edr_event_init(void)
 		return 0;
 	}
 
-	edr_data = kmalloc(sizeof(struct edr_node), GFP_KERNEL);
+	edr_data = kzalloc(sizeof(struct edr_node), GFP_KERNEL);
 	if (edr_data == NULL)
 		return -ENOMEM;
 
-	edr_data->head = NULL;
-	spin_lock_init(&edr_data->lock);
+	INIT_LIST_HEAD(&edr_data->head);
+	mutex_init(&edr_data->lock);
+	init_waitqueue_head(&edr_data->wq);
+	edr_queue_len = 0;
+	edr_drop_cnt = 0;
 	ret = alloc_chrdev_region(&edr_dev, DEVICE_MINOR, DEVICE_COUNT, DEVICE_NAME);
-	if (ret < 0) {
-		kfree(edr_data);
-		return ret;
-	}
+	if (ret < 0)
+		goto err_free_data;
 	cdev_init(&edr_cdev, &edr_fops);
 	edr_cdev.owner = THIS_MODULE;
 
 	ret = cdev_add(&edr_cdev, edr_dev, DEVICE_COUNT);
 	if (ret < 0) {
 		unregister_chrdev_region(edr_dev, DEVICE_COUNT);
-		kfree(edr_data);
-		return ret;
+		goto err_free_data;
 	}
 
 	// creaste device class
@@ -450,8 +561,8 @@ int xring_edr_event_init(void)
 		edr_err("failed to create device class");
 		cdev_del(&edr_cdev);
 		unregister_chrdev_region(edr_dev, DEVICE_COUNT);
-		kfree(edr_data);
-		return PTR_ERR(edr_class);
+		ret = PTR_ERR(edr_class);
+		goto err_free_data;
 	}
 
 	// create device node
@@ -461,8 +572,8 @@ int xring_edr_event_init(void)
 		class_destroy(edr_class);
 		cdev_del(&edr_cdev);
 		unregister_chrdev_region(edr_dev, DEVICE_COUNT);
-		kfree(edr_data);
-		return PTR_ERR(edr_device);
+		ret = PTR_ERR(edr_device);
+		goto err_free_data;
 	}
 	// edr ipc rcv register
 	edr_ipc_rcv();
@@ -478,17 +589,37 @@ int xring_edr_event_init(void)
 	}
 
 	return 0;
+
+err_free_data:
+	data = edr_data;
+	WRITE_ONCE(edr_data, NULL);
+	kfree(data);
+	return ret;
 }
 void xring_edr_event_exit(void)
 {
-	edr_info("event exit");
+	struct edr_event *node, *tmp;
+
 	edr_ipc_exit();
 	device_destroy(edr_class, edr_dev);
 	class_destroy(edr_class);
 	cdev_del(&edr_cdev);
 	unregister_chrdev_region(edr_dev, DEVICE_COUNT);
 	xrisp_mdr_exception_unregister();
-	kfree(edr_data);
+	if (edr_data) {
+		struct edr_node *data = edr_data;
+
+		WRITE_ONCE(edr_data, NULL);
+		mutex_lock(&data->lock);
+		list_for_each_entry_safe(node, tmp, &data->head, list) {
+			list_del(&node->list);
+			kfree(node);
+		}
+		edr_queue_len = 0;
+		mutex_unlock(&data->lock);
+		kfree(data);
+	}
+	edr_info("event exit");
 }
 
 MODULE_AUTHOR("fang jun<fangjun3@xiaomi.com>");

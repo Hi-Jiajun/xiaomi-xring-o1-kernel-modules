@@ -1202,7 +1202,7 @@ int mtk_port_close(dev_t devt)
 
 	mtk_port_common_close(port);
 
-	wake_up_interruptible_all(&port->trb_wq);
+	wake_up_all(&port->trb_wq);
 
 	/* This kref_put is for port open */
 	mtk_port_put_locked(port);

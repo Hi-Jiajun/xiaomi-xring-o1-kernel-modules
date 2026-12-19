@@ -26,10 +26,30 @@
  */
 int dpu_cont_display_init(struct drm_device *drm_dev);
 
+#define DPU_CONT_DISPLAY_RESET_PANEL_GPIO	BIT(0)
+#define DPU_CONT_DISPLAY_RESET_DSI_HW		BIT(1)
+#define DPU_CONT_DISPLAY_RESET_TMG_HW		BIT(2)
+#define DPU_CONT_DISPLAY_RESET_ALL \
+	(DPU_CONT_DISPLAY_RESET_PANEL_GPIO | \
+	 DPU_CONT_DISPLAY_RESET_DSI_HW | \
+	 DPU_CONT_DISPLAY_RESET_TMG_HW)
+
 /**
  * is_cont_display_enabled - enable continuous display flag
  */
 bool is_cont_display_enabled(void);
+
+/**
+ * dpu_cont_display_invalidate - degrade continuous display to cold power-on
+ * @reason: diagnostic reason string describing why UEFI continuous display is no longer intact
+ */
+void dpu_cont_display_invalidate(const char *reason);
+
+/**
+ * dpu_cont_display_consume_hw_reset - consume one-shot cold-start hardware reset flag
+ * @reset_bit: one of DPU_CONT_DISPLAY_RESET_*
+ */
+bool dpu_cont_display_consume_hw_reset(u32 reset_bit);
 
 /**
  * dpu_cont_display_res_release - release continuous display resource

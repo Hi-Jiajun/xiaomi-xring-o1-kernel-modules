@@ -2,12 +2,12 @@
 
 # xiaomi-xring-o1-kernel-modules
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-2563eb)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track — UniOHOS Docs Portal](https://uniohos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
 > **Zero Proprietary Binaries**: Pure-source Linux kernel driver modules, zero-KMI-drift patches, and offline verification gates with zero `.ko`/`.bin`/`.img`/`.ta` payloads.
 
-OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patches, and 4-layer offline verification infrastructure for the Xiaomi XRING O1 SoC platform (`dijun` / `violin`, ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`, Linux `6.18.32-4k` and upstream evolution).
+OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patches, and 4-layer offline verification infrastructure for the Xiaomi XRING O1 SoC platform (`dijun` / `violin`, ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`, Linux `6.18.32-4k` baseline and `6.18.67-4k` LTS evolution).
 
 ---
 
@@ -24,7 +24,7 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 | `sibling-recovered/` | 15 verified MiCode sibling-branch GPL-2.0 modules plus `violin-v-oss` `x_sys_pm.c` with full SHA-256 provenance (`MANIFEST.json`; vendor UFS firmware hex arrays excluded). |
 | `kernel-patches/` | Zero-KMI-drift Linux `6.18.32-4k` patches (`6.18.32/` BBML2/BBML3 silicon-errata-safe allowlist, `rodata=noalias`, container KABI stack; `mt6639-r2/` coex/netns/unload patches). |
 | `scripts/` | Symlink repair, sibling provenance fetcher, hygiene/DCO gate, isolated `6.18.32-4k` kbuild bootstrap, domain builder, Linux 7.x K7 readiness auditor, and L1-L3 gate runner. |
-| `tests/` | L1 host 4-mode unit tests (`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`) + native Linux KUnit suite (`tests/kunit/xring_o1_kunit_suite.c`) and in-kernel self-test module, L2 compile-time `_Static_assert` ABI layout assertions, and L3 golden protocol vector replay + 4-core SMP QEMU `6.18.32-4k` stress harness. |
+| `tests/` | L1 host 4-mode unit tests (`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`, incl. `tests/host/` suites `dp_link_status_618`, `r8r8_lane_e`, and `wave_h1b_hw_native`) + native Linux KUnit suite (`tests/kunit/xring_o1_kunit_suite.c`) and in-kernel self-test module, L2 compile-time `_Static_assert` ABI layout assertions, and L3 golden protocol vector replay + 4-core SMP QEMU `6.18.32-4k` stress harness. |
 
 ---
 
@@ -57,9 +57,9 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 
 ## 4. Upstream & Downstream Ecosystem
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 - **DeviceTree & KMI Baseline**: [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
-- **UniOHOS Kernel & BSP Integration**: [`UniOHOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel), [`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp), and [`UniOHOS/gki-sdk`](https://github.com/UniOHOS/gki-sdk)
+- **PaeoniaOS Kernel & BSP Integration**: [`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel), [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp), and [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)
 - **Companion Userspace, Firmware & Wi-Fi 7 Research**: [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers), [`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware), and [`Hi-Jiajun/mt6639-wifi7-dijun`](https://github.com/Hi-Jiajun/mt6639-wifi7-dijun)
 
 ---

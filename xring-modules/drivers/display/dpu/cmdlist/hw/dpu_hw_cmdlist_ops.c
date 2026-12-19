@@ -52,7 +52,7 @@ void cmdlist_first_layer_y_setup(u8 ch_id, u16 y, u32 qos)
 	cmdlist = get_cmdlist_instance();
 	offset = cmdlist->cmdlist_offset + CMDLIST_CH_ARCACHE_OFFSET + (ch_id << 2);
 
-	val = 0x0;
+	val = readl(cmdlist->dpu_base + offset);
 	val = merge_bits(val, y, CMDLIST_CH_Y_FIRST_SHIFT, CMDLIST_CH_Y_FIRST_LENGTH);
 	val = merge_bits(val, qos, CMDLIST_CH_ARQOS_SHIFT, CMDLIST_CH_ARQOS_LENGTH);
 	cmdlist_outp32(cmdlist, offset, val);
@@ -97,7 +97,7 @@ void cmdlist_qos_config(u8 ch_id, u32 qos)
 
 	cmdlist = get_cmdlist_instance();
 	offset = cmdlist->cmdlist_offset + CMDLIST_CH_ARCACHE_OFFSET + (ch_id << 2);
-	value = 0x0;
+	value = readl(cmdlist->dpu_base + offset);
 	value = merge_bits(value, qos, CMDLIST_CH_ARQOS_SHIFT, CMDLIST_CH_ARQOS_LENGTH);
 	cmdlist_outp32(cmdlist, offset, value);
 }

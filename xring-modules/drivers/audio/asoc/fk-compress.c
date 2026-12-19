@@ -37,7 +37,7 @@
 #include "../common/fk-audio-cma.h"
 #include "../common/fk-audio-log.h"
 #include "fk-compress.h"
-#define DRV_NAME "fk-compress"
+#define DRV_NAME "xr-compress"
 
 static struct fk_compr_audio offload_info;
 
@@ -687,7 +687,7 @@ MODULE_DEVICE_TABLE(of, fk_compress_dt_match);
 
 static struct platform_driver fk_compress_driver = {
 	.driver = {
-		.name = "fk-compress-dsp",
+		.name = "xr-compress-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_compress_dt_match,
 		.suppress_bind_attrs = true,

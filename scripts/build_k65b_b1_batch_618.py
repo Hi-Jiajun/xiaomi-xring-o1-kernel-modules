@@ -285,7 +285,7 @@ def build_single_pass(
                 "CONFIG_XRING_ISP=m",
                 "CONFIG_XRING_CAMSKY=m",
                 "CONFIG_XRING_MITEE_SUPPORT=y",
-                "CONFIG_XRING_ISP_EDR_TRACE=y",
+                "CONFIG_XRING_ISP_EDR_TRACE=n",
                 "CONFIG_XRING_WL28661D_LDO=m",
                 "CONFIG_XRING_WL28681C_LDO=m",
             ],

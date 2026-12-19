@@ -39,7 +39,7 @@
 #include "../acore/fk-acore-api.h"
 #include "fk-hf.h"
 
-#define DRV_NAME "fk-hf"
+#define DRV_NAME "xr-hf"
 
 #define PLAYBACK_MIN_NUM_PERIODS    0
 #define PLAYBACK_MAX_NUM_PERIODS    8
@@ -319,7 +319,7 @@ static const struct of_device_id fk_hf_dt_match[] = {
 MODULE_DEVICE_TABLE(of, fk_hf_dt_match);
 static struct platform_driver fk_hf_driver = {
 	.driver = {
-		.name = "fk-hf-dsp",
+		.name = "xr-hf-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_hf_dt_match,
 		.suppress_bind_attrs = true,

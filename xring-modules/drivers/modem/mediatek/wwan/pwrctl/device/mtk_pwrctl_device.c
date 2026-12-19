@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/miscdevice.h>
@@ -54,6 +55,21 @@ extern void xiaomi_modem_power_irq_unregister(void);
 extern int xring_pcie_disable_data_trans(int port);
 
 static struct pwrctl_dev_mngr * dev_mngr = NULL;
+static struct pwrctl_dev_mngr *mdee_dev_mngr;
+static DEFINE_SPINLOCK(dev_mngr_lock);
+
+static inline void mtk_pwrctl_gpio_set_value(struct gpio_desc *desc, int value)
+{
+	if (!IS_ERR_OR_NULL(desc))
+		gpiod_set_value(desc, value);
+}
+
+static inline int mtk_pwrctl_gpio_get_value(struct gpio_desc *desc)
+{
+	if (IS_ERR_OR_NULL(desc))
+		return -EINVAL;
+	return gpiod_get_value(desc);
+}
 
 /*
  * Lock hierarchy (strictly unidirectional, zero lock inversion):
@@ -177,10 +193,10 @@ static int xiaomi_pwrctl_power_on(struct pwrctl_mdev *mdev, int nt_rc)
 		mutex_unlock(&dev_mngr->notify_lock);
 		return -EBUSY;
 	}
-	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 	msleep(50);
 	dev_info(&mdev->pdev->dev, "Powere on device  1\n");
-	gpio_set_value(dev_mngr->gpio.pmic_en, 1);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 1);
 	dev_info(&mdev->pdev->dev, "power on gpio  2\n");
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
@@ -190,7 +206,7 @@ static int xiaomi_pwrctl_power_on(struct pwrctl_mdev *mdev, int nt_rc)
 		if (ret < 0) {
 			dev_err(&mdev->pdev->dev, "power on pcie probe failed: %d\n", ret);
 			GPIO_SET_MODE_OFF();
-			gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+			mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 			mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
 			mutex_unlock(&dev_mngr->op_lock);
 			mutex_unlock(&dev_mngr->notify_lock);
@@ -228,6 +244,8 @@ static void mtk_pwrctl_clear_irq(int irq)
 
 void mtk_pwrctl_enable_irqs(void)
 {
+	if (!dev_mngr || dev_mngr->irq.reboot == IRQ_NOTCONNECTED)
+		return;
 	mtk_pwrctl_clear_irq(dev_mngr->irq.reboot);
 	enable_irq_wake(dev_mngr->irq.reboot);
 	enable_irq(dev_mngr->irq.reboot);
@@ -235,6 +253,8 @@ void mtk_pwrctl_enable_irqs(void)
 
 void mtk_pwrctl_disable_irqs(void)
 {
+	if (!dev_mngr || dev_mngr->irq.reboot == IRQ_NOTCONNECTED)
+		return;
 	disable_irq(dev_mngr->irq.reboot);
 	disable_irq_wake(dev_mngr->irq.reboot);
 }
@@ -254,7 +274,7 @@ static int mtk_pwrctl_power_on_locked(struct pwrctl_mdev *mdev, int nt_rc, bool 
 		return -EBUSY;
 	}
 	dev_info(&mdev->pdev->dev, "Powere on device\n");
-	gpio_set_value(dev_mngr->gpio.pmic_en, 1);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 1);
 	dev_info(&mdev->pdev->dev, "power on gpio\n");
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
@@ -264,7 +284,7 @@ static int mtk_pwrctl_power_on_locked(struct pwrctl_mdev *mdev, int nt_rc, bool 
 		if (ret < 0) {
 			dev_err(&mdev->pdev->dev, "power on pcie probe failed: %d\n", ret);
 			GPIO_SET_MODE_OFF();
-			gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+			mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 			mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
 			mutex_unlock(&dev_mngr->op_lock);
 			return ret;
@@ -322,7 +342,7 @@ static int mtk_pwrctl_power_off_locked(struct pwrctl_mdev *mdev, int nt_rc, bool
 	}
 
 	GPIO_SET_MODE_OFF();
-	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 
 	mutex_unlock(&dev_mngr->op_lock);
 	msleep(100);
@@ -387,9 +407,9 @@ static int mtk_pwrctl_fldr_locked(bool blocking)
 		goto err_fail_closed;
 	}
 
-	gpio_set_value(dev_mngr->gpio.mode_ctrl, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.mode_ctrl, 0);
 	udelay(2000);
-	gpio_set_value(dev_mngr->gpio.mode_ctrl, 1);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.mode_ctrl, 1);
 	GPIO_SET_MODE_PREBOOT();
 	msleep(300);
 	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SOFT_ON);
@@ -438,29 +458,28 @@ int mtk_pwrctl_fldr(void)
 }
 EXPORT_SYMBOL(mtk_pwrctl_fldr);
 
-void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work);
-void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work)
+int mtk_pwrctl_fldr_remove_rescan(void)
 {
 	struct pwrctl_mdev *mdev;
 	int state;
 	int first_err = 0;
 	int ret;
 
-	if (!dev_mngr) {
+	if (!dev_mngr || !dev_mngr->mdev) {
 		pr_err("pwrctl: No FLDR method!\n");
-		return;
+		return -EPERM;
 	}
 
 	mdev = dev_mngr->mdev;
 	dev_info(&mdev->pdev->dev, "FLDR in by %ps\n", __builtin_return_address(0));
 
 	if (!mutex_trylock(&dev_mngr->notify_lock)) {
-		return;
+		return -EBUSY;
 	}
 	//mutex_lock(&dev_mngr->op_lock);
 	if (!mutex_trylock(&dev_mngr->op_lock)) {
 		mutex_unlock(&dev_mngr->notify_lock);
-		return;
+		return -EBUSY;
 	}
 
 	state = mtk_pwrctl_get_power_state(mdev);
@@ -470,7 +489,7 @@ void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work)
 			 state, mdev->pm.flags);
 		mutex_unlock(&dev_mngr->op_lock);
 		mutex_unlock(&dev_mngr->notify_lock);
-		return;
+		return -ENODEV;
 	}
 
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
@@ -483,9 +502,9 @@ void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work)
 		goto err_fail_closed;
 	}
 
-	gpio_set_value(dev_mngr->gpio.mode_ctrl, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.mode_ctrl, 0);
 	udelay(2000);
-	gpio_set_value(dev_mngr->gpio.mode_ctrl, 1);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.mode_ctrl, 1);
 	GPIO_SET_MODE_PREBOOT();
 	msleep(300);
 	ret = mtk_pwrctl_request_to_controller(mdev, PWRCTL_CONTROLLER_REQUEST_SCAN_PORT);
@@ -514,7 +533,7 @@ out_unlock:
 	mutex_unlock(&dev_mngr->notify_lock);
 
 	dev_info(&mdev->pdev->dev, "FLDR in linkdown done (ret=%d)\n", first_err);
-	return;
+	return first_err;
 }
 EXPORT_SYMBOL(mtk_pwrctl_fldr_remove_rescan);
 
@@ -557,9 +576,9 @@ static int mtk_pwrctl_pldr_locked(bool blocking)
 	}
 
 	GPIO_SET_MODE_OFF();
-	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 	msleep(200);
-	gpio_set_value(dev_mngr->gpio.pmic_en, 1);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 1);
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
 
@@ -582,7 +601,7 @@ static int mtk_pwrctl_pldr_locked(bool blocking)
 
 err_fail_closed:
 	GPIO_SET_MODE_OFF();
-	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 	mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
 
 out_unlock:
@@ -616,30 +635,99 @@ int mtk_pwrctl_remove_dev(void)
 }
 EXPORT_SYMBOL(mtk_pwrctl_remove_dev);
 
+static void mtk_pwrctl_pulse_modem_dump(struct pwrctl_dev_mngr *dm)
+{
+	struct gpio_desc *dump_gpio;
+	struct device *dev;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev_mngr_lock, flags);
+	if (mdee_dev_mngr != dm || !dm->mdev) {
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
+		return;
+	}
+	dump_gpio = dm->gpio.modem_dump;
+	dev = dm->dev;
+	spin_unlock_irqrestore(&dev_mngr_lock, flags);
+
+	mtk_pwrctl_gpio_set_value(dump_gpio, 1);
+	usleep_range(15000, 16000);
+	mtk_pwrctl_gpio_set_value(dump_gpio, 0);
+	if (dev)
+		dev_info(dev, "Trigger exception done\n");
+}
+
+static void mtk_pwrctl_mdee_work(struct work_struct *work)
+{
+	struct pwrctl_dev_mngr *dm = container_of(work, struct pwrctl_dev_mngr, mdee_work);
+
+	mtk_pwrctl_pulse_modem_dump(dm);
+	atomic_set(&dm->mdee_pending, 0);
+}
+
 static int mtk_pwrctl_trigger_exception(struct pwrctl_mdev *mdev)
 {
-	if (!dev_mngr){
+	struct pwrctl_dev_mngr *dm;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev_mngr_lock, flags);
+	dm = mdee_dev_mngr;
+	if (!dm || !dm->mdev || (mdev && dm->mdev != mdev)) {
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
 		pr_err("pwrctl: GPIO is not initialized\n");
 		return -EINVAL;
 	}
+	if (atomic_cmpxchg(&dm->mdee_pending, 0, 1) != 0) {
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
+		return -EBUSY;
+	}
+	spin_unlock_irqrestore(&dev_mngr_lock, flags);
 
-	gpio_set_value(dev_mngr->gpio.modem_dump, 1);
-	mdelay(15);
-	gpio_set_value(dev_mngr->gpio.modem_dump, 0);
-	dev_info(&dev_mngr->mdev->pdev->dev, "Trigger exception done\n");
-
+	mtk_pwrctl_pulse_modem_dump(dm);
+	atomic_set(&dm->mdee_pending, 0);
 	return 0;
 }
 
-static bool mtk_pwrctl_gpio_debounce(int pin, bool level)
+int mtk_pwrctl_trigger_MDEE(void)
+{
+	struct pwrctl_dev_mngr *dm;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev_mngr_lock, flags);
+	dm = mdee_dev_mngr;
+	if (!dm || !dm->mdev) {
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
+		pr_err_ratelimited("pwrctl: GPIO is not initialized\n");
+		return -EINVAL;
+	}
+	if (atomic_cmpxchg(&dm->mdee_pending, 0, 1) != 0) {
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
+		return -EBUSY;
+	}
+	if (!schedule_work(&dm->mdee_work)) {
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
+		return -EBUSY;
+	}
+	spin_unlock_irqrestore(&dev_mngr_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL(mtk_pwrctl_trigger_MDEE);
+
+static bool mtk_pwrctl_gpio_debounce(struct gpio_desc *desc, bool level)
 {
 	int glitch_cnt = 0;
 
+	if (IS_ERR_OR_NULL(desc))
+		return false;
+
 	do {
-		if (level != gpio_get_value(pin))
+		int cur = mtk_pwrctl_gpio_get_value(desc);
+
+		if (cur < 0 || level != (bool)(cur & 0x01))
 			return false;
 		udelay(100);
-	} while(glitch_cnt++ < 20);
+	} while (glitch_cnt++ < 20);
 
 	return true;
 }
@@ -703,7 +791,9 @@ static void mtk_pwrctl_eint_work(struct work_struct * work)
 		return;
 
 	mdev = dev_mngr->mdev;
-	level = gpio_get_value(dev_mngr->gpio.reboot);
+	level = mtk_pwrctl_gpio_get_value(dev_mngr->gpio.reboot);
+	if (level < 0)
+		return;
 
 	if (!mtk_pwrctl_gpio_debounce(dev_mngr->gpio.reboot, level & 0x01)) {
 		dev_info(&mdev->pdev->dev,
@@ -830,15 +920,15 @@ static void mtk_pwrctl_faultb_int_work(struct work_struct * work)
 		first_err = ret;
 		set_bit(PWRCTL_SOFT_OFF_FAIL, &mdev->pm.flags);
 		dev_err(&mdev->pdev->dev, "FAULTB remove_port failed: %d\n", ret);
-		gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+		mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
 		goto out_unlock;
 	}
 
-	gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 	msleep(200);
 
-	gpio_set_value(dev_mngr->gpio.pmic_en, 1);
+	mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 1);
 	msleep(50);
 	GPIO_SET_MODE_PREBOOT();
 
@@ -857,7 +947,7 @@ static void mtk_pwrctl_faultb_int_work(struct work_struct * work)
 			dev_err(&mdev->pdev->dev, "FAULTB fail-closed remove_port cleanup failed: %d\n", clean_ret);
 		}
 		GPIO_SET_MODE_OFF();
-		gpio_set_value(dev_mngr->gpio.pmic_en, 0);
+		mtk_pwrctl_gpio_set_value(dev_mngr->gpio.pmic_en, 0);
 		mtk_pwrctl_set_power_state(mdev, PWRCTL_STATE_PWROFF);
 	}
 
@@ -873,8 +963,16 @@ out_unlock:
 
 static void mtk_pwrctl_pcie_wake_work(struct work_struct * work)
 {
-	int level = gpio_get_value(dev_mngr->gpio.pcie_wake);
-	struct pwrctl_mdev *mdev = dev_mngr->mdev;
+	int level;
+	struct pwrctl_mdev *mdev;
+
+	if (!dev_mngr || !dev_mngr->mdev)
+		return;
+
+	mdev = dev_mngr->mdev;
+	level = mtk_pwrctl_gpio_get_value(dev_mngr->gpio.pcie_wake);
+	if (level < 0)
+		return;
 
 	/* Rising Edge*/
 	if (level & 0x01) {
@@ -1026,44 +1124,75 @@ static int mtk_pwrctl_dev_gpio_init(struct pwrctl_dev_mngr *dev_mngr)
 	gpio = &dev_mngr->gpio;
 	irq = &dev_mngr->irq;
 
-	gpio->mode_ctrl = mtk_pwrctl_gpio_request(dev_mngr->dev, PWRCTL_GPIO_MODEM_CTRL);
-	gpio->pmic_en = mtk_pwrctl_gpio_request(dev_mngr->dev, PWRCTL_GPIO_PMIC_EN);
-	gpio->reboot = mtk_pwrctl_gpio_request(dev_mngr->dev, PWRCTL_GPIO_REBOOT_INT);
-#if 0
-	irq->reboot = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->reboot,
-						  mtk_pwrctl_eint_handler,
-						  PWRCTL_REBOOT_TRIGGER_MODE,
-						  true);
 	INIT_WORK(&dev_mngr->eint_work, mtk_pwrctl_eint_work);
-#endif
-	gpio->modem_dump = mtk_pwrctl_gpio_request(dev_mngr->dev, PWRCTL_GPIO_MODOME_DUMP);
-	gpio->faultb = mtk_pwrctl_gpio_request(dev_mngr->dev, PWRCTL_GPIO_FAULT_BAR);
-#if 0
-	irq->faultb = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->faultb,
-						  mtk_pwrctl_faultb_handler,
-						  IRQF_TRIGGER_FALLING,
-						  true);
 	INIT_WORK(&dev_mngr->faultb_work, mtk_pwrctl_faultb_int_work);
-#endif
+	INIT_WORK(&dev_mngr->pcie_wake_work, mtk_pwrctl_pcie_wake_work);
 
-	gpio->pcie_wake = mtk_pwrctl_gpio_request(dev_mngr->dev, PWRCTL_GPIO_PCIE_WAKE);
+	gpio->mode_ctrl = mtk_pwrctl_gpio_request(dev_mngr->dev,
+						  PWRCTL_GPIO_MODEM_CTRL,
+						  GPIOD_OUT_HIGH);
+	if (IS_ERR(gpio->mode_ctrl)) {
+		gpio->mode_ctrl = NULL;
+		return -EINVAL;
+	}
 
-	gpio_set_value(gpio->mode_ctrl, 1);
+	gpio->pmic_en = mtk_pwrctl_gpio_request(dev_mngr->dev,
+						PWRCTL_GPIO_PMIC_EN,
+						GPIOD_OUT_LOW);
+	if (IS_ERR(gpio->pmic_en)) {
+		gpio->pmic_en = NULL;
+		return -EINVAL;
+	}
+
+	gpio->reboot = mtk_pwrctl_gpio_request(dev_mngr->dev,
+					       PWRCTL_GPIO_REBOOT_INT,
+					       GPIOD_IN);
+	if (IS_ERR(gpio->reboot)) {
+		gpio->reboot = NULL;
+		return -EINVAL;
+	}
+
+	gpio->modem_dump = mtk_pwrctl_gpio_request(dev_mngr->dev,
+						   PWRCTL_GPIO_MODOME_DUMP,
+						   GPIOD_OUT_LOW);
+	if (IS_ERR(gpio->modem_dump)) {
+		gpio->modem_dump = NULL;
+		return -EINVAL;
+	}
+
+	gpio->faultb = mtk_pwrctl_gpio_request(dev_mngr->dev,
+					       PWRCTL_GPIO_FAULT_BAR,
+					       GPIOD_IN);
+	if (IS_ERR(gpio->faultb)) {
+		gpio->faultb = NULL;
+		return -EINVAL;
+	}
+
+	gpio->pcie_wake = mtk_pwrctl_gpio_request(dev_mngr->dev,
+						  PWRCTL_GPIO_PCIE_WAKE,
+						  GPIOD_IN);
+	if (IS_ERR(gpio->pcie_wake)) {
+		gpio->pcie_wake = NULL;
+		return -EINVAL;
+	}
+
+	irq->reboot = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->reboot,
+					     mtk_pwrctl_eint_handler,
+					     PWRCTL_REBOOT_TRIGGER_MODE,
+					     true);
+	irq->faultb = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->faultb,
+					     mtk_pwrctl_faultb_handler,
+					     IRQF_TRIGGER_FALLING,
+					     true);
+
 	dev_info(dev_mngr->dev, "gpio init done\n");
 	return 0;
 }
 
 static void mtk_pwrctl_dev_gpio_uninit(struct pwrctl_dev_mngr *dev_mngr)
 {
-#if 0
-	struct pwrctl_irq *irq = &dev_mngr->irq;
-
-	flush_work(&dev_mngr->eint_work);
-	flush_work(&dev_mngr->faultb_work);
-	mtk_pwrctl_irq_free(dev_mngr->dev, irq->reboot);
-	mtk_pwrctl_irq_free(dev_mngr->dev, irq->faultb);
-#endif
 	xiaomi_modem_power_irq_unregister();
+	mtk_power_irq_unregister(dev_mngr);
 	dev_info(dev_mngr->dev, "gpio free done\n");
 }
 
@@ -1072,6 +1201,9 @@ static void mtk_pwrctl_dev_param_init(struct pwrctl_mdev *mdev)
 	dev_mngr = &mdev->dev_mngr;
 	dev_mngr->dev = &mdev->pdev->dev;
 	dev_mngr->mdev = mdev;
+	dev_mngr->irq.reboot = IRQ_NOTCONNECTED;
+	dev_mngr->irq.faultb = IRQ_NOTCONNECTED;
+	dev_mngr->irq.pcie_wake = IRQ_NOTCONNECTED;
 
 	mutex_init(&dev_mngr->op_lock);
 	mutex_init(&dev_mngr->notify_lock);
@@ -1081,6 +1213,8 @@ static void mtk_pwrctl_dev_param_init(struct pwrctl_mdev *mdev)
 
 static void mtk_pwrctl_dev_param_uninit(struct pwrctl_mdev *mdev)
 {
+	if (!dev_mngr)
+		return;
 	dev_mngr->dev = NULL;
 	dev_mngr->mdev = NULL;
 	dev_mngr = NULL;
@@ -1091,43 +1225,78 @@ void mtk_power_irq_register(struct pwrctl_dev_mngr *dev_mngr)
 	struct pwrctl_gpio *gpio;
 	struct pwrctl_irq *irq;
 
+	if (!dev_mngr)
+		return;
+
 	gpio = &dev_mngr->gpio;
 	irq = &dev_mngr->irq;
-	irq->reboot = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->reboot,
-						  mtk_pwrctl_eint_handler,
-						  PWRCTL_REBOOT_TRIGGER_MODE,
-						  true);
-	INIT_WORK(&dev_mngr->eint_work, mtk_pwrctl_eint_work);
-	irq->faultb = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->faultb,
-						  mtk_pwrctl_faultb_handler,
-						  IRQF_TRIGGER_FALLING,
-						  true);
-	INIT_WORK(&dev_mngr->faultb_work, mtk_pwrctl_faultb_int_work);
 
-	irq->pcie_wake = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->pcie_wake,
-						  mtk_pwrctl_pcie_wake_handler,
-						  PWRCTL_PCIE_WAKE_TRIGGER_MODE,
-						  true);
-	INIT_WORK(&dev_mngr->pcie_wake_work, mtk_pwrctl_pcie_wake_work);
+	if (irq->reboot == IRQ_NOTCONNECTED) {
+		irq->reboot = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->reboot,
+						     mtk_pwrctl_eint_handler,
+						     PWRCTL_REBOOT_TRIGGER_MODE,
+						     true);
+	}
+	if (irq->faultb == IRQ_NOTCONNECTED) {
+		irq->faultb = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->faultb,
+						     mtk_pwrctl_faultb_handler,
+						     IRQF_TRIGGER_FALLING,
+						     true);
+	}
+	if (irq->pcie_wake == IRQ_NOTCONNECTED) {
+		irq->pcie_wake = mtk_pwrctl_irq_request(dev_mngr->dev, gpio->pcie_wake,
+							mtk_pwrctl_pcie_wake_handler,
+							PWRCTL_PCIE_WAKE_TRIGGER_MODE,
+							true);
+	}
 
 	pr_info("%s done!\n", __func__);
 }
 
 void mtk_power_irq_unregister(struct pwrctl_dev_mngr *dev_mngr)
 {
-	struct pwrctl_irq *irq = &dev_mngr->irq;
-	pr_info("%s in \n", __func__);
-	flush_work(&dev_mngr->eint_work);
-	flush_work(&dev_mngr->faultb_work);
-	mtk_pwrctl_irq_free(dev_mngr->dev, irq->reboot);
-	mtk_pwrctl_irq_free(dev_mngr->dev, irq->faultb);
+	struct pwrctl_irq *irq;
 
+	if (!dev_mngr)
+		return;
+
+	irq = &dev_mngr->irq;
+	pr_info("%s in \n", __func__);
+
+	if (irq->reboot != IRQ_NOTCONNECTED) {
+		mtk_pwrctl_irq_free(dev_mngr->dev, irq->reboot);
+		irq->reboot = IRQ_NOTCONNECTED;
+	}
+	if (irq->faultb != IRQ_NOTCONNECTED) {
+		mtk_pwrctl_irq_free(dev_mngr->dev, irq->faultb);
+		irq->faultb = IRQ_NOTCONNECTED;
+	}
+	if (irq->pcie_wake != IRQ_NOTCONNECTED) {
+		mtk_pwrctl_irq_free(dev_mngr->dev, irq->pcie_wake);
+		irq->pcie_wake = IRQ_NOTCONNECTED;
+	}
+
+	cancel_work_sync(&dev_mngr->eint_work);
+	cancel_work_sync(&dev_mngr->faultb_work);
+	cancel_work_sync(&dev_mngr->pcie_wake_work);
 }
 
 int mtk_pwrctl_dev_init(struct pwrctl_mdev *mdev)
 {
+	unsigned long flags;
+	int ret;
+
 	mtk_pwrctl_dev_param_init(mdev);
-	mtk_pwrctl_dev_gpio_init(&mdev->dev_mngr);
+	INIT_WORK(&mdev->dev_mngr.mdee_work, mtk_pwrctl_mdee_work);
+	atomic_set(&mdev->dev_mngr.mdee_pending, 0);
+	ret = mtk_pwrctl_dev_gpio_init(&mdev->dev_mngr);
+	if (ret) {
+		dev_err(&mdev->pdev->dev, "gpio init failed: %d\n", ret);
+	} else {
+		spin_lock_irqsave(&dev_mngr_lock, flags);
+		mdee_dev_mngr = &mdev->dev_mngr;
+		spin_unlock_irqrestore(&dev_mngr_lock, flags);
+	}
 	mdm_mdr_exception_register();
 
 	return 0;
@@ -1135,6 +1304,18 @@ int mtk_pwrctl_dev_init(struct pwrctl_mdev *mdev)
 
 int mtk_pwrctl_dev_uninit(struct pwrctl_mdev *mdev)
 {
+	struct pwrctl_dev_mngr *dm;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev_mngr_lock, flags);
+	dm = mdee_dev_mngr;
+	mdee_dev_mngr = NULL;
+	spin_unlock_irqrestore(&dev_mngr_lock, flags);
+	if (dm) {
+		cancel_work_sync(&dm->mdee_work);
+		atomic_set(&dm->mdee_pending, 0);
+	}
+
 	mtk_pwrctl_dev_gpio_uninit(&mdev->dev_mngr);
 	mtk_pwrctl_dev_param_uninit(mdev);
 	mdm_mdr_exception_unregister();

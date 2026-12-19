@@ -14,7 +14,10 @@
 #include <soc/xring/xr-pmic-spmi.h>
 #include "xsp_ffa.h"
 
-#define SPMI_SEC_REG_MIN 0x2000
+#define SPMI_SEC_REG_MIN        0x2000
+#define SPMI_SEC_SLAVE_ID       0xfU
+#define SPMI_SEC_SLAVE_ID_SHIFT 16
+#define SPMI_BULK_MAX_LEN       8U
 #define CLK_O3_DS_MAX 7
 
 static const struct of_device_id pmic_spmi_id_table[] = {
@@ -88,24 +91,30 @@ static int pmic_spmi_probe(struct spmi_device *sdev)
 	return devm_of_platform_populate(&sdev->dev);
 }
 
+static inline u32 spmi_sec_reg_data0(unsigned int reg)
+{
+	return (SPMI_SEC_SLAVE_ID << SPMI_SEC_SLAVE_ID_SHIFT) | (reg & 0xffffU);
+}
+
 static int reg_ffa_write(unsigned int reg, unsigned int val)
 {
 	int ret;
 	struct xsp_ffa_msg ffa_msg;
 
 	ffa_msg.fid = FID_SPMI_BURST_WRITE;
-	ffa_msg.data0 = reg;
+	ffa_msg.data0 = spmi_sec_reg_data0(reg);
 	ffa_msg.data1 = 1;
 	ffa_msg.data2 = val;
 	ffa_msg.data3 = 0;
 
 	ret = xrsp_ffa_direct_message(&ffa_msg);
-	if (ret) {
-		pr_err("ffa write reg failed\n");
-		return ret;
+	if (ret || ffa_msg.fid) {
+		pr_err("ffa write reg 0x%x failed (ret=%d, fid=%lu)\n",
+		       reg, ret, ffa_msg.fid);
+		return -EINVAL;
 	}
 
-	return ret;
+	return 0;
 }
 
 static int reg_ffa_read(unsigned int reg, unsigned int *val)
@@ -114,19 +123,77 @@ static int reg_ffa_read(unsigned int reg, unsigned int *val)
 	struct xsp_ffa_msg ffa_msg;
 
 	ffa_msg.fid = FID_SPMI_BURST_READ;
-	ffa_msg.data0 = reg;
+	ffa_msg.data0 = spmi_sec_reg_data0(reg);
 	ffa_msg.data1 = 1;
 	ffa_msg.data2 = 0;
 	ffa_msg.data3 = 0;
 
 	ret = xrsp_ffa_direct_message(&ffa_msg);
-	if (ret) {
-		pr_err("ffa read reg failed\n");
-		return ret;
+	if (ret || ffa_msg.fid) {
+		pr_err("ffa read reg 0x%x failed (ret=%d, fid=%lu)\n",
+		       reg, ret, ffa_msg.fid);
+		return -EINVAL;
 	}
 	*val = ffa_msg.data2;
 
-	return ret;
+	return 0;
+}
+
+static int reg_ffa_bulk_read(unsigned int reg, void *val, size_t val_count)
+{
+	int ret;
+	u64 data;
+	struct xsp_ffa_msg ffa_msg;
+
+	if (val_count == 0 || val_count > SPMI_BULK_MAX_LEN) {
+		pr_err("ffa bulk read invalid len %zu\n", val_count);
+		return -EINVAL;
+	}
+
+	ffa_msg.fid = FID_SPMI_BURST_READ;
+	ffa_msg.data0 = spmi_sec_reg_data0(reg);
+	ffa_msg.data1 = val_count;
+	ffa_msg.data2 = 0;
+	ffa_msg.data3 = 0;
+
+	ret = xrsp_ffa_direct_message(&ffa_msg);
+	if (ret || ffa_msg.fid) {
+		pr_err("ffa bulk read reg 0x%x len %zu failed (ret=%d, fid=%lu)\n",
+		       reg, val_count, ret, ffa_msg.fid);
+		return -EINVAL;
+	}
+
+	data = ((u64)(u32)ffa_msg.data2) | ((u64)(u32)ffa_msg.data3 << 32);
+	memcpy(val, &data, val_count);
+	return 0;
+}
+
+static int reg_ffa_bulk_write(unsigned int reg, const void *val, size_t val_count)
+{
+	int ret;
+	u64 data = 0;
+	struct xsp_ffa_msg ffa_msg;
+
+	if (val_count == 0 || val_count > SPMI_BULK_MAX_LEN) {
+		pr_err("ffa bulk write invalid len %zu\n", val_count);
+		return -EINVAL;
+	}
+
+	memcpy(&data, val, val_count);
+	ffa_msg.fid = FID_SPMI_BURST_WRITE;
+	ffa_msg.data0 = spmi_sec_reg_data0(reg);
+	ffa_msg.data1 = val_count;
+	ffa_msg.data2 = (u32)data;
+	ffa_msg.data3 = (u32)(data >> 32);
+
+	ret = xrsp_ffa_direct_message(&ffa_msg);
+	if (ret || ffa_msg.fid) {
+		pr_err("ffa bulk write reg 0x%x len %zu failed (ret=%d, fid=%lu)\n",
+		       reg, val_count, ret, ffa_msg.fid);
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 int xr_pmic_reg_read(unsigned int reg, unsigned int *val)
@@ -178,6 +245,22 @@ EXPORT_SYMBOL(xr_pmic_reg_write);
 
 int xr_pmic_reg_bulk_read(unsigned int reg, void *val, size_t val_count)
 {
+	int ret;
+
+	if (val == NULL) {
+		pr_err("bulk read val is null\n");
+		return -EINVAL;
+	}
+
+	if (reg >= SPMI_SEC_REG_MIN) {
+		ret = reg_ffa_bulk_read(reg, val, val_count);
+		if (ret) {
+			pr_err("pmic bulk read reg failed\n");
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	if (!regmap) {
 		pr_err("regmap spmi failed\n");
 		return -EINVAL;
@@ -188,6 +271,22 @@ EXPORT_SYMBOL(xr_pmic_reg_bulk_read);
 
 int xr_pmic_reg_bulk_write(unsigned int reg, const void *val, size_t val_count)
 {
+	int ret;
+
+	if (val == NULL) {
+		pr_err("bulk write val is null\n");
+		return -EINVAL;
+	}
+
+	if (reg >= SPMI_SEC_REG_MIN) {
+		ret = reg_ffa_bulk_write(reg, val, val_count);
+		if (ret) {
+			pr_err("pmic bulk write reg failed\n");
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	if (!regmap) {
 		pr_err("regmap spmi failed\n");
 		return -EINVAL;

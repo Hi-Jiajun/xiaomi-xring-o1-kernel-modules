@@ -32,6 +32,7 @@
 #include "inc/mca_charger_wireless_psy.h"
 #include <mca/strategy/strategy_fg_class.h>
 #include <mca/strategy/strategy_wireless_class.h>
+#include <mca/platform/platform_wireless_class.h>
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "mca_charger_wireless_psy"
@@ -60,6 +61,56 @@ static enum power_supply_property wireless_psy_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
 };
 
+static int wireless_psy_nominal_mv_for_power(int max_w)
+{
+	if (max_w >= 40)
+		return 20000;
+	if (max_w >= 20)
+		return 15000;
+	if (max_w >= 10)
+		return 11000;
+	return 5000;
+}
+
+static int wireless_psy_read_max_w(struct wireless_psy_info *info)
+{
+	int max_w = 0;
+
+	if (!info || info->online <= 0)
+		return 0;
+
+	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+		STRATEGY_STATUS_TYPE_POWER_MAX, &max_w);
+	if (max_w < 0 || max_w > 240)
+		return 0;
+	return max_w;
+}
+
+/* Lock-free/I2C-free protocol VOLTAGE_MAX selector:
+ *   - Never triggers nuvolta_1652 live get_vout() I2C reads on sysfs VOLTAGE_MAX/CURRENT_MAX
+ *     (which previously raced with the shared 0x1200 auth buffer and tore into 5251 mW).
+ *   - Keeps nominal protocol voltage at 100% FULL (when vout_setted drops to 6000 mV) so
+ *     50 W / 20 V = 2.5 A is not clamped to 6 V * 5 A = 30 W; VOLTAGE_NOW stays live. */
+static int wireless_psy_read_target_mv(struct wireless_psy_info *info, int max_w)
+{
+	int vset = 0;
+
+	if (!info || info->online <= 0)
+		return 0;
+
+	(void)platform_class_wireless_get_vout_setted(WIRELESS_ROLE_MASTER, &vset);
+	if (max_w > 0) {
+		int nom_mv = wireless_psy_nominal_mv_for_power(max_w);
+
+		return (vset >= nom_mv && vset <= 60000) ? vset : nom_mv;
+	}
+
+	if (vset >= 4000 && vset <= 60000)
+		return vset;
+
+	return 0;
+}
+
 static int wireless_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
@@ -67,6 +118,7 @@ static int wireless_psy_get_prop(struct power_supply *psy,
 	int rc = 0;
 	struct wireless_psy_info *info = power_supply_get_drvdata(psy);
 
+	val->intval = 0;
 	if (!is_batt_available(info)) {
 		mca_log_err("get batt psy fail\n");
 		return 0;
@@ -83,19 +135,57 @@ static int wireless_psy_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX: {
+		int max_w = wireless_psy_read_max_w(info);
+		int v_mv = wireless_psy_read_target_mv(info, max_w);
+
+		if (v_mv > 0)
+			val->intval = v_mv * 1000;
 		break;
+	}
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		strategy_class_fg_ops_get_voltage(&info->vbat);
-		val->intval = info->vbat;
+		if (info->online > 0) {
+			int vout = 0;
+
+			if (platform_class_wireless_get_vout(WIRELESS_ROLE_MASTER, &vout) == 0 &&
+			    vout > 0 && vout <= 60000)
+				val->intval = vout * 1000;
+		}
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		strategy_class_fg_ops_get_current(&info->ibat);
-		val->intval = info->ibat;
+		if (info->online > 0) {
+			int iout = 0;
+
+			if (platform_class_wireless_get_iout(WIRELESS_ROLE_MASTER, &iout) == 0 &&
+			    iout >= 0 && iout <= 20000)
+				val->intval = iout * 1000;
+		}
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		if (info->online > 0) {
+			int max_w = wireless_psy_read_max_w(info);
+			int v_mv = wireless_psy_read_target_mv(info, max_w);
+
+			if (max_w > 0 && v_mv >= 4000) {
+				u64 ua = ((u64)max_w * 1000000000ULL + ((u64)v_mv / 2ULL)) / (u64)v_mv;
+
+				if (ua > 5000000ULL)
+					ua = 5000000ULL;
+				val->intval = (int)ua;
+			}
+		}
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		if (info->online > 0) {
+			int temp = 0;
+
+			if (platform_class_wireless_get_temp(WIRELESS_ROLE_MASTER, &temp) == 0 &&
+			    temp > -40 && temp < 150)
+				val->intval = temp * 10;
+		}
 		break;
 	case POWER_SUPPLY_PROP_TYPE:
+		val->intval = POWER_SUPPLY_TYPE_WIRELESS;
 		break;
 	case POWER_SUPPLY_PROP_SCOPE:
 		break;

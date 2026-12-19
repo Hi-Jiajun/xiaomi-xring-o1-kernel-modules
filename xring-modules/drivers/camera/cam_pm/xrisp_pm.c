@@ -51,12 +51,12 @@ int xrisp_be_ocm_link(void)
 
 	XRISP_PR_INFO("isp_be_ocm link start\n");
 
-	peri = ioremap(XRISP_PERI_CRG_BASE, XRISP_PERI_CRG_SIZE);
+	peri = ioremap(g_ctl_pm.peri_base, g_ctl_pm.peri_size);
 	if (unlikely(peri == NULL)) {
 		XRISP_PR_ERROR("peri reg iomap failed");
 		return -ENOMEM;
 	}
-	m2_ctrl = ioremap(XRISP_M2_CTRL_BASE, XRISP_M2_CTRL_SIZE);
+	m2_ctrl = ioremap(g_ctl_pm.m2_ctrl_base, g_ctl_pm.m2_ctrl_size);
 	if (unlikely(m2_ctrl == NULL)) {
 		XRISP_PR_ERROR("m2_ctrl reg iomap failed");
 		iounmap(peri);
@@ -64,38 +64,38 @@ int xrisp_be_ocm_link(void)
 	}
 
 	mutex_lock(&g_ctl_pm.ocm_lock);
-	writel_io(peri, XRISP_PERI_CRG_BASE, PERI_CRG_CLKGT13_W1S,
+	writel_io(peri, (uint32_t)g_ctl_pm.peri_base, PERI_CRG_CLKGT13_W1S,
 		  REG_BIT(PERI_CRG_CLKGT13_W1S_GT_CLK_SYSBUS_DATA_MEDIA2_RS_CORE_SHIFT));
 
 	writel_io(
-		m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_MEDIA2_BUS_CTRL,
+		m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_MEDIA2_BUS_CTRL,
 		BMRW_CLEAR(MEDIA2_CTRL_MEDIA2_BUS_CTRL_SC_MEDIA2_BUS_NPU_IDLEREQ_SHIFT));
 
 	xr_delay_us(50);
 
-	rd_val = readl_io(m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_MEDIA2_BUS_STATUS) &
+	rd_val = readl_io(m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_MEDIA2_BUS_STATUS) &
 		 (REG_BIT(MEDIA2_CTRL_MEDIA2_BUS_STATUS_SC_MEDIA2_BUS_NPU_IDLE_SHIFT) |
 		  REG_BIT(MEDIA2_CTRL_MEDIA2_BUS_STATUS_SC_MEDIA2_BUS_NPU_IDLEACK_SHIFT));
 	if (rd_val != 0) {
-		XRISP_PR_ERROR("media2_bus_npu status error, reg: 0x%x=0x%x, exp=0x%x",
-		       XRISP_M2_CTRL_BASE + MEDIA2_CTRL_MEDIA2_BUS_STATUS, rd_val, 0);
+		XRISP_PR_ERROR("media2_bus_npu status error, reg: 0x%llx=0x%x, exp=0x%x",
+		       (u64)(g_ctl_pm.m2_ctrl_base + MEDIA2_CTRL_MEDIA2_BUS_STATUS), rd_val, 0);
 		ret = -EINVAL;
 	}
 
-	writel_io(m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_ADB400_SLV_PW_CTRL,
+	writel_io(m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_ADB400_SLV_PW_CTRL,
 		  BMRW_SET(MEDIA2_CTRL_ADB400_SLV_PW_CTRL_SC_ADB400_SLV_PWRQ_REQN_SHIFT));
 
 	xr_delay_us(50);
 
 	rd_val =
-		readl_io(m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_ADB400_SLV_PW_STATUS) &
+		readl_io(m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_ADB400_SLV_PW_STATUS) &
 		(REG_BIT(
 			MEDIA2_CTRL_ADB400_SLV_PW_STATUS_SC_ADB400_SLV_PWRQ_ACCEPTN_SHIFT));
 
 	if (rd_val !=
 	    REG_BIT(MEDIA2_CTRL_ADB400_SLV_PW_STATUS_SC_ADB400_SLV_PWRQ_ACCEPTN_SHIFT)) {
-		XRISP_PR_ERROR("adb400_slv_pw_status error, reg: 0x%x = 0x%x, exp = 0x%x",
-		       XRISP_M2_CTRL_BASE + MEDIA2_CTRL_ADB400_SLV_PW_STATUS, rd_val, 1);
+		XRISP_PR_ERROR("adb400_slv_pw_status error, reg: 0x%llx = 0x%x, exp = 0x%x",
+		       (u64)(g_ctl_pm.m2_ctrl_base + MEDIA2_CTRL_ADB400_SLV_PW_STATUS), rd_val, 1);
 		ret = -EINVAL;
 	}
 
@@ -121,12 +121,12 @@ int __xrisp_be_ocm_unlink(void)
 
 	XRISP_PR_INFO("isp_be_ocm unlink start\n");
 
-	peri = ioremap(XRISP_PERI_CRG_BASE, XRISP_PERI_CRG_SIZE);
+	peri = ioremap(g_ctl_pm.peri_base, g_ctl_pm.peri_size);
 	if (unlikely(peri == NULL)) {
 		XRISP_PR_ERROR("peri reg iomap failed");
 		return -ENOMEM;
 	}
-	m2_ctrl = ioremap(XRISP_M2_CTRL_BASE, XRISP_M2_CTRL_SIZE);
+	m2_ctrl = ioremap(g_ctl_pm.m2_ctrl_base, g_ctl_pm.m2_ctrl_size);
 	if (unlikely(m2_ctrl == NULL)) {
 		XRISP_PR_ERROR("m2_ctrl reg iomap failed");
 		iounmap(peri);
@@ -134,37 +134,37 @@ int __xrisp_be_ocm_unlink(void)
 	}
 
 	mutex_lock(&g_ctl_pm.ocm_lock);
-	writel_io(m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_MEDIA2_BUS_CTRL,
+	writel_io(m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_MEDIA2_BUS_CTRL,
 		  BMRW_SET(MEDIA2_CTRL_MEDIA2_BUS_CTRL_SC_MEDIA2_BUS_NPU_IDLEREQ_SHIFT));
 
 	xr_delay_us(50);
-	rd_val = readl_io(m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_MEDIA2_BUS_STATUS) &
+	rd_val = readl_io(m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_MEDIA2_BUS_STATUS) &
 		 (REG_BIT(MEDIA2_CTRL_MEDIA2_BUS_STATUS_SC_MEDIA2_BUS_NPU_IDLE_SHIFT) |
 		  REG_BIT(MEDIA2_CTRL_MEDIA2_BUS_STATUS_SC_MEDIA2_BUS_NPU_IDLEACK_SHIFT));
 
 	if (rd_val !=
 	    (REG_BIT(MEDIA2_CTRL_MEDIA2_BUS_STATUS_SC_MEDIA2_BUS_NPU_IDLE_SHIFT) |
 	     REG_BIT(MEDIA2_CTRL_MEDIA2_BUS_STATUS_SC_MEDIA2_BUS_NPU_IDLEACK_SHIFT))) {
-		XRISP_PR_ERROR("media2_bus_npu status error, reg: 0x%x = 0x%x, exp = 0x%x",
-		       XRISP_M2_CTRL_BASE + MEDIA2_CTRL_MEDIA2_BUS_STATUS, rd_val, 0b11);
+		XRISP_PR_ERROR("media2_bus_npu status error, reg: 0x%llx = 0x%x, exp = 0x%x",
+		       (u64)(g_ctl_pm.m2_ctrl_base + MEDIA2_CTRL_MEDIA2_BUS_STATUS), rd_val, 0b11);
 		ret = -EINVAL;
 	}
 
 	writel_io(
-		m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_ADB400_SLV_PW_CTRL,
+		m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_ADB400_SLV_PW_CTRL,
 		BMRW_CLEAR(MEDIA2_CTRL_ADB400_SLV_PW_CTRL_SC_ADB400_SLV_PWRQ_REQN_SHIFT));
 
 	xr_delay_us(50);
 	rd_val =
-		readl_io(m2_ctrl, XRISP_M2_CTRL_BASE, MEDIA2_CTRL_ADB400_SLV_PW_STATUS) &
+		readl_io(m2_ctrl, (uint32_t)g_ctl_pm.m2_ctrl_base, MEDIA2_CTRL_ADB400_SLV_PW_STATUS) &
 		REG_BIT(MEDIA2_CTRL_ADB400_SLV_PW_STATUS_SC_ADB400_SLV_PWRQ_ACCEPTN_SHIFT);
 	if (rd_val != 0) {
-		XRISP_PR_ERROR("adb400_slv_pw_status error, reg: 0x%x = 0x%x, exp = 0x%x",
-		       XRISP_M2_CTRL_BASE + MEDIA2_CTRL_ADB400_SLV_PW_STATUS, rd_val, 0);
+		XRISP_PR_ERROR("adb400_slv_pw_status error, reg: 0x%llx = 0x%x, exp = 0x%x",
+		       (u64)(g_ctl_pm.m2_ctrl_base + MEDIA2_CTRL_ADB400_SLV_PW_STATUS), rd_val, 0);
 		ret = -EINVAL;
 	}
 
-	writel_io(peri, XRISP_PERI_CRG_BASE, PERI_CRG_CLKGT13_W1C,
+	writel_io(peri, (uint32_t)g_ctl_pm.peri_base, PERI_CRG_CLKGT13_W1C,
 		  REG_BIT(PERI_CRG_CLKGT13_W1C_GT_CLK_SYSBUS_DATA_MEDIA2_RS_CORE_SHIFT));
 	if (ret)
 		XRISP_PR_ERROR("isp_be_ocm unlink failed");
@@ -417,6 +417,14 @@ int xring_regulator_probe(struct platform_device *pdev)
 	int i = 0;
 
 	XRISP_PR_DEBUG("xrisp pm probe start\n");
+
+	if (pdev->num_resources != 2 || !pdev->resource)
+		return -ENODEV;
+
+	g_ctl_pm.peri_base = pdev->resource[0].start;
+	g_ctl_pm.peri_size = resource_size(&pdev->resource[0]);
+	g_ctl_pm.m2_ctrl_base = pdev->resource[1].start;
+	g_ctl_pm.m2_ctrl_size = resource_size(&pdev->resource[1]);
 
 	g_ctl_pm.pm_dev = &pdev->dev;
 	g_ctl_pm.ocm_link_count = 0;

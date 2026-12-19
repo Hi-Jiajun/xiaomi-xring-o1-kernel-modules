@@ -83,6 +83,13 @@ struct sh_dts_conn_info {
 	uint16_t is_modem_exist;
 };
 
+struct sh_dts_sensor_group_hdr {
+	uint8_t index;
+	uint8_t child_count;
+	uint8_t dl_status;
+	uint8_t resv[5];
+};
+
 struct sh_dts_sensor_common_info {
 	uint16_t bus_speed_khz;
 	uint16_t chip_id_addr;
@@ -91,7 +98,9 @@ struct sh_dts_sensor_common_info {
 	uint8_t bus_num;
 	uint8_t slave_address;
 	uint8_t driver_id[SH_DRIVERID_LEN];
+	uint8_t preset;
 	uint8_t index;
+	uint8_t resv[7];
 };
 
 struct sh_dts_amg_info {
@@ -110,6 +119,13 @@ struct sh_dts_mag_info {
 
 	uint8_t orientation[3];
 	uint8_t resv[5];
+};
+
+struct sh_dts_als_info {
+	struct sh_dts_sensor_common_info common_info;
+	uint8_t irq_num;
+	uint8_t vsync_irq_num;
+	uint8_t resv[6];
 };
 
 struct sh_dts_ois_info {

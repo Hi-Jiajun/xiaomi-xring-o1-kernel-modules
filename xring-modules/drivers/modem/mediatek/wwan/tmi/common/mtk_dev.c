@@ -74,8 +74,11 @@ exit:
 
 void mtk_dev_exit(struct mtk_md_dev *mdev)
 {
-	mtk_fsm_evt_submit(mdev, FSM_EVT_DEV_RM, 0, NULL, 0,
-			   EVT_MODE_BLOCKING | EVT_MODE_TOHEAD);
+	if (!mtk_fsm_evt_submit(mdev, FSM_EVT_DEV_RM, 0, NULL, 0,
+				EVT_MODE_BLOCKING | EVT_MODE_TOHEAD)) {
+		mtk_fsm_pause(mdev);
+		mtk_fsm_start(mdev);
+	}
 	mtk_devlink_exit(mdev);
 	mtk_pm_exit_early(mdev);
 	mtk_data_exit(mdev);

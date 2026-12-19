@@ -109,11 +109,12 @@ int xrisp_parklens_sensor_power_down(struct cam_parklens_ctrl_t *parklens_s,
 				     struct cam_pm_dev *cam_pm,
 				     struct cam_power_setting *power_settings);
 
+struct csiphy_dev;
 int xrisp_power_sync_set(uint8_t status, uint8_t bitmask);
 int xrisp_power_sync_get(uint8_t bitmask);
 int xrisp_power_sync_clear(uint8_t bitmask);
 int xrisp_power_sync_clear_force(uint8_t bitmask);
-int xrisp_power_sync_init(struct device *dev);
+int xrisp_power_sync_init(struct csiphy_dev *csiphy);
 int xrisp_power_sync_exit(void);
 
 #endif /* XRISP_SENSOR_DEV_H */

@@ -221,6 +221,7 @@ static void update_restore_mode(struct dpu_idle_ctx *idle_ctx)
 
 	/* Everytime tmg enable need to notify dpu drv to config sw_start in next frame */
 	if ((idle_ctx->idle_policy & IDLE_P0_POWER_OFF) ||
+		(idle_ctx->idle_policy & IDLE_DSI_POWER_OFF) ||
 		(idle_ctx->idle_policy & IDLE_DSI_CLK_OFF))
 		idle_ctx->restore_mode |= RESTART_DPU_DISPLAY;
 
@@ -364,6 +365,7 @@ void dpu_idle_set_idle_policy(u32 idle_policy)
 {
 	struct dpu_idle_ctx *idle_ctx = dpu_get_idle_ctx();
 
+	idle_policy = dpu_idle_normalize_policy(idle_policy);
 	if (!idle_ctx->ops.check_idle_policy(idle_policy)) {
 		IDLE_INFO("idle_policy:0x%x is invalid\n", idle_policy);
 		return;
@@ -561,7 +563,7 @@ int dpu_idle_ctx_init(struct dpu_kms *dpu_kms)
 	}
 	dpu_idle_ops_register(idle_ctx);
 
-	idle_ctx->idle_policy = idle_ctx->pinfo->idle_policy;
+	idle_ctx->idle_policy = dpu_idle_normalize_policy(idle_ctx->pinfo->idle_policy);
 	idle_ctx->active = true;
 	idle_ctx->expire_count = 0; // will start counting after the first frame
 	idle_ctx->restore_mode = NO_NEED_RESTORE;

@@ -28,6 +28,7 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
+#include <asm/barrier.h>
 
 #include "../acore/fk-acore-define.h"
 #include "../common/fk-audio-cma.h"
@@ -69,8 +70,13 @@ bool fk_mbx_msg_is_empty(enum aud_mbx_ch_idx ch)
 	if (!mbx_head)
 		return true;
 
-	if (mbx_head->put_msg_cnt <= mbx_head->get_msg_cnt)
-		ret = true;
+	{
+		uint32_t put_cnt = READ_ONCE(mbx_head->put_msg_cnt);
+		uint32_t get_cnt = READ_ONCE(mbx_head->get_msg_cnt);
+
+		if ((int32_t)(put_cnt - get_cnt) <= 0)
+			ret = true;
+	}
 
 	return ret;
 }
@@ -304,55 +310,87 @@ int fk_mbx_msg_get(enum aud_mbx_ch_idx ch, void *msg)
 
 	mbx_ch_info = (struct aud_mbx_ch_info *)&mbx_drv_priv.mbx_info[ch];
 	mutex_lock(&mbx_ch_info->lock);
-	mbx_head = (struct aud_mbx_head *)mbx_ch_info->smem_vir_base;
+	mbx_head = (struct aud_mbx_head *)READ_ONCE(mbx_ch_info->smem_vir_base);
 	if (!mbx_head) {
 		mutex_unlock(&mbx_ch_info->lock);
 		return -ENODEV;
 	}
 
-	if ((mbx_head->get_msg_idx >= DSP_AP_MBX_BLK_NUM) ||
-		(mbx_head->mbx_blk_size != MBX_BLK_SIZE) ||
-		(mbx_head->mbx_blk_num == 0) ||
-		(mbx_head->mbx_blk_num > DSP_AP_MBX_BLK_NUM) ||
-		((mbx_head->get_msg_cnt + DSP_AP_MBX_BLK_NUM) <
-		mbx_head->put_msg_cnt)) {
-		uint32_t bad_idx = mbx_head->put_msg_idx;
-		uint32_t bad_sz = mbx_head->mbx_blk_size;
-		uint32_t bad_put = mbx_head->put_msg_cnt;
-		uint32_t bad_get = mbx_head->get_msg_cnt;
+	{
+		uint32_t get_idx = READ_ONCE(mbx_head->get_msg_idx);
+		uint16_t blk_size = READ_ONCE(mbx_head->mbx_blk_size);
+		uint16_t blk_num = READ_ONCE(mbx_head->mbx_blk_num);
+		uint32_t get_cnt = READ_ONCE(mbx_head->get_msg_cnt);
+		uint32_t put_cnt = READ_ONCE(mbx_head->put_msg_cnt);
 
-		mutex_unlock(&mbx_ch_info->lock);
-		AUD_LOG_ERR(AUD_COMM, "invalid idx(%d) size(%d) put(%d) get(%d)",
-			bad_idx, bad_sz, bad_put, bad_get);
-		return -1;
+		if ((get_idx < DSP_AP_MBX_BLK_NUM) &&
+		    (blk_size == MBX_BLK_SIZE) &&
+		    (blk_num != 0) &&
+		    (blk_num <= DSP_AP_MBX_BLK_NUM) &&
+		    (get_idx < blk_num) &&
+		    ((int32_t)(put_cnt - get_cnt) > (int32_t)blk_num)) {
+			mutex_unlock(&mbx_ch_info->lock);
+			usleep_range_state(1000, 1500, TASK_UNINTERRUPTIBLE);
+			rmb();
+			mutex_lock(&mbx_ch_info->lock);
+			mbx_head = (struct aud_mbx_head *)READ_ONCE(mbx_ch_info->smem_vir_base);
+			if (!mbx_head) {
+				mutex_unlock(&mbx_ch_info->lock);
+				return -ENODEV;
+			}
+			get_idx = READ_ONCE(mbx_head->get_msg_idx);
+			blk_size = READ_ONCE(mbx_head->mbx_blk_size);
+			blk_num = READ_ONCE(mbx_head->mbx_blk_num);
+			get_cnt = READ_ONCE(mbx_head->get_msg_cnt);
+			put_cnt = READ_ONCE(mbx_head->put_msg_cnt);
+		}
+
+		if ((get_idx >= DSP_AP_MBX_BLK_NUM) ||
+		    (blk_size != MBX_BLK_SIZE) ||
+		    (blk_num == 0) ||
+		    (blk_num > DSP_AP_MBX_BLK_NUM) ||
+		    (get_idx >= blk_num) ||
+		    ((int32_t)(put_cnt - get_cnt) > (int32_t)blk_num)) {
+			uint32_t bad_idx = READ_ONCE(mbx_head->put_msg_idx);
+
+			mutex_unlock(&mbx_ch_info->lock);
+			AUD_LOG_ERR(AUD_COMM, "invalid idx(%d) size(%d) put(%d) get(%d)",
+				bad_idx, blk_size, put_cnt, get_cnt);
+			return -1;
+		}
+
+		if ((int32_t)(put_cnt - get_cnt) <= 0) {
+			mutex_unlock(&mbx_ch_info->lock);
+			return -1;
+		}
+
+		/* Order header put_msg_cnt load before reading payload from ioremap_wc MBX_MEM */
+		dma_rmb();
+
+		msg_blk_ptr = (uint8_t *)mbx_head + sizeof(struct aud_mbx_head) +
+			(size_t)get_idx * MBX_BLK_SIZE;
+
+		/* copy message data from the share memory
+		 * Note: Exit atomic state to avoid entering sleep
+		 * when page fault occurs
+		 */
+		memcpy(msg, msg_blk_ptr, MBX_BLK_SIZE);
+
+		/*
+		 * Order payload memcpy loads before publishing either get_msg_idx
+		 * or get_msg_cnt on ARM64 ioremap_wc MBX_MEM (note fk_mbx_msg_is_full
+		 * inspects get_msg_idx as well as get_msg_cnt), then order
+		 * get_msg_idx ahead of get_msg_cnt.
+		 */
+		dma_mb();
+		WRITE_ONCE(mbx_head->get_msg_idx,
+			   (get_idx + 1U >= blk_num) ? 0U : (get_idx + 1U));
+		dma_wmb();
+		WRITE_ONCE(mbx_head->get_msg_cnt,
+			   (get_cnt == 0xFFFFFFFFU) ? 0U : (get_cnt + 1U));
+
+		ret = blk_size;
 	}
-
-	if (fk_mbx_msg_is_empty(ch) == true) {
-		mutex_unlock(&mbx_ch_info->lock);
-		return -1;
-	}
-
-	msg_blk_ptr = mbx_ch_info->smem_vir_base + sizeof(struct aud_mbx_head) +
-		mbx_head->get_msg_idx * mbx_head->mbx_blk_size;
-
-	/* copy message data from the share memory
-	 * Note: Exit atomic state to avoid entering sleep
-	 * when page fault occurs
-	 */
-	memcpy(msg, msg_blk_ptr, MBX_BLK_SIZE);
-
-	/* update get message count and index */
-	if (mbx_head->get_msg_cnt == 0xFFFFFFFF)
-		mbx_head->get_msg_cnt = 0;
-	else
-		mbx_head->get_msg_cnt++;
-
-	if (mbx_head->get_msg_idx == (mbx_head->mbx_blk_num - 1))
-		mbx_head->get_msg_idx = 0;
-	else
-		mbx_head->get_msg_idx++;
-
-	ret = mbx_head->mbx_blk_size;
 
 	mutex_unlock(&mbx_ch_info->lock);
 

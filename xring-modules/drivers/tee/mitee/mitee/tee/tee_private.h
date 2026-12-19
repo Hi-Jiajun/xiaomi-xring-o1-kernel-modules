@@ -28,6 +28,8 @@ struct tee_shm_pool {
 #define INT_MAX_VALUE               0x7FFFFFFF
 #define MAX_TPATH_LEN				512
 #define MAX_CA_PATH                 128
+#define TEE_SHM_ALLOC_FLAG_VMALLOC	0x006d656dU
+#define TEE_SHM_VMALLOC_MAX_SIZE	0xffff0000ULL
 
 /**
  * struct tee_device - TEE Device representation
@@ -70,5 +72,9 @@ void tee_device_put(struct tee_device *teedev);
 
 void teedev_ctx_get(struct tee_context *ctx);
 void teedev_ctx_put(struct tee_context *ctx);
+
+void *mitee_shm_vzalloc(unsigned long size);
+void mitee_shm_vfree(const void *addr);
+char *mitee_get_current_ca_path(char *tpath, int len);
 
 #endif /*TEE_PRIVATE_H*/

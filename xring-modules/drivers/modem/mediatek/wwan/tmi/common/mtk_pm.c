@@ -595,7 +595,11 @@ static int mtk_pm_suspend_device(struct mtk_md_dev *mdev, bool is_runtime)
 	MTK_INFO(mdev, "Suspend enter, is_runtime = %d, Suspend_cnt = %u\n",
 		 is_runtime, pm->suspend_cnt);
 
-	mtk_fsm_pause(mdev);
+	ret = mtk_fsm_pause(mdev);
+	if (ret) {
+		MTK_ERR(mdev, "Failed to pause fsm when suspend, ret = %d\n", ret);
+		return ret == -ETIMEDOUT ? -EBUSY : ret;
+	}
 
 	if (test_bit(PM_F_INIT, &pm->state)) {
 		MTK_INFO(mdev, "Suspend exit for fsm handshake not done or in EE!\n");

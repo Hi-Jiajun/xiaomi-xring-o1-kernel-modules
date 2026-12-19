@@ -107,5 +107,6 @@ struct dsi_ctrl_hw {
 
 int dsi_ctrl_hw_parse(struct platform_device *pdev,
 		struct dsi_ctrl_hw *ctrl_hw);
+void dsi_ctrl_hw_blk_unmap(struct dsi_ctrl_hw *ctrl_hw);
 
 #endif

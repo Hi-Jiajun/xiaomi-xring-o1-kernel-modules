@@ -173,7 +173,7 @@ struct xrisp_reg_map reg_map_list[XRISP_REG_MAX] = {
 	[ISP_CRG]     = { XRISP_ISP_CRG_BASE,      XRISP_ISP_CRG_SIZE,      1, NULL, "isp_crg"    },
 	[ISP_TOP]     = { XRISP_ISP_SC_BASE,       XRISP_ISP_SC_SIZE,       1, NULL, "isp_top"    },
 	[ISP_MCU_CTL] = { XRISP_ISP_MCU_CTRL_BASE, XRISP_ISP_MCU_CTRL_SIZE, 1, NULL, "isp_mcu_ctl"},
-	[ISP_NIC]     = { XRISP_ISP_NIC_BASE,      XRISP_ISP_NIC_BASE,      1, NULL, "isp_nic"    },
+	[ISP_NIC]     = { XRISP_ISP_NIC_BASE,      XRISP_ISP_NIC_SIZE,      1, NULL, "isp_nic"    },
 };
 
 static int xrisp_reg_read_smc(uint32_t addr)
@@ -581,7 +581,10 @@ static int xrisp_dma_reset(void)
 			&& xrisp_crg_get_gate_st(g_dma_list[i].gate_shift))
 			flags |= BIT(g_dma_list[i].module);
 	}
-	XRISP_PR_INFO("isp dma reset flags=0x%x", flags);
+	if (flags == 0x3c0f || flags == 0x3fff)
+		XRISP_PR_INFO("isp dma reset flags=0x%x", flags);
+	else
+		XRISP_PR_KEY("force isp dma reset flags=0x%x", flags);
 
 	arm_smccc_smc(FID_BL31_ISP_DMA_RESET, flags, 0, 0, 0, 0, 0, 0, &res);
 	if (res.a0) {
@@ -965,19 +968,6 @@ int xrisp_power_on(struct cam_rproc *xrisp_rproc)
 	struct scene_rate_info *scene_rate;
 	int status;
 
-	if (check_sec_scene(xrisp_rproc->scene)) {
-		if (xrisp_ca_context_build()) {
-			XRISP_PR_ERROR("isp ca context build failed");
-			return -EINVAL;
-		}
-
-		if (xrisp_ca_switch_mode(TA_SECMODE_ISP, TA_SECMODE_SAFE)) {
-			XRISP_PR_ERROR("isp switch safe_mode failed");
-			xrisp_ca_context_unbuild();
-			return -EINVAL;
-		}
-	}
-
 	xrisp_wakeup_lock_acquire(xrisp_rproc->xrisp_wakelock);
 
 	if (regulator_enable(xrisp_rproc->media2_rgltr)) {
@@ -1020,9 +1010,19 @@ int xrisp_power_on(struct cam_rproc *xrisp_rproc)
 	}
 
 	if (check_sec_scene(xrisp_rproc->scene)) {
+		if (xrisp_ca_context_build()) {
+			XRISP_PR_ERROR("isp ca context build failed");
+			goto isp_smmu_power_off;
+		}
+
+		if (xrisp_ca_switch_mode(TA_SECMODE_ISP, TA_SECMODE_SAFE)) {
+			XRISP_PR_ERROR("isp switch safe_mode failed");
+			goto ca_context_unbuild;
+		}
+
 		if (xrisp_ca_attach(true)) {
 			XRISP_PR_ERROR("isp ca smmu_attach failed");
-			goto isp_smmu_power_off;
+			goto ca_switch_unsafe;
 		}
 	}
 
@@ -1033,6 +1033,11 @@ int xrisp_power_on(struct cam_rproc *xrisp_rproc)
 	XRISP_PR_DEBUG("power on finish");
 	return 0;
 
+ca_switch_unsafe:
+	if (check_sec_scene(xrisp_rproc->scene))
+		xrisp_ca_switch_mode(TA_SECMODE_ISP, TA_SECMODE_UNSAFE);
+ca_context_unbuild:
+	xrisp_ca_context_unbuild();
 isp_smmu_power_off:
 	xrisp_smmu_power_off(xrisp_rproc);
 
@@ -1053,10 +1058,6 @@ media2_rgltr_release:
 	XRISP_PR_ERROR("media2 rgltr release");
 power_on_fail:
 	xrisp_wakeup_lock_release(xrisp_rproc->xrisp_wakelock);
-	if (check_sec_scene(xrisp_rproc->scene)) {
-		xrisp_ca_switch_mode(TA_SECMODE_ISP, TA_SECMODE_UNSAFE);
-		xrisp_ca_context_unbuild();
-	}
 	XRISP_PR_ERROR("isp power on failed");
 	return -EINVAL;
 }
@@ -1066,8 +1067,11 @@ void xrisp_power_off(struct cam_rproc *xrisp_rproc)
 	unsigned long rsstotal;
 	struct task_struct *task;
 
-	if (check_sec_scene(xrisp_rproc->scene))
+	if (check_sec_scene(xrisp_rproc->scene)) {
 		xrisp_ca_attach(false);
+		xrisp_ca_switch_mode(TA_SECMODE_ISP, TA_SECMODE_UNSAFE);
+		xrisp_ca_context_unbuild();
+	}
 	xrisp_smmu_power_off(xrisp_rproc);
 	xrisp_be_ocm_unlink_reap();
 	xrisp_pipe_rgltr_release();
@@ -1077,11 +1081,6 @@ void xrisp_power_off(struct cam_rproc *xrisp_rproc)
 	regulator_disable(xrisp_rproc->media2_rgltr);
 
 	xrisp_wakeup_lock_release(xrisp_rproc->xrisp_wakelock);
-
-	if (check_sec_scene(xrisp_rproc->scene)) {
-		xrisp_ca_switch_mode(TA_SECMODE_ISP, TA_SECMODE_UNSAFE);
-		xrisp_ca_context_unbuild();
-	}
 
 	if (g_provider_pid)
 		task = find_task_by_vpid(g_provider_pid);
@@ -1151,8 +1150,8 @@ static int xrisp_rproc_start(struct rproc *rproc)
 	ret = wait_for_completion_timeout(&xrisp_rproc->boot_complete,
 					  msecs_to_jiffies(boot_timeout_ms));
 	if (ret) {
-		XRISP_PR_INFO("boot completion wait %llu ms",
-			      boot_timeout_ms - jiffies_to_msecs(ret));
+		XRISP_PR_KEY("boot completion wait %llu ms",
+			     boot_timeout_ms - jiffies_to_msecs(ret));
 	} else {
 		XRISP_PR_ERROR("boot timeout");
 		ret = -ETIMEDOUT;
@@ -1583,7 +1582,7 @@ dma_free:
 	return ret;
 }
 
-static int xrisp_of_parse_device_addres(struct device_node *np, struct cam_device_address *dev_addr)
+static int xrisp_of_parse_device_address(struct device_node *np, struct cam_device_address *dev_addr)
 {
 	int ret = 0;
 	int len;
@@ -1632,11 +1631,6 @@ static int xrisp_provider_buf_ssmmu_map_thread(void *data)
 
 static int xrisp_provider_buf_ssmmu_map_thread_stop(struct task_struct *thread, int timeout)
 {
-	if (!thread || thread->__state == TASK_DEAD) {
-		XRISP_PR_WARN("thread is not running");
-		return -EINVAL;
-	}
-
 	atomic_set(&g_xrproc->ssmmu_th_stop, 1);
 
 	if (timeout) {
@@ -1721,7 +1715,7 @@ static int xrisp_rproc_prepare(struct rproc *rproc)
 
 	of_phandle_iterator_init(&it, np, "xring,device-address", NULL, 0);
 	while (of_phandle_iterator_next(&it) == 0) {
-		ret = xrisp_of_parse_device_addres(it.node, &dev_addr);
+		ret = xrisp_of_parse_device_address(it.node, &dev_addr);
 		if (ret) {
 			XRISP_PR_ERROR("%pOF: parse fail", it.node);
 			goto unload_fw;
@@ -1897,22 +1891,37 @@ static void xrisp_rproc_kick(struct rproc *rproc, int vqid)
 {
 	int ret = 0;
 	struct cam_rproc *xrisp_rproc = rproc->priv;
-	uint32_t msg[2] = {
-		XRISP_RPROC_MSG_KICK,
-		vqid
+	struct {
+		uint32_t cmd;
+		uint32_t vqid;
+		uint64_t ts_us;
+	} msg = {
+		.cmd = XRISP_RPROC_MSG_KICK,
+		.vqid = (uint32_t)vqid,
+		.ts_us = 0,
 	};
+	uint64_t send_ts_us;
+	uint64_t delta_us;
 
-	// XRISP_PR_DEBUG("rproc kikc vqid %d", vqid);
+	if (vqid == 0)
+		return;
+
+	send_ts_us = xr_timestamp_gettime() / 1000;
+	msg.ts_us = send_ts_us;
+
 	if (xrisp_rproc->skip_first_kick) {
 		XRISP_PR_INFO("skip first kick");
 		xrisp_rproc->skip_first_kick = false;
 		return;
 	}
 
-	ret = xrisp_rproc_mbox_send_sync(msg, sizeof(msg));
+	ret = xrisp_rproc_mbox_send_sync((unsigned int *)&msg, sizeof(msg));
 	if (ret)
 		XRISP_PR_ERROR("kick fail ret = %d", ret);
 
+	delta_us = (xr_timestamp_gettime() / 1000) - send_ts_us;
+	if (delta_us > 8000)
+		XRISP_PR_WARN("ipc trace: ipc trace: mbox ap2fw long time %lluus\n", delta_us);
 }
 
 static void *xrisp_rproc_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
@@ -2260,7 +2269,7 @@ void xrisp_rproc_rpmsg_work(struct work_struct *work)
 	xrisp_rproc_vq_interrupt(g_xrproc, 1);
 	kick_use = ktime_ms_delta(ktime_get(), g_xrproc->kick_time);
 	if (kick_use > 10)
-		XRISP_PR_INFO("rpmsg work use long time %lld ms", kick_use);
+		XRISP_PR_WARN("rpmsg work sched long time %lld ms", kick_use);
 }
 
 void xrisp_rproc_boot_complete(void *priv, void *data)
@@ -2283,7 +2292,7 @@ int xrisp_rpmsg_wait_complete(uint32_t times)
 	timeout = wait_for_completion_timeout(&g_xrproc->rpmsg_complete,
 					      msecs_to_jiffies(times));
 	if (timeout)
-		XRISP_PR_DEBUG("rpmsg complete use time %d ms", times - jiffies_to_msecs(timeout));
+		XRISP_PR_KEY("rpmsg complete use time %d ms", times - jiffies_to_msecs(timeout));
 	else {
 		XRISP_PR_ERROR("rpmsg ept timeout");
 		return -EINVAL;
@@ -2307,8 +2316,8 @@ int xrisp_rproc_boot(uint32_t scene)
 		return -ENODEV;
 
 	power_cnt = atomic_read(&g_xrproc->rproc->power);
-	XRISP_PR_INFO("xrisp rproc scene = %d, state = %d, power_cnt=%d, attach_mode = %d", scene,
-		      g_xrproc->rproc->state, power_cnt, g_xrproc->attach_mode);
+	XRISP_PR_KEY("xrisp rproc scene = %d, state = %d, power_cnt=%d, attach_mode = %d", scene,
+		     g_xrproc->rproc->state, power_cnt, g_xrproc->attach_mode);
 
 	if (power_cnt > 0) {
 		XRISP_PR_WARN("isp already power on, exit");
@@ -2348,8 +2357,8 @@ int xrisp_rproc_shutdown(void)
 		return -EBUSY;
 	}
 
-	XRISP_PR_INFO("xrisp rproc scene =%d, state = %d, power_cnt=%d, attach_mode = %d",
-		      g_xrproc->scene, g_xrproc->rproc->state, power_cnt, g_xrproc->attach_mode);
+	XRISP_PR_KEY("xrisp rproc scene =%d, state = %d, power_cnt=%d, attach_mode = %d",
+		     g_xrproc->scene, g_xrproc->rproc->state, power_cnt, g_xrproc->attach_mode);
 
 	if (check_isp_attach_boot(g_xrproc->scene) && g_xrproc->rproc->state == RPROC_ATTACHED) {
 		ret = rproc_detach(g_xrproc->rproc);
@@ -2710,11 +2719,19 @@ __maybe_unused static void xrisp_rproc_reserve_cma_free(struct cam_rproc *xrisp_
 static int xrisp_rproc_probe(struct platform_device *pdev)
 {
 	int ret = 0;
+	uint32_t i = 0;
 	struct cam_rproc *xrisp_rproc;
 	struct rproc *rproc;
 	const char *fw_name;
 
 	XRISP_PR_INFO("probe start");
+
+	if (pdev->resource) {
+		for (i = 0; i < pdev->num_resources && i < ARRAY_SIZE(reg_map_list); i++) {
+			reg_map_list[i].addr = (uint32_t)pdev->resource[i].start;
+			reg_map_list[i].size = (uint32_t)resource_size(&pdev->resource[i]);
+		}
+	}
 
 	ret = xring_isp_reg_iomap(reg_map_list, ARRAY_SIZE(reg_map_list));
 	if (ret)

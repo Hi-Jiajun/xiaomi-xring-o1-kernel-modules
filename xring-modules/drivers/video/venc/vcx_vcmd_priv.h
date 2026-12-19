@@ -70,7 +70,6 @@ extern "C" {
 #include <linux/ioctl.h> /* needed for the _IOW etc stuff used later */
 #include <linux/types.h>
 #include <linux/version.h>
-#include <linux/miscdevice.h>
 #include <linux/platform_device.h>
 #include <linux/dma-buf.h>
 #include <linux/kfifo.h>
@@ -130,6 +129,16 @@ extern "C" {
 #define CMDBUF_EXE_STATUS_BUSERR  (2)
 #define CMDBUF_EXE_STATUS_ABORTED (3)
 
+enum cmdbuf_slot_state {
+	CMDBUF_SLOT_FREE = 0,
+	CMDBUF_SLOT_RESERVED,
+	CMDBUF_SLOT_LINKING,
+	CMDBUF_SLOT_LINKED,
+	CMDBUF_SLOT_DETACHED,
+	CMDBUF_SLOT_REMOVING,
+	CMDBUF_SLOT_RELEASING,
+};
+
 #define _GET_PO(filp)	((struct proc_obj *)((struct vcmd_priv_ctx *)filp->private_data)->po)
 
 #define CMDBUF_OFF(id)            ((id) * SLOT_SIZE_CMDBUF)
@@ -150,10 +159,25 @@ extern "C" {
 #define UFBC_INTR_SRC_BIT                        (12)
 #define ABNORMAL_IRQ_BIT_MASK(A)                 ((A)+16)
 #define ENC_ABNORMAL_IRQ_MASK                    \
-	(1 << ABNORMAL_IRQ_BIT_MASK(ENC_INTR_SRC_BIT))
+	(1U << ABNORMAL_IRQ_BIT_MASK(ENC_INTR_SRC_BIT))
 #define UFBC_ABNORMAL_IRQ_MASK                    \
-	(1 << ABNORMAL_IRQ_BIT_MASK(UFBC_INTR_SRC_BIT))
+	(1U << ABNORMAL_IRQ_BIT_MASK(UFBC_INTR_SRC_BIT))
 #define ABN_IRQ_SCHEDULE_SLICE_RDY               0x1
+#define ABN_IRQ_SCHEDULE_BUS_ERR                 0x2
+
+/* VC9000E swreg[1] (0x004) RW1C status bits and swreg[5] (0x014) core enable */
+#define VCE_STATUS_BURST_CNT_UNDERFLOW           (1U << 26)
+#define VCE_STATUS_FATAL_IRQ_MASK                (ASIC_STATUS_ERROR | \
+						  ASIC_STATUS_BUFF_FULL | \
+						  ASIC_STATUS_HW_TIMEOUT | \
+						  ASIC_STATUS_FUSE_ERROR | \
+						  VCE_STATUS_BURST_CNT_UNDERFLOW)
+#define VCE_STATUS_EXTRA_ERR_MASK                (ASIC_STATUS_HW_RESET | \
+						  0x0400U | \
+						  0xF0000000U)
+#define VC9000E_CTRL_ENC_E                       (0x1U)
+#define VC9000E_SLICE_RDY_CLR_MASK               (0x0FFFF903U)
+#define VC9000E_LINE_BUF_CLR_MASK                (0x0FFFF883U)
 
 enum {
 	DUMP_REGISTER_LEVEL_VERBOSE = 0,			//dump all registers in isr
@@ -178,13 +202,14 @@ enum {
 	VCMD_ABORT_STATE        = 16 * 4,   //bit 0: start trigger, bit 3: abort mode
 	VCMD_INTERRUPT_TRIGGER  = 17 * 4,   //whether vcmd has triggered an interrupt
 	VCMD_INTERRUPT_ENABLE   = 18 * 4,   //whether vcmd interrupt can be sent to cpu
-	VCMD_INTERRUPT_GATE     = 2 * 4,    //whether IPs interrupt can be sent to cpu
+	VCMD_INTERRUPT_GATE     = 25 * 4,   //0x64: whether IPs interrupt can be sent to cpu
 };
 
 /*offset of vc9000e register*/
 enum {
 	/*bit 0: */
 	VC9000E_INTERRUPT            = 1 * 4,
+	VC9000E_CTRL_ENABLE          = 5 * 4,
 	VC9000E_OUTPUT_BUFFER_LSB    = 8 * 4,
 	VC9000E_SIZETBL_BUFFER_LSB   = 10 * 4,
 	VC9000E_INPUT_Y_BUFFER_LSB   = 12 * 4,
@@ -228,8 +253,6 @@ int venc_pdev_init(struct platform_device *pdev, void **_vcmd_mgr);
 int venc_pdev_deinit(struct platform_device *pdev);
 int venc_driver_init(void **_vcmd_mgr);
 static int venc_driver_deinit(struct device *dev);
-static int venc_misc_register(void);
-static void venc_misc_deregister(void);
 static int _vcmd_alloc_dma_mem(void);
 static void _vcmd_free_dma_mem(void);
 int hantroenc_reset(struct device *dev, bool vcmd_enc);
@@ -246,7 +269,7 @@ int hantroenc_reset(struct device *dev, bool vcmd_enc);
 #define CMDBUF_ID_CHECK(id)                      \
 	({                                           \
 		int valid = 0;                           \
-		if ((id) >= SLOT_NUM_CMDBUF) {           \
+		if ((u32)(id) >= SLOT_NUM_CMDBUF) {           \
 			vcmd_klog(LOGLVL_ERROR, "%s: error cmdbuf id!\n", __func__); \
 			valid = -1;                                                  \
 		}                                                                \
@@ -320,12 +343,18 @@ struct proc_obj {
 	struct file *filp;
 	struct bi_list job_done_list;
 	u32 in_wait;		/* user is waiting for a specified cmdbuf run done */
+	u8 abi_mode;		/* XRING_K5_VENC_ABI_{UNKNOWN,LEGACY_48B,OS4_64B} */
 };
 
 struct buf_info{
 	unsigned long iova;
 	unsigned long offset;
 	u32 *va;
+	struct dma_buf *dma_buf;
+	struct iosys_map map;
+};
+
+struct venc_sizetbl_unmap {
 	struct dma_buf *dma_buf;
 	struct iosys_map map;
 };
@@ -399,6 +428,10 @@ struct cmdbuf_obj {
 	u8 jmp_ie;
 	/* the cmdbuf is occupied (1) or not (in free_obj_list). */
 	u8 is_occupied;
+	/* per-slot leaf lock (always irqsave) serializing lifecycle & sizeTbl_buf */
+	spinlock_t slot_lock;
+	u64 slot_gen;
+	u8 slot_state;
 	/* current CMDBUF physical address. */
 	addr_t cmd_pa;
 	/*current status CMDBUF physical address.*/
@@ -534,6 +567,7 @@ struct hantrovcmd_dev {
 	u32 init_cmd_idx;	//for setting init cmd
 
 	u32 aborted_cmdbuf_id;
+	u32 abort_waiters;
 
 	u8 mmu_enable;
 
@@ -650,12 +684,17 @@ typedef struct {
 
 void dump_brief_regs(struct hantrovcmd_dev *dev, u32 dump);
 void vcmd_start(struct hantrovcmd_dev *dev);
+#ifdef SUPPORT_WATCHDOG
+void _vcmd_watchdog_pause(struct hantrovcmd_dev *dev);
+#endif
 
 
 struct vcmd_priv_ctx {
 	void *vcmd_mgr;
 	/* process object */
 	void *po;
+	bool power_acquired;
+	bool venc_subsys_acquired;
 };
 
 #define RREG_ADDR_INC			(0)

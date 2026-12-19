@@ -21,6 +21,8 @@
 
 struct dp_power;
 struct dp_display;
+struct device;
+struct regulator;
 
 enum dp_power_state {
 	DP_POWER_STATE_OFF,
@@ -84,10 +86,13 @@ struct dp_power {
 
 	struct dp_display *display;
 
+	struct regulator *media1_supply;
+
 	struct dp_power_funcs *funcs;
 };
 
-int dp_power_init(struct dp_display *display, struct dp_power **power);
+int dp_power_init(struct dp_display *display, struct device *dev,
+		struct dp_power **power);
 void dp_power_deinit(struct dp_power *power);
 
 #endif

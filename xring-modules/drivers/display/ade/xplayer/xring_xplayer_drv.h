@@ -29,6 +29,12 @@
 #include "xring_xplayer_utils.h"
 
 #define XPLAYER_DEV_NAME "xplayer"
+/* Must match MAX_VIDEO_TLB_COUNT in graphics/dpu_hw/dpu/dpu_hw_common.h (20). */
+#define XPLAYER_WFD_TLB_MAX 20
+#ifdef MAX_VIDEO_TLB_COUNT
+_Static_assert(XPLAYER_WFD_TLB_MAX == MAX_VIDEO_TLB_COUNT,
+		"XPLAYER_WFD_TLB_MAX must match MAX_VIDEO_TLB_COUNT");
+#endif
 
 #define xplayer_check_and_return(condition, ret, msg, ...) \
 	do { \
@@ -100,8 +106,10 @@ struct platform_device *xplayer_get_device(void);
 
 struct xplayer_data *xplayer_get_priv(void);
 void xplayer_put_priv(struct xplayer_data *priv);
-
 struct dma_buf;
+int xplayer_sink_enqueue_buf(struct xplayer_data *priv, struct dma_buf *buf,
+		int tlb_index, const struct xplayer_iommu_format_info *iommu_info);
+
 struct sg_table;
 
 extern void dpu_wfd_sink_init(void);

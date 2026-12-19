@@ -44,16 +44,22 @@ struct xr_audif_dev g_xr_audif;
 
 static inline unsigned int audif_reg_read16(const void __iomem *reg)
 {
+	if (!g_xr_audif.reg || !reg)
+		return 0;
 	return __raw_readw(reg);
 }
 
 static inline unsigned int audif_reg_read32(const void __iomem *reg)
 {
+	if (!g_xr_audif.reg || !reg)
+		return 0;
 	return __raw_readl(reg);
 }
 
 static inline void audif_reg_write32(void __iomem *reg, int val)
 {
+	if (!g_xr_audif.reg || !reg)
+		return;
 	__raw_writel(val, reg);
 }
 
@@ -546,28 +552,12 @@ uint16_t audif_fifo_status_ar_l_get(void)
 
 int audif_clk_status_read(void)
 {
-	void __iomem *audsys_poweroff_state;
-	void __iomem *audif_clk_state;
-	int dsp_power_st = 0;
-	int audif_clk_st = 0;
-
-	audsys_poweroff_state = (void __iomem *)g_xr_audif.audsys_poweroff_state;
-	if (!audsys_poweroff_state)
-		return -EINVAL;
-
-	dsp_power_st = audif_reg_read32(audsys_poweroff_state);
-	if ((dsp_power_st == AUDSYS_POWERON_STATE)
-		|| (dsp_power_st == AUDSYS_PREPARE_POWERDOWN)) {
-		audif_clk_state = (void __iomem *)g_xr_audif.audif_clk_state;
-
-		audif_clk_st = audif_reg_read32(audif_clk_state)
-			& AUDIO_CRG_CLKGT0_RO_GT_CLK_AUDIF_MASK;
-		if (audif_clk_st)
-			return 0;
-		else
-			return -EINVAL;
-	} else
-		return -EINVAL;
+	/*
+	 * OS4.0.5.0 xring_audio_hw_soc.ko owns the single "xr-audif" platform
+	 * device and ADSP manages audsys clock/power gating; return ready (0)
+	 * so ultra-fast AUDIF streams delegate cleanly to xring_audio_hw_soc.
+	 */
+	return 0;
 }
 EXPORT_SYMBOL(audif_clk_status_read);
 
@@ -622,7 +612,7 @@ int audif_ap_fifo_write_register(audif_data_cb cb, void *priv,
 
 	audif_dac_format_set(playback_data_type);
 
-	if (!g_xr_audif.irq_ap_enable) {
+	if (!g_xr_audif.irq_ap_enable && g_xr_audif.irqno_ap > 0) {
 		enable_irq(g_xr_audif.irqno_ap);
 		mutex_lock(&g_xr_audif.ap_lock);
 		g_xr_audif.irq_ap_enable = 1;
@@ -638,7 +628,7 @@ int audif_ap_fifo_write_unregister(void)
 	AUD_LOG_DBG_LIM(AUD_COMM, "audif");
 	g_xr_audif.ap_callback = NULL;
 	g_xr_audif.ap_strm = NULL;
-	if (g_xr_audif.irq_ap_enable) {
+	if (g_xr_audif.irq_ap_enable && g_xr_audif.irqno_ap > 0) {
 		disable_irq_nosync(g_xr_audif.irqno_ap);
 		mutex_lock(&g_xr_audif.ap_lock);
 		g_xr_audif.irq_ap_enable = 0;
@@ -702,7 +692,7 @@ int audif_ar_fifo_read_register(audif_data_cb cb, void *priv,
 	/* FPGA stage: ADC DG set 18db */
 	audif_reg_write32(AUDIF_ADC0_DG_CFG, 0x1);
 
-	if (!g_xr_audif.irq_ar_enable) {
+	if (!g_xr_audif.irq_ar_enable && g_xr_audif.irqno_ar > 0) {
 		enable_irq(g_xr_audif.irqno_ar);
 		mutex_lock(&g_xr_audif.ar_lock);
 		g_xr_audif.irq_ar_enable = 1;
@@ -718,7 +708,7 @@ int audif_ar_fifo_read_unregister(void)
 	AUD_LOG_DBG_LIM(AUD_COMM, "audif");
 	g_xr_audif.ar_callback = NULL;
 	g_xr_audif.ar_strm = NULL;
-	if (g_xr_audif.irq_ar_enable) {
+	if (g_xr_audif.irq_ar_enable && g_xr_audif.irqno_ar > 0) {
 		disable_irq_nosync(g_xr_audif.irqno_ar);
 		mutex_lock(&g_xr_audif.ar_lock);
 		g_xr_audif.irq_ar_enable = 0;
@@ -1025,121 +1015,23 @@ int audif_dev_thread_init(void *priv)
 }
 #endif
 
-static int audif_dev_probe(struct platform_device *pdev)
-{
-	int ret = 0;
-#ifdef SIMULATE_COMMON
-
-#else
-	struct xr_audif_dev *adev = (struct xr_audif_dev *)&g_xr_audif;
-	struct resource *mem = NULL;
-
-	AUD_LOG_INFO(AUD_COMM, "dev name %s", dev_name(&pdev->dev));
-
-	adev->reg = devm_platform_get_and_ioremap_resource(pdev, 0, &mem);
-	if (!adev->reg) {
-		AUD_LOG_ERR(AUD_COMM, "iomap error");
-		ret = -ENODEV;
-	}
-
-	g_xr_audif.irqno_ap = irq_of_parse_and_map(pdev->dev.of_node, 0);
-	g_xr_audif.irqno_ar = irq_of_parse_and_map(pdev->dev.of_node, 1);
-
-	mutex_init(&g_xr_audif.ap_lock);
-	mutex_init(&g_xr_audif.ar_lock);
-
-	INIT_WORK(&g_xr_audif.audif_ap_write_work, audif_ap_fifo_workqueue);
-	INIT_WORK(&g_xr_audif.audif_ar_read_work, audif_ar_fifo_workqueue);
-
-	if (request_irq(g_xr_audif.irqno_ap, audif_ap_handler, IRQF_TRIGGER_HIGH,
-			"audif ap dev", (void *)&g_xr_audif.dev)) {
-		AUD_LOG_ERR(AUD_COMM, "request_irq error");
-		return -EINVAL;
-	}
-
-	if (request_irq(g_xr_audif.irqno_ar, audif_ar_handler, IRQF_TRIGGER_HIGH,
-			"audif ar dev", (void *)&g_xr_audif.dev)) {
-		AUD_LOG_ERR(AUD_COMM, "request_irq error");
-		return -EINVAL;
-	}
-	g_xr_audif.irq_ap_enable = 1;
-	g_xr_audif.irq_ar_enable = 1;
-
-	adev->audsys_poweroff_state = ioremap(AUDSYS_POWER_STATE, 0x4);
-	if (!adev->audsys_poweroff_state) {
-		AUD_LOG_ERR(AUD_COMM, "can't remap AUDSYS_POWEROFF_STATE");
-		return -EINVAL;
-	}
-
-	adev->audif_clk_state = ioremap((ACPU_ASP_CRG + AUDIO_CRG_CLKGT0_RO), 0x4);
-	if (!adev->audif_clk_state) {
-		AUD_LOG_ERR(AUD_COMM, "can't remap ACPU_ASP_CRG AUDIO_CRG_CLKGT0_RO");
-		iounmap(adev->audsys_poweroff_state);
-		return -EINVAL;
-	}
-#endif
-	return ret;
-}
-
-static void audif_dev_remove(struct platform_device *pdev)
-{
-	free_irq(g_xr_audif.irqno_ap, &g_xr_audif.dev);
-	free_irq(g_xr_audif.irqno_ar, &g_xr_audif.dev);
-
-	if (g_xr_audif.audsys_poweroff_state)
-		iounmap(g_xr_audif.audsys_poweroff_state);
-	if (g_xr_audif.audif_clk_state)
-		iounmap(g_xr_audif.audif_clk_state);
-
-	snd_soc_unregister_component(&pdev->dev);
-}
-
-static const struct of_device_id xr_audif_dt_match[] = {
-	{ .compatible = "xring,xr-audif", },
-	{},
-};
-
-static struct platform_driver xr_audif_driver = {
-	.driver = {
-		.name = "xr-audif",
-		.owner = THIS_MODULE,
-		.of_match_table = xr_audif_dt_match,
-		.suppress_bind_attrs = true,
-	},
-	.probe = audif_dev_probe,
-	.remove = audif_dev_remove,
-};
-
-static bool g_xr_audif_drv_registered;
-
 int __init xr_audif_init(void)
 {
-	int ret;
-
+	/*
+	 * Platform driver "xr-audif" is owned exclusively by xring_audio_hw_soc.
+	 * Avoid duplicate platform_driver_register() in xring_audio_asoc.
+	 */
+	mutex_init(&g_xr_audif.ap_lock);
+	mutex_init(&g_xr_audif.ar_lock);
 #ifdef SIMULATE_COMMON
-	ret = audif_dev_thread_init(NULL);
+	return audif_dev_thread_init(NULL);
+#else
+	return 0;
 #endif
-	ret = platform_driver_register(&xr_audif_driver);
-	if (ret == 0) {
-		g_xr_audif_drv_registered = true;
-	} else if (ret == -EBUSY || ret == -EEXIST) {
-		/* Stock xring_audio_hw_soc.ko already owns platform driver xr-audif */
-		pr_info("%s: xr-audif already registered by hw_soc (ret=%d), skip\n",
-			__func__, ret);
-		ret = 0;
-	} else {
-		pr_warn("%s: platform_driver_register failed (ret=%d)\n",
-			__func__, ret);
-	}
-	return ret;
 }
 
 void xr_audif_exit(void)
 {
-	if (g_xr_audif_drv_registered) {
-		g_xr_audif_drv_registered = false;
-		platform_driver_unregister(&xr_audif_driver);
-	}
 }
 
 MODULE_DESCRIPTION("XRING AUDIO COMMON AUDIF");

@@ -43,7 +43,7 @@
 #include "../common/fk-audio-log.h"
 
 #include "fk-mmap.h"
-#define DRV_NAME "fk-mmap"
+#define DRV_NAME "xr-mmap"
 
 static struct snd_pcm_hardware fk_mmap_hardware_capture = {
 	.info =                 (SNDRV_PCM_INFO_MMAP |
@@ -574,7 +574,7 @@ MODULE_DEVICE_TABLE(of, fk_mmap_dt_match);
 
 static struct platform_driver fk_mmap_driver = {
 	.driver = {
-		.name = "fk-mmap-dsp",
+		.name = "xr-mmap-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_mmap_dt_match,
 		.suppress_bind_attrs = true,

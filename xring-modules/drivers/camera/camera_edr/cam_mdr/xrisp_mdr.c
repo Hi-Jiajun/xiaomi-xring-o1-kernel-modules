@@ -15,30 +15,32 @@
 void mdr_isp_dump(u32 modid, u32 etype, u64 coreid, char *log_path,
 			pfn_cb_dump_done pfn_cb, void *data)
 {
-	char path[256] = {0};
+	struct edr_node *edr = READ_ONCE(edr_data);
+	char path[256] = { 0 };
+	char base_name[sizeof(new_event.logpath)] = { 0 };
+	char *last_slash;
+	size_t len;
 
 	if (log_path == NULL)
 		return;
 
-	strscpy(path, log_path, sizeof(path) - 1);
-	int len = strlen(path);
+	strscpy(path, log_path, sizeof(path));
+	len = strnlen(path, sizeof(path) - 1);
 
-	if (path[len - 1] == '/')
-		path[len - 1] = '\0';
+	while (len > 0 && path[len - 1] == '/')
+		path[--len] = '\0';
 
-	char *last_slash = strrchr(path, '/');
+	last_slash = strrchr(path, '/');
+	if (last_slash != NULL)
+		strscpy(base_name, last_slash + 1, sizeof(base_name));
+	else
+		strscpy(base_name, path, sizeof(base_name));
 
-	if (last_slash != NULL) {
-		strscpy(new_event.logpath, last_slash + 1, sizeof(new_event.logpath) - 1);
-		new_event.logpath[sizeof(new_event.logpath) - 1] = '\0';
-	} else {
-		strscpy(new_event.logpath, path, sizeof(new_event.logpath) - 1);
-		new_event.logpath[sizeof(new_event.logpath) - 1] = '\0';
-	}
+	(void)xrisp_edr_attach_logpath(modid, base_name);
+	edr_info("log_path [%s] path[%s]", log_path, base_name);
 
-	edr_info("log_path [%s] path[%s]", log_path, new_event.logpath);
-
-	wake_up_interruptible(&wq);
+	if (edr)
+		wake_up_interruptible(&edr->wq);
 }
 
 void mdr_isp_reset(u32 modid, u32 etype, u64 coreid, void *data)

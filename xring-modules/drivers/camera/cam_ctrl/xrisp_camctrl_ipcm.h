@@ -13,6 +13,8 @@
 
 #define IPC_MAX_USE_TIME_US	(50000)
 #define MEMPOOL_WORK_ENTITY_MAX (16)
+#define XRISP_RPMSG_HDR_LEN	(9)
+#define XRISP_RPMSG_TIMEOUT_US	(10000)
 
 #define TOPIC_LOG	     (0x01)
 #define TOPIC_PPM	     (0x02)

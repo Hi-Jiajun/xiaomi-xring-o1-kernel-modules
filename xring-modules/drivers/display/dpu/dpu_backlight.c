@@ -29,15 +29,23 @@ static int dpu_backlight_device_update_status(struct backlight_device *bd)
 	int brightness;
 	int ret;
 
+	if (bd == NULL)
+		return -EINVAL;
+
 	brightness = bd->props.brightness;
+	if (brightness < 0 || brightness > bd->props.max_brightness)
+		return -EINVAL;
 
 	display = bl_get_data(bd);
 	if (display == NULL || display->panel == NULL)
 		return -EINVAL;
 
 	ret = dsi_display_backlight_set(display, brightness, USE_CPU);
-	if (ret)
-		DPU_ERROR("unable to set backlight\n");
+	if (ret) {
+		DPU_ERROR("unable to set backlight (brightness=%d, ret=%d)\n",
+			brightness, ret);
+		bd->props.brightness = display->panel->panel_info.bl_config.current_brightness;
+	}
 
 	return ret;
 }
@@ -80,9 +88,12 @@ int dpu_backlight_init(struct dsi_display *display, struct drm_device *dev,
 	display->bl_device = backlight_device_register(bl_node_name, dev->dev, display,
 			&dpu_backlight_device_ops, &props);
 	if (IS_ERR_OR_NULL(display->bl_device)) {
-		DSI_ERROR("Failed to register backlight: %ld\n",
-				PTR_ERR(display->bl_device));
-		return -ENODEV;
+		int err = IS_ERR(display->bl_device) ? PTR_ERR(display->bl_device) : -ENODEV;
+
+		DSI_ERROR("Failed to register backlight: %d\n", err);
+		display->bl_device = NULL;
+		display->panel->bl_device = NULL;
+		return err;
 	}
 
 	display->panel->bl_device = display->bl_device;
@@ -91,8 +102,13 @@ int dpu_backlight_init(struct dsi_display *display, struct drm_device *dev,
 
 void dpu_backlight_deinit(struct dsi_display *display)
 {
-	backlight_device_unregister(display->bl_device);
-	display->panel->bl_device = NULL;
+	if (!display)
+		return;
+	if (!IS_ERR_OR_NULL(display->bl_device))
+		backlight_device_unregister(display->bl_device);
+	display->bl_device = NULL;
+	if (display->panel)
+		display->panel->bl_device = NULL;
 }
 
 int dpu_backlight_parse_bl_info(struct dsi_backlight_config *config,

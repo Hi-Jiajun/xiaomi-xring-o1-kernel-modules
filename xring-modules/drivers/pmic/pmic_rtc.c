@@ -132,6 +132,9 @@ static int pmic_rtc_alarm_irq_enable(bool enable)
 	unsigned long irq_flags;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
+	if (!rtc_dev)
+		return -ENODEV;
+
 	spin_lock_irqsave(&rtc_dev->ctrl_reg_lock, irq_flags);
 
 	ret = pmic_rtc_read(rtc_dev, TOP_REG_PMIC_LVL2INT_O14_IRQ_INT_MASK, &reg, sizeof(reg));
@@ -168,6 +171,11 @@ int pmic_rtc_getalarm(struct rtc_wkalrm *alarm)
 	uint32_t secs = 0;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
+	if (!rtc_dev)
+		return -ENODEV;
+	if (!alarm)
+		return -EINVAL;
+
 	ret = pmic_rtc_readl(rtc_dev, TOP_REG_SW_ALARM_T_CFG1_0, &secs, sizeof(secs));
 	if (ret) {
 		dev_err(rtc_dev->rtc_dev, "RTC alarm time read failed\n");
@@ -187,8 +195,13 @@ int pmic_rtc_poweroffalarm_enable(bool enabled)
 	int ret;
 	uint32_t secs = 0;
 	uint8_t reg = 0;
+	unsigned long irq_flags;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
+	if (!rtc_dev)
+		return -ENODEV;
+
+	spin_lock_irqsave(&rtc_dev->ctrl_reg_lock, irq_flags);
 	if (enabled) {
 		reg = PMIC_RTC_ALARM_EN;
 	} else {
@@ -198,13 +211,15 @@ int pmic_rtc_poweroffalarm_enable(bool enabled)
 		ret = pmic_rtc_writel(rtc_dev, TOP_REG_SW_ALARM_T_CFG2_0, &secs, sizeof(secs));
 		if (ret) {
 			dev_err(rtc_dev->rtc_dev, "Write to alarm_cfg2_0 register failed\n");
-			return ret;
+			goto out_unlock;
 		}
 	}
 
 	ret = pmic_rtc_write(rtc_dev, TOP_REG_SW_ALARM_CFG2_EN, &reg, sizeof(reg));
 	if (ret)
 		dev_err(rtc_dev->rtc_dev, "Write to rtc_intr_mask register failed\n");
+out_unlock:
+	spin_unlock_irqrestore(&rtc_dev->ctrl_reg_lock, irq_flags);
 	return ret;
 }
 EXPORT_SYMBOL(pmic_rtc_poweroffalarm_enable);
@@ -221,19 +236,30 @@ EXPORT_SYMBOL(pmic_rtc_poweroffalarm_enable);
 int pmic_rtc_setalarm(struct rtc_wkalrm *alarm)
 {
 	int ret;
+	time64_t secs64;
 	uint32_t secs;
 	uint8_t reg;
 	unsigned long irq_flags;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
-	secs = rtc_tm_to_time64(&alarm->time);
+	if (!rtc_dev)
+		return -ENODEV;
+	if (!alarm)
+		return -EINVAL;
+
+	secs64 = rtc_tm_to_time64(&alarm->time);
+	if (secs64 < 0 || secs64 > (time64_t)U32_MAX)
+		return -ERANGE;
+	secs = (uint32_t)secs64;
 	dev_info(rtc_dev->rtc_dev, "Seconds alarm value to be written to RTC = %u\n", secs);
-	pmic_rtc_alarm_irq_enable(PMIC_RTC_ENABLE);
+	ret = pmic_rtc_alarm_irq_enable(PMIC_RTC_ENABLE);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(&rtc_dev->ctrl_reg_lock, irq_flags);
 	ret = pmic_rtc_read(rtc_dev, TOP_REG_SW_ALARM_CFG1_EN, &reg, sizeof(reg));
 	if (ret < 0) {
 		dev_err(rtc_dev->rtc_dev, "read alarm_cfg1_en register failed\n");
-		return ret;
+		goto rtc_rw_fail;
 	}
 	if (reg) {
 		reg &= PMIC_RTC_RELOAD_DIS;
@@ -275,17 +301,36 @@ int pmic_rtc_getwkalarm(struct rtc_wkalrm *alarm)
 {
 	int ret;
 	uint32_t secs = 0;
+	uint8_t reg = 0;
+	unsigned long irq_flags;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
+	if (!rtc_dev)
+		return -ENODEV;
+	if (!alarm)
+		return -EINVAL;
+
+	spin_lock_irqsave(&rtc_dev->ctrl_reg_lock, irq_flags);
 	ret = pmic_rtc_readl(rtc_dev, TOP_REG_SW_ALARM_T_CFG2_0, &secs, sizeof(secs));
 	if (ret) {
 		dev_err(rtc_dev->rtc_dev, "RTC alarm time read failed\n");
-		return ret;
+		goto out_unlock;
 	}
 
+	ret = pmic_rtc_read(rtc_dev, TOP_REG_SW_ALARM_CFG2_EN, &reg, sizeof(reg));
+	if (ret) {
+		dev_err(rtc_dev->rtc_dev, "RTC alarm_cfg2_en read failed\n");
+		goto out_unlock;
+	}
+out_unlock:
+	spin_unlock_irqrestore(&rtc_dev->ctrl_reg_lock, irq_flags);
+	if (ret)
+		return ret;
+
+	alarm->enabled = ((reg & PMIC_RTC_ALARM_EN) && secs != ALARM_DEFAULT_VALUE) ? 1 : 0;
 	rtc_time64_to_tm(secs, &alarm->time);
-	dev_info(rtc_dev->rtc_dev, "Alarm set for - h:m:s=%ptRt, y-m-d=%ptRdr\n",
-					&alarm->time, &alarm->time);
+	dev_info(rtc_dev->rtc_dev, "Alarm set for - en=%u h:m:s=%ptRt, y-m-d=%ptRdr\n",
+					alarm->enabled, &alarm->time, &alarm->time);
 	return 0;
 }
 EXPORT_SYMBOL(pmic_rtc_getwkalarm);
@@ -302,20 +347,35 @@ EXPORT_SYMBOL(pmic_rtc_getwkalarm);
 int pmic_rtc_setwkalarm(struct rtc_wkalrm *alarm)
 {
 	int ret;
+	time64_t secs64;
 	uint32_t secs;
 	uint8_t reg;
 	unsigned long irq_flags;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
-	secs = rtc_tm_to_time64(&alarm->time);
+	if (!rtc_dev)
+		return -ENODEV;
+	if (!alarm)
+		return -EINVAL;
+
+	if (!alarm->enabled)
+		return pmic_rtc_poweroffalarm_enable(false);
+
+	secs64 = rtc_tm_to_time64(&alarm->time);
+	/* Reserve ALARM_DEFAULT_VALUE (0xffffffff) as disabled sentinel matching getwkalarm() */
+	if (secs64 < 0 || secs64 >= (time64_t)ALARM_DEFAULT_VALUE)
+		return -ERANGE;
+	secs = (uint32_t)secs64;
 	dev_info(rtc_dev->rtc_dev, "Seconds alarm value to be written to RTC = %u\n", secs);
 
-	pmic_rtc_alarm_irq_enable(PMIC_RTC_ENABLE);
+	ret = pmic_rtc_alarm_irq_enable(PMIC_RTC_ENABLE);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(&rtc_dev->ctrl_reg_lock, irq_flags);
 	ret = pmic_rtc_read(rtc_dev, TOP_REG_SW_ALARM_CFG2_EN, &reg, sizeof(reg));
 	if (ret < 0) {
 		dev_err(rtc_dev->rtc_dev, "read alarm_cfg2_en register failed\n");
-		return ret;
+		goto rtc_rw_fail;
 	}
 	if (reg) {
 		reg &= PMIC_RTC_RELOAD_DIS;
@@ -356,13 +416,21 @@ int pmic_rtc_settime(struct rtc_time *tm)
 {
 	int ret;
 	uint8_t reg;
+	time64_t secs64;
 	uint32_t secs;
 	unsigned long irq_flags;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
 
+	if (!rtc_dev)
+		return -ENODEV;
+	if (!tm)
+		return -EINVAL;
 	if (!rtc_dev->allow_set_time)
 		return -EACCES;
-	secs = rtc_tm_to_time64(tm);
+	secs64 = rtc_tm_to_time64(tm);
+	if (secs64 < 0 || secs64 > (time64_t)U32_MAX)
+		return -ERANGE;
+	secs = (uint32_t)secs64;
 	dev_info(rtc_dev->rtc_dev, "Seconds value to be written to RTC = 0x%x\n", secs);
 	spin_lock_irqsave(&rtc_dev->ctrl_reg_lock, irq_flags);
 	ret = pmic_rtc_writel(rtc_dev, TOP_REG_SW_RELOAD_RTC_CFG_0, &secs, sizeof(secs));
@@ -397,6 +465,11 @@ int pmic_rtc_gettime(struct rtc_time *tm)
 	int ret;
 	uint32_t secs = 0;
 	struct pmic_rtc *rtc_dev = g_pmic_rtc_dev;
+
+	if (!rtc_dev)
+		return -ENODEV;
+	if (!tm)
+		return -EINVAL;
 
 	ret = pmic_rtc_readl(rtc_dev, TOP_REG_RTC_TIME_0, &secs, sizeof(secs));
 	if (ret) {
@@ -456,7 +529,6 @@ static int pmic_rtc_probe(struct platform_device *pdev)
 	if (xr_pmic_rtc == NULL)
 		return -ENOMEM;
 
-	g_pmic_rtc_dev = xr_pmic_rtc;
 	/* Initialise spinlock to protect RTC control register */
 	spin_lock_init(&xr_pmic_rtc->ctrl_reg_lock);
 
@@ -492,6 +564,8 @@ static int pmic_rtc_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Request IRQ failed (%d)\n", ret);
 		return ret;
 	}
+	platform_set_drvdata(pdev, xr_pmic_rtc);
+	g_pmic_rtc_dev = xr_pmic_rtc;
 	dev_info(&pdev->dev, "%s succ!\n", __func__);
 	return 0;
 }
@@ -507,7 +581,7 @@ static int pmic_rtc_resume(struct device *dev)
 {
 	struct pmic_rtc *xr_pmic_rtc = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (xr_pmic_rtc && device_may_wakeup(dev))
 		disable_irq_wake(xr_pmic_rtc->rtc_alarm_irq);
 
 	return 0;
@@ -517,7 +591,7 @@ static int pmic_rtc_suspend(struct device *dev)
 {
 	struct pmic_rtc *xr_pmic_rtc = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (xr_pmic_rtc && device_may_wakeup(dev))
 		enable_irq_wake(xr_pmic_rtc->rtc_alarm_irq);
 
 	return 0;

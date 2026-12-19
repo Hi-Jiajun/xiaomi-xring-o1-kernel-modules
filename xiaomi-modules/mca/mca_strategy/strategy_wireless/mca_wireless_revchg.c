@@ -76,10 +76,12 @@ int mca_wireless_rev_get_user_reverse_chg(bool *user_reverse_chg)
 	if (!info)
 		return -1;
 
+	mutex_lock(&info->rev_lock);
 	if (info->proc_data.user_reverse_chg)
 		*user_reverse_chg = true;
 	else
 		*user_reverse_chg = false;
+	mutex_unlock(&info->rev_lock);
 
 	return 0;
 }
@@ -92,10 +94,13 @@ int mca_wireless_rev_set_user_reverse_chg(bool user_reverse_chg)
 	if (!info)
 		return -1;
 
-	if (user_reverse_chg)
+	mutex_lock(&info->rev_lock);
+	if (user_reverse_chg && !info->force_stop && !info->proc_data.reverse_fod &&
+		info->proc_data.reverse_chg_en)
 		info->proc_data.user_reverse_chg = true;
 	else
 		info->proc_data.user_reverse_chg = false;
+	mutex_unlock(&info->rev_lock);
 
 	return 0;
 }
@@ -108,10 +113,12 @@ int mca_wireless_rev_get_reverse_chg(bool *reverse_chg_en)
 	if (!info)
 		return -1;
 
+	mutex_lock(&info->rev_lock);
 	if (info->proc_data.reverse_chg_en)
 		*reverse_chg_en = true;
 	else
 		*reverse_chg_en = false;
+	mutex_unlock(&info->rev_lock);
 
 	return 0;
 }
@@ -124,10 +131,12 @@ int mca_wireless_rev_set_reverse_chg(bool reverse_chg_en)
 	if (!info)
 		return -1;
 
-	if (reverse_chg_en)
+	mutex_lock(&info->rev_lock);
+	if (reverse_chg_en && !info->force_stop && !info->proc_data.reverse_fod)
 		info->proc_data.reverse_chg_en = true;
 	else
 		info->proc_data.reverse_chg_en = false;
+	mutex_unlock(&info->rev_lock);
 
 	return 0;
 }
@@ -426,7 +435,7 @@ static int mca_wireless_rev_charger_adapter_config(int enable)
 	if (!info)
 		return -1;
 
-	if (info->force_stop) {
+	if (enable && info->force_stop) {
 		mca_log_err("hw error, return fail\n");
 		return -1;
 	}
@@ -490,7 +499,9 @@ static int mca_wireless_rev_charger_boost_config(int enable)
 			src_voltage = (info->rev_boost_src << 16) | voltage;
 			msleep(20);
 			(void)platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, &power_good);
-			if (power_good)
+			if (power_good || READ_ONCE(info->force_stop) ||
+				!READ_ONCE(info->proc_data.reverse_chg_en) ||
+				READ_ONCE(info->proc_data.reverse_fod))
 				break;
 			if (voltage < info->rev_boost_voltage) {
 				ret |= platform_class_buckchg_ops_set_boost_voltage(MAIN_BUCK_CHARGER, src_voltage);
@@ -502,7 +513,9 @@ static int mca_wireless_rev_charger_boost_config(int enable)
 			}
 		}
 
-		if (power_good)
+		if (power_good || READ_ONCE(info->force_stop) ||
+			!READ_ONCE(info->proc_data.reverse_chg_en) ||
+			READ_ONCE(info->proc_data.reverse_fod))
 			return -1;
 
 		msleep(20);
@@ -680,23 +693,32 @@ static int mca_wireless_rev_switch_reverse_boost_src(int boost_src)
 	int len;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
+	bool abort_bc12 = false;
+	bool abort_stopped = false;
 
 	if (!info)
 		return -1;
 
+	mutex_lock(&info->rev_lock);
 	if (info->is_switching) {
 		info->rev_boost_src = boost_src;
 		mca_log_err("mca_wireless_rev_switch_boost_src: is in switching, skip!!!,boost_src_now = %d\n", info->rev_boost_src);
+		mutex_unlock(&info->rev_lock);
 		return 0;
 	}
 	info->is_switching = true;
-
 	mca_log_err("mca_wireless_rev_switch_boost_src: %d to %d  boost_en:%d\n", info->rev_boost_src, boost_src, info->proc_data.reverse_chg_en);
+	mutex_unlock(&info->rev_lock);
+
 	mca_wireless_rev_enable_reverse_charge(false);
+	mutex_lock(&info->rev_lock);
 	info->rev_boost_src = boost_src;
+	mutex_unlock(&info->rev_lock);
 	msleep(2000);
 
 	protocol_class_get_adapter_type(ADAPTER_PROTOCOL_BC12, &usb_real_type);
+
+	mutex_lock(&info->rev_lock);
 	if (usb_real_type == XM_CHARGER_TYPE_CDP || usb_real_type == XM_CHARGER_TYPE_SDP)
 		info->proc_data.bc12_reverse_chg = true;
 	else
@@ -705,7 +727,25 @@ static int mca_wireless_rev_switch_reverse_boost_src(int boost_src)
 	mca_log_err("xm_wireless_switch_reverse_boost_src: bc12_reverse_chg is %d", info->proc_data.bc12_reverse_chg);
 	if (info->proc_data.bc12_reverse_chg) {
 		info->proc_data.reverse_chg_en = false;
+		info->proc_data.user_reverse_chg = false;
 		info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+		info->is_switching = false;
+		abort_bc12 = true;
+	} else if (!info->proc_data.user_reverse_chg || info->force_stop ||
+		info->proc_data.reverse_fod) {
+		/* When sleep 2s user/force_stop/FOD closed reverse chg: keep OFF and NEVER flip user_reverse_chg back true. */
+		info->proc_data.reverse_chg_en = false;
+		info->proc_data.user_reverse_chg = false;
+		info->is_switching = false;
+		abort_stopped = true;
+	} else {
+		info->is_switching = false;
+		/*use delay work to enable tx to avoid enable tx in irq process, otherwise it will cause irq process slowly*/
+		schedule_delayed_work(&info->enable_tx_work, msecs_to_jiffies(100));
+	}
+	mutex_unlock(&info->rev_lock);
+
+	if (abort_bc12) {
 		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 			"POWER_SUPPLY_REVERSE_CHG_MODE=%d", REVERSE_CHARGE_CLOSE);
 		event_data.event = event;
@@ -716,26 +756,16 @@ static int mca_wireless_rev_switch_reverse_boost_src(int boost_src)
 		event_data.event = event;
 		event_data.event_len = len;
 		mca_event_report_uevent(&event_data);
-		goto exit;
-	}
-	//when sleep 2s user close reverse chg should not open tx work
-	if (!info->proc_data.user_reverse_chg) {
-		info->proc_data.reverse_chg_en = false;
+	} else if (abort_stopped) {
 		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 			"POWER_SUPPLY_REVERSE_CHG_MODE=%d", REVERSE_CHARGE_CLOSE);
 		event_data.event = event;
 		event_data.event_len = len;
 		mca_event_report_uevent(&event_data);
-		info->proc_data.user_reverse_chg = true;
-		goto exit;
 	}
 
-	/*use delay work to enable tx to avoid enable tx in irq process, otherwise it will cause irq process slowly*/
-	schedule_delayed_work(&info->enable_tx_work, msecs_to_jiffies(100));
-exit:
 	mca_log_info("relax dev\n");
 	pm_relax(info->dev);
-	info->is_switching = false;		//reset flag
 	return 0;
 }
 
@@ -761,9 +791,9 @@ static void mca_wireless_rev_set_reverse_src(int boost_src)
 	}
 }
 
-int mca_wireless_rev_enable_reverse_charge(bool enable)
+static int mca_wireless_rev_enable_reverse_charge_locked(
+	struct mca_wireless_revchg *info, bool enable)
 {
-	struct mca_wireless_revchg *info = g_wls_rev_info;
 	int power_good = 0;
 	int pen_hall3;
 	int pen_hall4;
@@ -796,6 +826,18 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 	}
 
 	if (enable) {
+		if (info->force_stop) {
+			info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+				"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
+			event_data.event = event;
+			event_data.event_len = len;
+			mca_event_report_uevent(&event_data);
+			mca_log_info("force_stop active (%d), reject reverse charge enable\n",
+				info->force_stop);
+			return -EBUSY;
+		}
+
 		if (info->support_tx_only) {
 			platform_class_wireless_get_pen_hall3(WIRELESS_ROLE_MASTER, &pen_hall3);
 			platform_class_wireless_get_pen_hall4(WIRELESS_ROLE_MASTER, &pen_hall4);
@@ -816,7 +858,17 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 			mca_log_info("wireless charging, don't enable reverse charge\n");
 			return -1;
 		}
+		if (info->proc_data.reverse_fod) {
+			info->proc_data.reverse_fod = false;
+			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+				"POWER_SUPPLY_REVERSE_FOD=0");
+			event_data.event = event;
+			event_data.event_len = len;
+			mca_event_report_uevent(&event_data);
+		}
 		pm_stay_awake(info->dev);
+		info->rev_cfg_seq++;
+		info->proc_data.user_reverse_chg = true;
 		info->proc_data.reverse_chg_en = true;
 		info->proc_data.reverse_chg_sts = REVERSE_STATE_OPEN;
 		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
@@ -850,15 +902,19 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 			schedule_delayed_work(&info->pen_place_err_check_work, msecs_to_jiffies(REVERSE_PPE_TIMEOUT_TIMER));
 	} else {
 		mca_log_err("close");
+		info->rev_cfg_seq++;
 		if (!info->proc_data.wireless_reverse_closing) {
 			info->proc_data.wireless_reverse_closing = true;
 			mca_charge_mievent_set_state(MIEVENT_STATE_PLUG, 0);
+			/* Non-sync cancel: reverse_charge_config_work itself calls this path. */
+			cancel_delayed_work(&info->reverse_charge_config_work);
+			cancel_delayed_work(&info->enable_tx_work);
 			cancel_delayed_work_sync(&info->monitor_work);
 			ret |= platform_class_wireless_enable_reverse_chg(WIRELESS_ROLE_MASTER, false);
 			mca_log_err("start reverse_charge_config\n");
 			ret = mca_wireless_rev_charge_config(false);
 			mca_log_err("stop reverse_charge_config\n");
-			if (!info->is_switching) {
+			if (!info->is_switching || info->force_stop || info->proc_data.reverse_fod) {
 				info->proc_data.reverse_chg_en = false;
 				len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 					"POWER_SUPPLY_REVERSE_CHG_MODE=%d", REVERSE_CHARGE_CLOSE);
@@ -867,8 +923,8 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 				mca_event_report_uevent(&event_data);
 			}
 			if (!info->tx_timeout_flag) {
-				cancel_delayed_work_sync(&info->tx_ping_timeout_work);
-				cancel_delayed_work_sync(&info->tx_transfer_timeout_work);
+				cancel_delayed_work(&info->tx_ping_timeout_work);
+				cancel_delayed_work(&info->tx_transfer_timeout_work);
 			}
 			if (!info->proc_data.reverse_chg_en)
 				pm_relax(info->dev);
@@ -876,6 +932,21 @@ int mca_wireless_rev_enable_reverse_charge(bool enable)
 		}
 		mca_log_err("close end");
 	}
+
+	return ret;
+}
+
+int mca_wireless_rev_enable_reverse_charge(bool enable)
+{
+	struct mca_wireless_revchg *info = g_wls_rev_info;
+	int ret;
+
+	if (!info)
+		return -1;
+
+	mutex_lock(&info->rev_lock);
+	ret = mca_wireless_rev_enable_reverse_charge_locked(info, enable);
+	mutex_unlock(&info->rev_lock);
 
 	return ret;
 }
@@ -889,11 +960,19 @@ static void mca_wireless_rev_charge_config_work(struct work_struct *work)
 	int ret = 0;
 	int usb_real_type = 0;
 	int len;
+	u32 cfg_seq;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
 
-	if (!info->proc_data.reverse_chg_en) {
-		mca_log_info("reverse_chg_en has been close, return\n");
+	mutex_lock(&info->rev_lock);
+	if (!info->proc_data.user_reverse_chg || !info->proc_data.reverse_chg_en ||
+		info->force_stop || info->proc_data.reverse_fod) {
+		mca_log_info("reverse_chg aborted before config (user=%d en=%d force_stop=%d fod=%d)\n",
+			info->proc_data.user_reverse_chg, info->proc_data.reverse_chg_en,
+			info->force_stop, info->proc_data.reverse_fod);
+		if (info->proc_data.reverse_chg_en)
+			mca_wireless_rev_enable_reverse_charge_locked(info, false);
+		mutex_unlock(&info->rev_lock);
 		return;
 	}
 
@@ -906,8 +985,9 @@ static void mca_wireless_rev_charge_config_work(struct work_struct *work)
 
 		if (info->proc_data.bc12_reverse_chg) {
 			mca_log_err("bc12 cannot reverse charge!!!\n");
-			mca_wireless_rev_enable_reverse_charge(false);
+			mca_wireless_rev_enable_reverse_charge_locked(info, false);
 			info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+			mutex_unlock(&info->rev_lock);
 			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 				"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
 			event_data.event = event;
@@ -916,22 +996,37 @@ static void mca_wireless_rev_charge_config_work(struct work_struct *work)
 			return;
 		}
 	}
+	cfg_seq = info->rev_cfg_seq;
+	mutex_unlock(&info->rev_lock);
 
 	mca_log_err("start reverse_chg_config!!!\n");
 	ret = mca_wireless_rev_charge_config(true);
 	mca_log_err("stop reverse_chg_config!!!ret = %d", ret);
 
-	if (!info->proc_data.user_reverse_chg) {
-		mca_log_err("user close reverse charge!!!");
-		mca_wireless_rev_enable_reverse_charge(false);
+	mutex_lock(&info->rev_lock);
+	if (!info->proc_data.user_reverse_chg || !info->proc_data.reverse_chg_en ||
+		info->force_stop || info->proc_data.reverse_fod) {
+		mca_log_err("reverse_chg aborted after config (user=%d en=%d force_stop=%d fod=%d)\n",
+			info->proc_data.user_reverse_chg, info->proc_data.reverse_chg_en,
+			info->force_stop, info->proc_data.reverse_fod);
+		mca_wireless_rev_enable_reverse_charge_locked(info, false);
+		mutex_unlock(&info->rev_lock);
+		return;
+	}
+	if (info->rev_cfg_seq != cfg_seq) {
+		/* Superseded by a newer enable/disable generation while boost ran unlocked. */
+		mca_log_info("stale reverse_chg_config_work (seq %u != %u), skip TX enable\n",
+			cfg_seq, info->rev_cfg_seq);
+		mutex_unlock(&info->rev_lock);
 		return;
 	}
 
 	if (ret) {
 		mca_log_err("reverse charge fail!!!");
-		mca_wireless_rev_enable_reverse_charge(false);
+		mca_wireless_rev_enable_reverse_charge_locked(info, false);
 		mca_log_err("reverse charge fail!!!end");
 		info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+		mutex_unlock(&info->rev_lock);
 		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 			"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
 		event_data.event = event;
@@ -950,6 +1045,7 @@ static void mca_wireless_rev_charge_config_work(struct work_struct *work)
 	}
 
 	ret = platform_class_wireless_enable_reverse_chg(WIRELESS_ROLE_MASTER, true);
+	mutex_unlock(&info->rev_lock);
 	mca_log_err("reverse charge success = %d!!!", ret);
 }
 
@@ -961,9 +1057,17 @@ static void mca_wireless_rev_tx_ping_timeout_work(struct work_struct *work)
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
 
+	mutex_lock(&info->rev_lock);
+	if (!info->proc_data.reverse_chg_en) {
+		mutex_unlock(&info->rev_lock);
+		return;
+	}
 	info->tx_timeout_flag = true;
-	mca_wireless_rev_enable_reverse_charge(false);
+	mca_wireless_rev_enable_reverse_charge_locked(info, false);
 	info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+	info->tx_timeout_flag = false;
+	mutex_unlock(&info->rev_lock);
+
 	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 			"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
 	event_data.event = event;
@@ -979,7 +1083,6 @@ static void mca_wireless_rev_tx_ping_timeout_work(struct work_struct *work)
 	}
 
 	mca_log_info("reverse chg ping timeout");
-	info->tx_timeout_flag = false;
 }
 
 static void mca_wireless_rev_tx_transfer_timeout_work(struct work_struct *work)
@@ -990,9 +1093,17 @@ static void mca_wireless_rev_tx_transfer_timeout_work(struct work_struct *work)
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
 
+	mutex_lock(&info->rev_lock);
+	if (!info->proc_data.reverse_chg_en) {
+		mutex_unlock(&info->rev_lock);
+		return;
+	}
 	info->tx_timeout_flag = true;
-	mca_wireless_rev_enable_reverse_charge(false);
+	mca_wireless_rev_enable_reverse_charge_locked(info, false);
 	info->proc_data.reverse_chg_sts = REVERSE_STATE_TIMEOUT;
+	info->tx_timeout_flag = false;
+	mutex_unlock(&info->rev_lock);
+
 	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 			"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_TIMEOUT);
 	event_data.event = event;
@@ -1008,7 +1119,6 @@ static void mca_wireless_rev_tx_transfer_timeout_work(struct work_struct *work)
 	}
 
 	mca_log_info("reverse chg transfer timeout");
-	info->tx_timeout_flag = false;
 }
 
 static void mca_wireless_disable_tx_work(struct work_struct *work)
@@ -1040,7 +1150,21 @@ static void mca_wireless_disable_tx_work(struct work_struct *work)
 
 static void mca_wireless_enable_tx_work(struct work_struct *work)
 {
-	mca_wireless_rev_enable_reverse_charge(true);
+	struct mca_wireless_revchg *info = container_of(work,
+		struct mca_wireless_revchg, enable_tx_work.work);
+
+	mutex_lock(&info->rev_lock);
+	if (!info->proc_data.user_reverse_chg || info->force_stop ||
+		info->proc_data.reverse_fod) {
+		info->proc_data.reverse_chg_en = false;
+		mutex_unlock(&info->rev_lock);
+		mca_log_info("skip enable_tx_work (user=%d force_stop=%d fod=%d)\n",
+			info->proc_data.user_reverse_chg, info->force_stop,
+			info->proc_data.reverse_fod);
+		return;
+	}
+	mca_wireless_rev_enable_reverse_charge_locked(info, true);
+	mutex_unlock(&info->rev_lock);
 	mca_log_err("reverse chg enbale tx");
 }
 
@@ -1343,14 +1467,25 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 		break;
 	case RTX_INT_PROTECTION:
 		/*01-tsd  02-tx_oc 03-PK_OC 04-UVLO 05-other*/
+		mutex_lock(&info->rev_lock);
 		if (info->proc_data.wireless_reverse_closing == false) {
+			bool stopped_prot = false;
+
 			(void)platform_class_wireless_get_poweroff_err_code(WIRELESS_ROLE_MASTER, &err_code);
 			if (err_code == 4) {
 				schedule_delayed_work(&info->disable_tx_work, msecs_to_jiffies(700));
+				mutex_unlock(&info->rev_lock);
 				mca_charge_mievent_report(CHARGE_DFX_WLS_TRX_UVLO, NULL, 0);
 			} else if (err_code != 0) {
-				mca_wireless_rev_enable_reverse_charge(false);
+				info->proc_data.user_reverse_chg = false;
+				mca_wireless_rev_enable_reverse_charge_locked(info, false);
 				info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+				stopped_prot = true;
+				mutex_unlock(&info->rev_lock);
+			} else {
+				mutex_unlock(&info->rev_lock);
+			}
+			if (stopped_prot) {
 				len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 					"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
 				event_data.event = event;
@@ -1369,13 +1504,18 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 					mca_charge_mievent_report(CHARGE_DFX_WLS_TRX_OCP, NULL, 0);
 			}
 			mca_log_info("RTX_INT_PROTECTION: protection, %d", err_code);
-		} else
+		} else {
+			mutex_unlock(&info->rev_lock);
 			mca_log_info("RTX_INT_PROTECTION: invalid protection");
+		}
 		break;
 	case RTX_INT_GET_TX:
+		mutex_lock(&info->rev_lock);
 		if (!info->proc_data.wireless_reverse_closing) {
-			mca_wireless_rev_enable_reverse_charge(false);
+			info->proc_data.user_reverse_chg = false;
+			mca_wireless_rev_enable_reverse_charge_locked(info, false);
 			info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+			mutex_unlock(&info->rev_lock);
 			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 				"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
 			event_data.event = event;
@@ -1391,6 +1531,8 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 			}
 
 			mca_log_info("RTX_INT_GET_TX: get tx!!");
+		} else {
+			mutex_unlock(&info->rev_lock);
 		}
 		break;
 	case RTX_INT_REVERSE_TEST_READY:
@@ -1403,8 +1545,18 @@ static void mca_wireless_reverse_chg_handler(struct mca_wireless_revchg *info)
 		mca_log_info("RTX_INT_REVERSE_TEST_DONE: reverse test done");
 		break;
 	case RTX_INT_FOD:
-		mca_wireless_rev_enable_reverse_charge(false);
+		mutex_lock(&info->rev_lock);
+		info->proc_data.reverse_fod = true;
+		info->proc_data.user_reverse_chg = false;
+		mca_wireless_rev_enable_reverse_charge_locked(info, false);
 		info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+		mutex_unlock(&info->rev_lock);
+		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+			"POWER_SUPPLY_REVERSE_FOD=1");
+		event_data.event = event;
+		event_data.event_len = len;
+		mca_event_report_uevent(&event_data);
+
 		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 			"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
 		event_data.event = event;
@@ -1638,9 +1790,12 @@ static void mca_wireless_rev_process_online_change(int value, struct mca_wireles
 			schedule_delayed_work(&info->reverse_test_start_work, msecs_to_jiffies(REVERSE_TEST_DELAY_MS));
 	} else {
 		(void)platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, &power_good);
+		mutex_lock(&info->rev_lock);
 		if (power_good && !info->proc_data.wireless_reverse_closing && info->proc_data.reverse_chg_en) {
+			info->proc_data.user_reverse_chg = false;
 			info->proc_data.wireless_reverse_closing = true;
 			mca_charge_mievent_set_state(MIEVENT_STATE_PLUG, 0);
+			cancel_delayed_work(&info->reverse_charge_config_work);
 			cancel_delayed_work_sync(&info->monitor_work);
 			(void)platform_class_wireless_enable_reverse_chg(WIRELESS_ROLE_MASTER, false);
 			mca_wireless_rev_charge_config(false);
@@ -1660,13 +1815,14 @@ static void mca_wireless_rev_process_online_change(int value, struct mca_wireles
 			mca_event_report_uevent(&event_data);
 
 			if (!info->tx_timeout_flag) {
-				cancel_delayed_work_sync(&info->tx_ping_timeout_work);
-				cancel_delayed_work_sync(&info->tx_transfer_timeout_work);
+				cancel_delayed_work(&info->tx_ping_timeout_work);
+				cancel_delayed_work(&info->tx_transfer_timeout_work);
 			}
 			pm_relax(info->dev);
 			info->proc_data.wireless_reverse_closing = false;
 			mca_log_info("power_good on: get tx!!");
 		}
+		mutex_unlock(&info->rev_lock);
 	}
 }
 
@@ -1714,7 +1870,7 @@ static int mca_wireless_rev_process_event(int event, int value, void *data)
 		break;
 	case MCA_EVENT_CC_SHORT_VBUS:
 		mca_log_info("cc short vbus event %d\n", value);
-		mca_vote(info->usbin_rev_disable_voter, "antiburn", true, value);
+		mca_vote(info->usbin_rev_disable_voter, "cc_short_vbus", true, value);
 		break;
 	case MCA_EVENT_CP_CBOOT_FAIL:
 		mca_log_info("cp cboot short event %d\n", value);
@@ -1746,6 +1902,7 @@ static struct mca_sysfs_attr_info strategy_wireless_rev_sysfs_field_tbl[] = {
 	mca_sysfs_attr_rw(strategy_wireless_rev_sysfs, 0664, MCA_REV_CHG_WLS_FW_STATE, wls_fw_state),
 	mca_sysfs_attr_rw(strategy_wireless_rev_sysfs, 0664, MCA_REV_CHG_REVERSE_CHG_MODE, reverse_chg_mode),
 	mca_sysfs_attr_rw(strategy_wireless_rev_sysfs, 0664, MCA_REV_CHG_REVERSE_CHG_STATE, reverse_chg_state),
+	mca_sysfs_attr_ro(strategy_wireless_rev_sysfs, 0444, MCA_REV_CHG_REVERSE_FOD, reverse_fod),
 };
 
 #define MCA_REV_CHG_ATTRS_SIZE ARRAY_SIZE(strategy_wireless_rev_sysfs_field_tbl)
@@ -1789,6 +1946,9 @@ static ssize_t strategy_wireless_rev_sysfs_show(struct device *dev,
 	case MCA_REV_CHG_REVERSE_CHG_STATE:
 		len = snprintf(buf, PAGE_SIZE, "%d\n", info->proc_data.reverse_chg_sts);
 		break;
+	case MCA_REV_CHG_REVERSE_FOD:
+		len = snprintf(buf, PAGE_SIZE, "%d\n", info->proc_data.reverse_fod ? 1 : 0);
+		break;
 	default:
 		len = 0;
 		break;
@@ -1826,23 +1986,50 @@ static ssize_t strategy_wireless_rev_sysfs_store(struct device *dev,
 			return -EINVAL;
 		mca_log_info("store reverse_chg_mode = %d\n", val);
 
-		if (!val || info->proc_data.reverse_chg_sts != REVERSE_STATE_TRANSFER) {
-			// enabling reverse charge in REVERSE_STATE_TRANSFER status will cause the transfer to
-			// terminate, this is usually not expected behavior, so only enable it when we are not
-			// in that status
-			rc = mca_wireless_rev_enable_reverse_charge(val);
-			if (!val)
-				info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+		if (!val) {
+			bool had_fod;
+
+			mutex_lock(&info->rev_lock);
+			if (!info->support_tx_only)
+				info->proc_data.user_reverse_chg = false;
+			rc = mca_wireless_rev_enable_reverse_charge_locked(info, false);
+			had_fod = info->proc_data.reverse_fod;
+			info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+			info->proc_data.reverse_fod = false;
+			mutex_unlock(&info->rev_lock);
+			if (had_fod) {
+				char fod_ev[MCA_EVENT_NOTIFY_SIZE] = { 0 };
+				struct mca_event_notify_data fod_data = { 0 };
+
+				fod_data.event = fod_ev;
+				fod_data.event_len = snprintf(fod_ev,
+					sizeof(fod_ev), "POWER_SUPPLY_REVERSE_FOD=0");
+				mca_event_report_uevent(&fod_data);
+			}
 			if (rc < 0)
 				return rc;
 		} else {
-			mca_log_info("store reverse_chg_mode no operation\n");
-		}
-
-		if (!info->support_tx_only) {
-			rc = mca_wireless_rev_set_user_reverse_chg(val);
-			if (rc < 0)
-				return rc;
+			mutex_lock(&info->rev_lock);
+			if (info->proc_data.reverse_chg_sts != REVERSE_STATE_TRANSFER) {
+				// enabling reverse charge in REVERSE_STATE_TRANSFER status will cause the transfer to
+				// terminate, this is usually not expected behavior, so only enable it when we are not
+				// in that status
+				rc = mca_wireless_rev_enable_reverse_charge_locked(info, true);
+				if (rc < 0) {
+					mutex_unlock(&info->rev_lock);
+					return rc;
+				}
+			} else {
+				mca_log_info("store reverse_chg_mode no operation\n");
+			}
+			if (!info->support_tx_only) {
+				if (!info->force_stop && !info->proc_data.reverse_fod &&
+					info->proc_data.reverse_chg_en)
+					info->proc_data.user_reverse_chg = true;
+				else
+					info->proc_data.user_reverse_chg = false;
+			}
+			mutex_unlock(&info->rev_lock);
 		}
 
 		break;
@@ -1907,15 +2094,41 @@ static int mca_wireless_usbin_rev_disable_voter_cb(struct mca_votable *votable,
 	void *data, int effective_result, const char *effective_client)
 {
 	struct mca_wireless_revchg *info = data;
+	bool emit_endtrans = false;
 
 	if (!data)
 		return -1;
 
+	mutex_lock(&info->rev_lock);
 	info->force_stop = effective_result;
-	mca_log_info("force_stop: %d\n", info->force_stop);
+	mca_log_info("force_stop: %d (boost_src=%d, rev_en=%d)\n",
+		info->force_stop, info->rev_boost_src, info->proc_data.reverse_chg_en);
 
-	if (info->rev_boost_src == CHARGER_ADAPTER && info->force_stop)
-		mca_wireless_rev_enable_reverse_charge(false);
+	if (info->force_stop) {
+		info->rev_cfg_seq++;
+		info->proc_data.user_reverse_chg = false;
+		cancel_delayed_work(&info->reverse_charge_config_work);
+		cancel_delayed_work(&info->enable_tx_work);
+	}
+
+	if (info->force_stop && info->proc_data.reverse_chg_en) {
+		mca_wireless_rev_enable_reverse_charge_locked(info, false);
+		info->proc_data.reverse_chg_sts = REVERSE_STATE_ENDTRANS;
+		emit_endtrans = true;
+	}
+	mutex_unlock(&info->rev_lock);
+
+	if (emit_endtrans) {
+		char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
+		struct mca_event_notify_data event_data = { 0 };
+		int len;
+
+		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+			"POWER_SUPPLY_REVERSE_CHG_STATE=%d", REVERSE_STATE_ENDTRANS);
+		event_data.event = event;
+		event_data.event_len = len;
+		mca_event_report_uevent(&event_data);
+	}
 
 	return 0;
 }
@@ -1973,13 +2186,17 @@ static int mca_wireless_revchg_probe(struct platform_device *pdev)
 		return ret;
 	}
 	info->rev_boost_src = info->rev_boost_default;
+	mutex_init(&info->rev_lock);
 
 	mca_wireless_rev_init_work(info);
 
 	info->usbin_rev_disable_voter = mca_create_votable("usbin_rev_disable", MCA_VOTE_OR,
 		mca_wireless_usbin_rev_disable_voter_cb, 0, info);
-	if (IS_ERR(info->usbin_rev_disable_voter))
+	if (IS_ERR(info->usbin_rev_disable_voter)) {
+		mutex_destroy(&info->rev_lock);
+		device_init_wakeup(info->dev, false);
 		return -1;
+	}
 
 	info->shutdown_notifier.notifier_call = mca_wireless_rev_shutdown_cb;
 	info->shutdown_notifier.priority = 255;
@@ -2036,6 +2253,7 @@ static void mca_wireless_revchg_remove(struct platform_device *pdev)
 			mca_destroy_votable(info->usbin_rev_disable_voter);
 			info->usbin_rev_disable_voter = NULL;
 		}
+		mutex_destroy(&info->rev_lock);
 	}
 	device_init_wakeup(&pdev->dev, false);
 }

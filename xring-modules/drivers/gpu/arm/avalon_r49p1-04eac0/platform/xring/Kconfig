@@ -32,6 +32,16 @@ config MALI_XR_MDR
 	help
 	  Enable xr mdr.
 
+config MALI_XR_EDR_SYNC
+	bool "Enable xr_isp EDR sync submission from GPU MDR"
+	depends on MALI_XR_MDR
+	default n
+	help
+	  Submit GPU MDR dump notifications synchronously to xr_isp via
+	  edr_drv_submit_api_sync(). Disabled by default so mali_kbase.ko
+	  does not take a hard symbol dependency on late-loaded xr_isp.ko
+	  during Stage-0 boot.
+
 config MALI_XR_GPU_POWER_BACKUP
 	bool "Enable gpu power backup"
 	depends on MALI_MIDGARD

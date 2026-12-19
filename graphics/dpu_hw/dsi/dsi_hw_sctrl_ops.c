@@ -778,15 +778,19 @@ static void __maybe_unused dsi_hw_sctrl_shutdown(struct dpu_hw_blk *hw,
 
 void dsi_hw_sctrl_phy_reset(struct dpu_hw_blk *hw, struct dsi_ctrl_cfg *cfg)
 {
-	dsi_hw_sctrl_phy_shutdown(hw, 1);
+	if (!hw) {
+		DSI_ERROR("invalid sctrl hw blk\n");
+		return;
+	}
 
+	/* Match stock teardown sequence: gate SCTRL clocks -> shutdown PHY -> assert resets */
+	DPU_REG_WRITE(hw, DSI_CLKGATE_W1C, 0xffff, DIRECT_WRITE);
 	DPU_USLEEP(FRAME_UPDATE_DELAY_US);
 
 	dsi_hw_sctrl_phy_shutdown(hw, 0);
-
 	DPU_USLEEP(FRAME_UPDATE_DELAY_US);
 
-	dsi_hw_sctrl_phy_shutdown(hw, 1);
+	DPU_REG_WRITE(hw, DSI_SRESET_W1C, 0xffff, DIRECT_WRITE);
 }
 
 void dsi_hw_sctrl_frame_update(struct dpu_hw_blk *hw, struct dsi_ctrl_cfg *cfg)

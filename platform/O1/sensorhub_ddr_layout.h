@@ -19,6 +19,6 @@
 #define SHUB_NS_DDR_SHM_IPC_SIZE        (0x70000)
 
 #define SHUB_NS_DDR_SDC_MEM_ADDR        (SHUB_NS_DDR_SHM_IPC_ADDR + SHUB_NS_DDR_SHM_IPC_SIZE)
-#define SHUB_NS_DDR_SDC_MEM_SIZE        (0x100000)
+#define SHUB_NS_DDR_SDC_MEM_SIZE        (0xf8000)
 
 #endif

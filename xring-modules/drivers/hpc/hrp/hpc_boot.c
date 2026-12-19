@@ -12,6 +12,10 @@
  * GNU General Public License for more details.
  */
 #include <linux/err.h>
+#include <linux/delay.h>
+#include <linux/hwspinlock.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -38,6 +42,32 @@ const char *hbm_array_name[HBM_TYPE_MAX] = {
 	"hmdrmem",
 };
 static struct wakeup_source *g_npu_sys_pm_wksrc;
+
+/*
+ * Keep OS4 LPIS_ACTRL + hw-spinlock arbitration state module-local rather than
+ * modifying struct hpc_device so all 25 EXPORT_SYMBOL_GPL symbols taking
+ * struct hpc_device * preserve 0 KMI-6 genksyms CRC drift (matching stock
+ * OS4.0.5.0 xring-hpc.ko singleton storage alongside g_npu_sys_pm_wksrc).
+ */
+enum hpc_npu_usage_status_e {
+	NPU_USAGE_IDLE = 0x0,
+	NPU_USAGE_ACPU = 0x1,
+	NPU_USAGE_BUSY = 0x2,
+};
+
+#define HPC_NPU_USAGE_SHIFT      (2U)
+#define HPC_NPU_USAGE_MASK       (0x3U)
+#define HPC_NPU_USAGE_BMASK_WEN  (0xc0000U)
+#define HPC_HWLOCK_TIMEOUT_MS    (10U)
+#define HPC_NPU_IDLE_TIMEOUT_MS  (200U)
+
+struct hpc_npu_arb_state {
+	struct hwspinlock *hwlock;
+	void __iomem *lpis_actrl_va;
+	bool enabled;
+};
+
+static struct hpc_npu_arb_state g_npu_arb;
 
 #if IS_ENABLED(CONFIG_XRING_DEBUG)
 int hpc_log_level = HPC_LOG_LEVEL_INFO;
@@ -348,6 +378,98 @@ static int hdev_rproc_deinit(struct hpc_device *hdev)
 	return ret;
 }
 
+static int get_npu_status_before_powerup(struct hpc_device *hdev)
+{
+	unsigned long timeout;
+	u32 npu_status = 0;
+
+	if (!hdev || !g_npu_arb.lpis_actrl_va) {
+		hpcerr("Invalid lpis_actrl_va\n");
+		return -ENOMEM;
+	}
+
+	timeout = jiffies + msecs_to_jiffies(HPC_NPU_IDLE_TIMEOUT_MS);
+	while (time_before_eq(jiffies, timeout)) {
+		npu_status = (readl(g_npu_arb.lpis_actrl_va) >> HPC_NPU_USAGE_SHIFT) &
+			     HPC_NPU_USAGE_MASK;
+		if (npu_status < NPU_USAGE_BUSY)
+			return 0;
+		usleep_range(300, 500);
+	}
+
+	hpcerr("wait npu idle timeout, npu_status:0x%x\n", npu_status);
+	return -EBUSY;
+}
+
+static int get_npu_status_before_powerdown(struct hpc_device *hdev)
+{
+	u32 npu_status;
+
+	if (!hdev || !g_npu_arb.lpis_actrl_va) {
+		hpcerr("Invalid lpis_actrl_va\n");
+		return -ENOMEM;
+	}
+
+	npu_status = (readl(g_npu_arb.lpis_actrl_va) >> HPC_NPU_USAGE_SHIFT) &
+		     HPC_NPU_USAGE_MASK;
+	if (npu_status != NPU_USAGE_ACPU) {
+		hpcerr("npu status[0x%x] is not expected!!\n", npu_status);
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
+static int set_npu_usage_status(struct hpc_device *hdev,
+				enum hpc_npu_usage_status_e status)
+{
+	u32 val;
+
+	if (!hdev || !g_npu_arb.lpis_actrl_va) {
+		hpcerr("Invalid lpis_actrl_va\n");
+		return -ENODEV;
+	}
+
+	val = (((u32)status & HPC_NPU_USAGE_MASK) << HPC_NPU_USAGE_SHIFT) |
+	      HPC_NPU_USAGE_BMASK_WEN;
+	writel(val, g_npu_arb.lpis_actrl_va);
+	hpcinfo("write val[0x%x] to sysreg\n", val);
+	return 0;
+}
+
+static int hpc_npu_hwlock_acquire(struct hpc_device *hdev)
+{
+	unsigned long timeout;
+	int ret;
+
+	if (!hdev || !g_npu_arb.hwlock) {
+		hpcerr("Invalid hardware spinlock\n");
+		return -ENODEV;
+	}
+
+	timeout = jiffies + msecs_to_jiffies(HPC_HWLOCK_TIMEOUT_MS);
+	for (;;) {
+		ret = hwspin_trylock_raw(g_npu_arb.hwlock);
+		if (ret == 0)
+			return 0;
+		if (ret != -EBUSY) {
+			hpcerr("hwspin_trylock_raw failed: %d\n", ret);
+			return ret;
+		}
+		if (time_after(jiffies, timeout)) {
+			hpcerr("Get hwspinlock timeout\n");
+			return -EBUSY;
+		}
+		usleep_range(100, 200);
+	}
+}
+
+static void hpc_npu_hwlock_release(struct hpc_device *hdev)
+{
+	if (hdev && g_npu_arb.hwlock)
+		hwspin_unlock_raw(g_npu_arb.hwlock);
+}
+
 int hdev_boot(struct hpc_device *hdev)
 {
 	int ret = 0;
@@ -361,13 +483,33 @@ int hdev_boot(struct hpc_device *hdev)
 	if (atomic_inc_return(&hdev->power) > 1)
 		goto err_unlock_mutex;
 
+	if (g_npu_arb.enabled) {
+		ret = hpc_npu_hwlock_acquire(hdev);
+		if (ret != 0)
+			goto err_dec_atomic_no_relax;
+
+		ret = get_npu_status_before_powerup(hdev);
+		if (ret != 0) {
+			hpcerr("npu is not available!!\n");
+			hpc_npu_hwlock_release(hdev);
+			goto err_dec_atomic_no_relax;
+		}
+
+		ret = set_npu_usage_status(hdev, NPU_USAGE_ACPU);
+		hpc_npu_hwlock_release(hdev);
+		if (ret != 0) {
+			hpcerr("failed to set npu status to NPU_USAGE_ACPU!!\n");
+			goto err_dec_atomic_no_relax;
+		}
+	}
+
 	if (!is_wksrc_active()) {
 		__pm_stay_awake(g_npu_sys_pm_wksrc);
 		hpcdbg("__pm_stay_awake.g_npu_sys_pm_wksrc end\n");
 	}
 	ret = hdev_rproc_init(hdev);
 	if (ret != 0)
-		goto err_dec_atomic;
+		goto err_reset_npu_usage;
 
 	ret = hree_ca_boot(0);
 	if (ret != 0)
@@ -401,9 +543,14 @@ err_pwdn_mcu:
 err_deinit_rproc:
 	(void)hdev_rproc_deinit(hdev);
 
-err_dec_atomic:
-	atomic_dec(&hdev->power);
+err_reset_npu_usage:
+	if (g_npu_arb.enabled)
+		(void)set_npu_usage_status(hdev, NPU_USAGE_IDLE);
+
 	__pm_relax(g_npu_sys_pm_wksrc);
+
+err_dec_atomic_no_relax:
+	atomic_dec(&hdev->power);
 
 err_unlock_mutex:
 	mutex_unlock(&hdev->lock);
@@ -430,6 +577,14 @@ int hdev_shutdown(struct hpc_device *hdev)
 	if (!atomic_dec_and_test(&hdev->power))
 		goto out;
 
+	if (g_npu_arb.enabled) {
+		ret = get_npu_status_before_powerdown(hdev);
+		if (ret != 0) {
+			hpcerr("npu status is not in NPU_USAGE_ACPU!!\n");
+			goto out;
+		}
+	}
+
 	ret = hree_ca_shutdown();
 	if (ret != 0)
 		goto out;
@@ -444,6 +599,14 @@ int hdev_shutdown(struct hpc_device *hdev)
 	ret = hdev_rproc_deinit(hdev);
 	if (ret != 0)
 		goto out;
+
+	if (g_npu_arb.enabled) {
+		ret = set_npu_usage_status(hdev, NPU_USAGE_IDLE);
+		if (ret != 0) {
+			hpcerr("failed to set npu status to NPU_USAGE_IDLE!!\n");
+			goto out;
+		}
+	}
 
 	reinit_completion(&hdev->boot);
 
@@ -507,6 +670,14 @@ int hdev_resource_release(struct hpc_device *hdev)
 	ret = hdev_rproc_deinit(hdev);
 	if (ret != 0)
 		goto out;
+
+	if (g_npu_arb.enabled) {
+		ret = set_npu_usage_status(hdev, NPU_USAGE_IDLE);
+		if (ret != 0) {
+			hpcerr("failed to set npu status to NPU_USAGE_IDLE!!\n");
+			goto out;
+		}
+	}
 
 	reinit_completion(&hdev->boot);
 
@@ -728,6 +899,68 @@ static int hdev_of_node_vsp_init(struct hpc_virtio_share_para *table,
 	return 0;
 }
 
+static void hpc_of_unparse_npu_arb(struct hpc_device *hdev)
+{
+	if (!hdev)
+		return;
+	if (g_npu_arb.hwlock) {
+		hwspin_lock_free(g_npu_arb.hwlock);
+		g_npu_arb.hwlock = NULL;
+	}
+	g_npu_arb.lpis_actrl_va = NULL;
+	g_npu_arb.enabled = false;
+}
+
+static int hpc_of_parse_npu_arb(struct hpc_device *hdev,
+				struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	u32 lock_id = 0;
+	int ret;
+
+	g_npu_arb.hwlock = NULL;
+	g_npu_arb.lpis_actrl_va = NULL;
+	g_npu_arb.enabled = false;
+
+	ret = of_property_read_u32(dev->of_node, "hw-spinlock", &lock_id);
+	if (ret < 0) {
+		hpcinfo("hw-spinlock absent in dt (%d), OS3 graceful degrade\n", ret);
+		return 0;
+	}
+
+	hpcinfo("hwspin_lock request id: %u\n", lock_id);
+	g_npu_arb.hwlock = hwspin_lock_request_specific(lock_id);
+	if (IS_ERR_OR_NULL(g_npu_arb.hwlock)) {
+		hpcerr("hwspin_lock request failed\n");
+		g_npu_arb.hwlock = NULL;
+		return -EBUSY;
+	}
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || resource_type(res) != IORESOURCE_MEM ||
+	    resource_size(res) < sizeof(u32)) {
+		hpcerr("Invalid lpis_actrl memory resource\n");
+		hpc_of_unparse_npu_arb(hdev);
+		return -EINVAL;
+	}
+
+	/*
+	 * Use devm_ioremap() rather than devm_ioremap_resource() because
+	 * 0xe15087b8 resides inside the shared LPIS_ACTRL page mapped by
+	 * multiple platform drivers on OS4.
+	 */
+	g_npu_arb.lpis_actrl_va = devm_ioremap(dev, res->start, resource_size(res));
+	if (!g_npu_arb.lpis_actrl_va) {
+		hpcerr("devm_ioremap lpis_actrl failed\n");
+		hpc_of_unparse_npu_arb(hdev);
+		return -ENOMEM;
+	}
+
+	g_npu_arb.enabled = true;
+	return 0;
+}
+
 static int hdev_of_node_init(struct hpc_device *hdev,
 		struct platform_device *pdev)
 {
@@ -751,6 +984,12 @@ static int hdev_of_node_init(struct hpc_device *hdev,
 	ret = hpc_of_parse_heap(hdev, dev);
 	if (ret < 0)
 		return ret;
+
+	ret = hpc_of_parse_npu_arb(hdev, pdev);
+	if (ret < 0) {
+		hpc_of_unparse_heap(hdev);
+		return ret;
+	}
 
 	return 0;
 }
@@ -862,6 +1101,7 @@ err_put_sub_pdev:
 	hpc_unregister_sub_pdev(hdev);
 
 err_put_hdev:
+	hpc_of_unparse_npu_arb(hdev);
 	free_page((unsigned long)hdev);
 
 	return ret;
@@ -900,6 +1140,7 @@ static void hpc_remove(struct platform_device *pdev)
 	}
 
 	hpc_of_unparse_heap(hdev);
+	hpc_of_unparse_npu_arb(hdev);
 	mutex_destroy(&hdev->lock);
 	platform_set_drvdata(pdev, NULL);
 	free_page((unsigned long)hdev);
@@ -922,7 +1163,7 @@ static struct platform_driver hpc_driver = {
 };
 module_platform_driver(hpc_driver);
 
-MODULE_SOFTDEP("pre: hpc_mbox");
+MODULE_SOFTDEP("pre: hpc_mbox xr_hwspinlock");
 MODULE_AUTHOR("High Performance Computing Group");
 MODULE_DESCRIPTION("HPC Boot Driver");
 MODULE_LICENSE("GPL v2");

@@ -169,6 +169,7 @@ void dp_hw_ctrl_set_pattern(struct dpu_hw_blk *hw, enum dp_training_pattern patt
 void dp_hw_ctrl_enable_per_lane_power_mode(struct dpu_hw_blk *hw);
 void dp_hw_ctrl_disable_ssc(struct dpu_hw_blk *hw, bool disable);
 void dp_hw_ctrl_enable_fec(struct dpu_hw_blk *hw, bool enable);
+void dp_hw_ctrl_enable_enhance_framing(struct dpu_hw_blk *hw, bool enable);
 void dp_hw_ctrl_enable_enhance_frame_with_fec(struct dpu_hw_blk *hw, bool enable);
 void _dp_hw_ctrl_set_power_mode(struct dpu_hw_blk *hw, u8 power_mode);
 void _dp_hw_ctrl_set_lane_count(struct dpu_hw_blk *hw, enum dp_lane_count lane_count);

@@ -13,6 +13,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/atomic.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/component.h>
@@ -986,6 +987,8 @@ static struct drm_driver dpu_drm_drv = {
 	.minor = DRIVER_MINOR,
 };
 
+static atomic_t dpu_platform_shutdown_done = ATOMIC_INIT(0);
+
 #ifdef CONFIG_PM_SLEEP
 static char *_get_dpu_pm_string(u32 pm_mode)
 {
@@ -1028,6 +1031,7 @@ static int dpu_pm_suspend(struct device *dev)
 	struct drm_plane *plane;
 	u32 current_power_mode;
 	int i, ret = 0, num_crtcs = 0;
+	bool is_shutdown = atomic_read(&dpu_platform_shutdown_done) != 0;
 
 	DPU_INFO("Enter\n");
 
@@ -1053,14 +1057,16 @@ static int dpu_pm_suspend(struct device *dev)
 		dpu_cont_display_res_force_release(dpu_drm_dev->dpu_kms->power_mgr);
 	}
 
-	if (dpu_kms->suspend_state)
-		drm_atomic_state_put(dpu_kms->suspend_state);
-	dpu_kms->suspend_state = drm_atomic_helper_duplicate_state(drm_dev, &ctx);
-	if (IS_ERR_OR_NULL(dpu_kms->suspend_state)) {
-		ret = PTR_ERR(dpu_kms->suspend_state);
-		DPU_ERROR("failed to back up suspend state, %d\n", ret);
-		dpu_kms->suspend_state = NULL;
-		goto unlock;
+	if (!is_shutdown) {
+		if (dpu_kms->suspend_state)
+			drm_atomic_state_put(dpu_kms->suspend_state);
+		dpu_kms->suspend_state = drm_atomic_helper_duplicate_state(drm_dev, &ctx);
+		if (IS_ERR_OR_NULL(dpu_kms->suspend_state)) {
+			ret = PTR_ERR(dpu_kms->suspend_state);
+			DPU_ERROR("failed to back up suspend state, %d\n", ret);
+			dpu_kms->suspend_state = NULL;
+			goto unlock;
+		}
 	}
 
 	state = drm_atomic_state_alloc(drm_dev);
@@ -1098,7 +1104,7 @@ static int dpu_pm_suspend(struct device *dev)
 		if (conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
 			dsi_conn = to_dsi_connector(conn);
 			current_power_mode = dsi_conn->current_power_mode;
-			if (current_power_mode == DPU_POWER_MODE_DOZE) {
+			if (current_power_mode == DPU_POWER_MODE_DOZE && !is_shutdown) {
 				conn_state = drm_atomic_get_connector_state(state, conn);
 				if (IS_ERR_OR_NULL(conn_state)) {
 					DPU_ERROR("failed to get dsi connector state\n");
@@ -1296,6 +1302,7 @@ static int dpu_drm_bind(struct device *dev)
 	ret = dpu_kms_obj_init(drm_dev);
 	if (ret) {
 		DPU_ERROR("failed to init dpu kms object\n");
+		dev_set_drvdata(dev, NULL);
 		return ret;
 	}
 
@@ -1371,6 +1378,7 @@ bind_fail:
 	drm_mode_config_cleanup(drm_dev);
 kms_fail:
 	dpu_kms->funcs->deinit(dpu_kms);
+	dev_set_drvdata(dev, NULL);
 	drm_dev_put(drm_dev);
 	return ret;
 }
@@ -1407,6 +1415,8 @@ static void dpu_drm_unbind(struct device *dev)
 	dpu_exception_dbg_ctx_deinit(dpu_kms);
 
 	dpu_kms_obj_deinit(drm_dev);
+
+	dev_set_drvdata(dev, NULL);
 }
 
 static const struct component_master_ops dpu_drm_component_ops = {
@@ -1452,6 +1462,8 @@ static int dpu_pdev_probe(struct platform_device *pdev)
 {
 	int ret;
 
+	atomic_set(&dpu_platform_shutdown_done, 0);
+
 	ret = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
 	if (ret)
 		DPU_ERROR("dma_set_mask_and_coherent failed (%d)\n", ret);
@@ -1464,6 +1476,34 @@ static void dpu_pdev_remove(struct platform_device *pdev)
 	component_master_del(&pdev->dev, &dpu_drm_component_ops);
 }
 
+static void dpu_pdev_shutdown(struct platform_device *pdev)
+{
+#ifdef CONFIG_PM_SLEEP
+	int ret;
+#endif
+
+	if (!pdev)
+		return;
+
+	if (!platform_get_drvdata(pdev)) {
+		DPU_WARN("%s: drm device is null during shutdown\n", __func__);
+		return;
+	}
+
+	if (atomic_cmpxchg(&dpu_platform_shutdown_done, 0, 1) != 0) {
+		DPU_INFO("%s: platform shutdown already done\n", __func__);
+		return;
+	}
+
+	DPU_INFO("%s: platform shutdown enter\n", __func__);
+#ifdef CONFIG_PM_SLEEP
+	ret = dpu_pm_suspend(&pdev->dev);
+	if (ret)
+		DPU_ERROR("%s: platform shutdown suspend failed, ret %d\n", __func__, ret);
+#endif
+	DPU_INFO("%s: platform shutdown exit\n", __func__);
+}
+
 static const struct of_device_id dt_match[] = {
 	{ .compatible = "xring,dpu-kms" },
 	{},
@@ -1474,6 +1514,7 @@ MODULE_DEVICE_TABLE(of, dt_match);
 static struct platform_driver dpu_platform_driver = {
 	.probe = dpu_pdev_probe,
 	.remove = dpu_pdev_remove,
+	.shutdown = dpu_pdev_shutdown,
 	.driver = {
 		.name = "xring_drm",
 		.of_match_table = dt_match,

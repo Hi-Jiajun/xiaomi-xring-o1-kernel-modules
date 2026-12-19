@@ -25,6 +25,9 @@
 #include <linux/types.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/limits.h>
+#include <linux/spinlock.h>
 #include <linux/delay.h>
 #include <linux/usb/phy.h>
 #include <linux/acpi.h>
@@ -544,13 +547,16 @@ static int subpmic_chg_dump_regs(struct subpmic_chg_device *sc, char *buf)
 	u8 val = 0;
 	int count = 0;
 
+	if (!sc)
+		return -ENODEV;
+
 	for (reg = SUBPMIC_REG_DEVICE_ID; reg < SUBPMIC_REG_MAX; reg++) {
 		ret = subpmic_chg_read_byte(sc, reg, &val);
 		if (ret < 0)
 			return ret;
-		if (buf)
-			count += snprintf(buf + count, PAGE_SIZE - count,
-							"[0x%x] -> 0x%x\n", reg, val);
+		if (buf && count < PAGE_SIZE)
+			count += scnprintf(buf + count, PAGE_SIZE - count,
+					   "[0x%x] -> 0x%x\n", reg, val);
 		mca_log_info("[0x%x] -> 0x%x\n", reg, val);
 	}
 
@@ -791,7 +797,7 @@ static int subpmic_chg_get_adc_val(struct subpmic_chg_device *sc,
 	int pct;
 	int adc_val = 0;
 
-	if (!sc || !val_out)
+	if (!sc || !val_out || (int)id < ADC_IBUS || id > ADC_BATID)
 		return -EINVAL;
 
 	ret = subpmic_chg_field_read(sc, F_ADC_EN);
@@ -1287,7 +1293,7 @@ static int subpmic_chg_get_online(struct subpmic_chg_device *sc, int *en)
 	*en = en_temp;
 	if (!(sc->state.online || usb_present || wls_online))
 		sc6601_ctrl_vbus_path(sc, RESUME_BUCK_VBUS_GPIO_VAL);
-	mca_log_err("buck vbus online = %d, cp vbus online = %d (ret=%d), vbus online = %d, wls online = %d (ret=%d), pd_active = %d (ret=%d)\n",
+	mca_log_debug("buck vbus online = %d, cp vbus online = %d (ret=%d), vbus online = %d, wls online = %d (ret=%d), pd_active = %d (ret=%d)\n",
 		    sc->state.online, usb_present, cp_ret, *en, wls_online, wls_ret, pd_active, pd_ret);
 	return 0;
 }
@@ -2420,13 +2426,16 @@ static int sc_chg_get_chg_en(void *data, bool *en)
 
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
 
+	if (!sc || !en)
+		return -EINVAL;
+
 	ret = subpmic_chg_field_read(sc, F_CHG_EN);
 	if (ret < 0)
-		return 0;
+		return ret;
 
 	*en = !!ret;
 	mca_log_info("chg status is %s\n", *en ? "enable" : "disable");
-	return ret;
+	return 0;
 }
 
 static int sc6601_get_adc_val(struct subpmic_chg_device *sc,
@@ -2435,7 +2444,7 @@ static int sc6601_get_adc_val(struct subpmic_chg_device *sc,
 	int val = 0;
 	int ret;
 
-	if (!sc || !val_out)
+	if (!sc || !val_out || (int)id < ADC_IBUS || id > ADC_BATID)
 		return -EINVAL;
 
 	switch (id) {
@@ -2497,18 +2506,6 @@ static int sc6601_get_adc_val(struct subpmic_chg_device *sc,
 
 	*val_out = val;
 	return 0;
-}
-
-static int sc6601_get_adc(struct subpmic_chg_device *sc, enum ADC_MODULE id)
-{
-	int val = 0;
-	int ret;
-
-	ret = sc6601_get_adc_val(sc, id, &val);
-	if (ret < 0)
-		return ret;
-
-	return val;
 }
 
 static int sc6601_subpmic_bc12_det_en(int en, void *data)
@@ -2593,9 +2590,18 @@ __maybe_unused
 static int sc6601_get_batt_id(void *data, int *id)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*id = sc6601_get_adc(sc, ADC_BATID);
-	return sc6601_get_adc(sc, ADC_BATID);
+	if (!sc || !id)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_BATID, &val);
+	if (ret < 0)
+		return ret;
+
+	*id = val;
+	return 0;
 }
 
 static int sc6601_get_die_temp(void *data, int *temp)
@@ -2677,41 +2683,88 @@ static int sc6601_get_bus_tsns(void *data, int *tsns)
 static int sc6601_get_sys_volt(void *data, int *vsys_min)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
-	*vsys_min = sc6601_get_adc(sc, ADC_VSYS) / 1000;
-	return sc6601_get_adc(sc, ADC_VSYS) / 1000;
+	int val = 0;
+	int ret;
+
+	if (!sc || !vsys_min)
+		return -EINVAL;
+
+	/* sc6601_get_adc_val(ADC_VSYS) already converts raw uV to mV */
+	ret = sc6601_get_adc_val(sc, ADC_VSYS, &val);
+	if (ret < 0)
+		return ret;
+
+	*vsys_min = val;
+	return 0;
 }
 
 static int sc6601_get_batt_curr(void *data, int *curr)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*curr = sc6601_get_adc(sc, ADC_IBAT) / 1000;
-	return sc6601_get_adc(sc, ADC_IBAT) / 1000;
+	if (!sc || !curr)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_IBAT, &val);
+	if (ret < 0)
+		return ret;
+
+	*curr = val / 1000;
+	return 0;
 }
 
 static int sc6601_get_batt_volt(void *data, int *volt)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*volt = sc6601_get_adc(sc, ADC_VBAT) / 1000;
-	return sc6601_get_adc(sc, ADC_VBAT) / 1000;
+	if (!sc || !volt)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_VBAT, &val);
+	if (ret < 0)
+		return ret;
+
+	*volt = val / 1000;
+	return 0;
 }
 
 __maybe_unused
 static int sc6601_get_batt_volt_sns(void *data, int *volt_sns)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*volt_sns = sc6601_get_adc(sc, ADC_VBATSNS) / 1000;
-	return sc6601_get_adc(sc, ADC_VBATSNS) / 1000;
+	if (!sc || !volt_sns)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_VBATSNS, &val);
+	if (ret < 0)
+		return ret;
+
+	*volt_sns = val / 1000;
+	return 0;
 }
 
 static int sc6601_get_ac_volt(void *data, int *volt)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*volt = sc6601_get_adc(sc, ADC_VAC);
-	return *volt;
+	if (!sc || !volt)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_VAC, &val);
+	if (ret < 0)
+		return ret;
+
+	*volt = val;
+	return 0;
 }
 
 static int sc6601_set_wls_vdd_flag(void *data, bool en)
@@ -2724,21 +2777,38 @@ static int sc6601_set_wls_vdd_flag(void *data, bool en)
 
 static int sc6601_get_bus_volt(void *data, int *bus_volt)
 {
-	int ret = 0;
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	/*for mca ops vbus uv*/
-	*bus_volt = sc6601_get_adc(sc, ADC_VBUS);
+	if (!sc || !bus_volt)
+		return -EINVAL;
+
+	/* for mca ops vbus uv */
+	ret = sc6601_get_adc_val(sc, ADC_VBUS, &val);
+	if (ret < 0)
+		return ret;
+
+	*bus_volt = val;
 	mca_log_info("vbus = %d\n", *bus_volt);
-	return ret;
+	return 0;
 }
 
 static int sc6601_get_bus_curr(void *data, int *bus_curr)
 {
 	struct subpmic_chg_device *sc = (struct subpmic_chg_device *)data;
+	int val = 0;
+	int ret;
 
-	*bus_curr = sc6601_get_adc(sc, ADC_IBUS);
-	return *bus_curr;
+	if (!sc || !bus_curr)
+		return -EINVAL;
+
+	ret = sc6601_get_adc_val(sc, ADC_IBUS, &val);
+	if (ret < 0)
+		return ret;
+
+	*bus_curr = val;
+	return 0;
 }
 
 static int sc6601_get_input_curr_lmt(void *data, int *curr_ma)
@@ -3179,7 +3249,7 @@ static void subpmic_power_irq_workfunc(struct work_struct *work)
 	}
 
 	sc6601_get_vbus_type(&vbus_type, sc);
-	mca_log_err("after qc identify, get vbus_type = %d\n", vbus_type);
+	mca_log_debug("after qc identify, get vbus_type = %d\n", vbus_type);
 	last_vbus_type = sc->vbus_type;
 	last_plug_in = online;
 }
@@ -3538,9 +3608,11 @@ static int sc6601a_subpmic_get_lpd_enable(void *data, int *lpd_en)
 {
 	int ret = 0;
 
+	if (!lpd_en)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_EN, lpd_en);
 	if (ret < 0)
-		mca_log_err("LPD get lpd_en value failed\n");
+		mca_log_err("LPD get lpd_en value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get lpd_en value = %d\n", *lpd_en);
 	return ret;
@@ -3550,9 +3622,11 @@ static int sc6601a_subpmic_get_lpd_status(void *data, int *lpd_bliquid)
 {
 	int ret = 0;
 
+	if (!lpd_bliquid)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_STATUS, lpd_bliquid);
 	if (ret < 0)
-		mca_log_err("LPD get lpd status failed\n");
+		mca_log_err("LPD get lpd status failed: %d\n", ret);
 	else
 		mca_log_info("LPD get lpd status value = %d\n", *lpd_bliquid);
 	return ret;
@@ -3562,9 +3636,11 @@ static int sc6601a_subpmic_get_lpd_sbu1(void *data, int *lpd_sbu1)
 {
 	int ret = 0;
 
+	if (!lpd_sbu1)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_SBU1, lpd_sbu1);
 	if (ret < 0)
-		mca_log_err("LPD get sbu1 value failed\n");
+		mca_log_err("LPD get sbu1 value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get sbu1 value = %d\n", *lpd_sbu1);
 	return ret;
@@ -3574,9 +3650,11 @@ static int sc6601a_subpmic_get_lpd_sbu2(void *data, int *lpd_sbu2)
 {
 	int ret = 0;
 
+	if (!lpd_sbu2)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_SBU2, lpd_sbu2);
 	if (ret < 0)
-		mca_log_err("LPD get sbu2 value failed\n");
+		mca_log_err("LPD get sbu2 value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get sbu2 value = %d\n", *lpd_sbu2);
 	return ret;
@@ -3586,9 +3664,11 @@ static int sc6601a_subpmic_get_lpd_cc1(void *data, int *lpd_cc1)
 {
 	int ret = 0;
 
+	if (!lpd_cc1)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_CC1, lpd_cc1);
 	if (ret < 0)
-		mca_log_err("LPD get cc1 value failed\n");
+		mca_log_err("LPD get cc1 value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get cc1 value = %d\n", *lpd_cc1);
 	return ret;
@@ -3598,9 +3678,11 @@ static int sc6601a_subpmic_get_lpd_cc2(void *data, int *lpd_cc2)
 {
 	int ret = 0;
 
+	if (!lpd_cc2)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_CC2, lpd_cc2);
 	if (ret < 0)
-		mca_log_err("LPD get cc2 value failed\n");
+		mca_log_err("LPD get cc2 value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get cc2 value = %d\n", *lpd_cc2);
 	return ret;
@@ -3610,9 +3692,11 @@ static int sc6601a_subpmic_get_lpd_dp(void *data, int *lpd_dp)
 {
 	int ret = 0;
 
+	if (!lpd_dp)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_DP, lpd_dp);
 	if (ret < 0)
-		mca_log_err("LPD get dp value failed\n");
+		mca_log_err("LPD get dp value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get dp value = %d\n", *lpd_dp);
 	return ret;
@@ -3622,9 +3706,11 @@ static int sc6601a_subpmic_get_lpd_dm(void *data, int *lpd_dm)
 {
 	int ret = 0;
 
+	if (!lpd_dm)
+		return -EINVAL;
 	ret = mca_lpd_get_reg(LPD_PROP_DM, lpd_dm);
 	if (ret < 0)
-		mca_log_err("LPD get dm value failed\n");
+		mca_log_err("LPD get dm value failed: %d\n", ret);
 	else
 		mca_log_info("LPD get dm value = %d\n", *lpd_dm);
 	return ret;
@@ -3632,27 +3718,31 @@ static int sc6601a_subpmic_get_lpd_dm(void *data, int *lpd_dm)
 
 static int sc6601a_subpmic_set_lpd_sbu1(void *data, int lpd_sbu1)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static int sc6601a_subpmic_set_lpd_control(void *data, int lpd_control)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static int sc6601a_subpmic_get_lpd_control(void *data, int *lpd_control)
 {
-	return 0;
+	if (!lpd_control)
+		return -EINVAL;
+	return -EOPNOTSUPP;
 }
 
 static int sc6601a_subpmic_set_lpd_uart_control(void *data, int lpd_uart_control)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static int sc6601a_subpmic_get_lpd_uart_control(void *data, int *lpd_uart_control)
 {
-	return 0;
+	if (!lpd_uart_control)
+		return -EINVAL;
+	return -EOPNOTSUPP;
 }
 
 static struct platform_bc12_class_ops bc12_ops = {
@@ -3879,6 +3969,10 @@ static irqreturn_t subpmic_chg_dpdm_alert_handler(int irq, void *data)
 
 static irqreturn_t subpmic_chg_buck_alert_handler(int irq, void *data)
 {
+	static DEFINE_SPINLOCK(buck_flt_log_lock);
+	static u32 last_buck_flt;
+	static u32 buck_flt_suppressed;
+	static unsigned long last_buck_log_jiffies;
 	struct subpmic_chg_device *sc = data;
 	int ret;
 	u8 val[3];
@@ -3890,8 +3984,62 @@ static irqreturn_t subpmic_chg_buck_alert_handler(int irq, void *data)
 
 	flt = val[0] + (val[1] << 8);
 
-	if (flt != 0)
-		mca_log_err("Buck FAULT : 0x%x\n", flt);
+	if (flt != 0) {
+		unsigned long flags;
+		unsigned long now = jiffies;
+		bool should_log = false;
+		u32 flush_flt = 0;
+		u32 flush_suppressed = 0;
+		u32 suppressed = 0;
+
+		spin_lock_irqsave(&buck_flt_log_lock, flags);
+		if (flt != last_buck_flt) {
+			if (last_buck_flt != 0 && buck_flt_suppressed > 0) {
+				flush_flt = last_buck_flt;
+				flush_suppressed = buck_flt_suppressed;
+			}
+			last_buck_flt = flt;
+			last_buck_log_jiffies = now;
+			buck_flt_suppressed = 0;
+			should_log = true;
+		} else if (time_after_eq(now, last_buck_log_jiffies + 10 * HZ)) {
+			last_buck_log_jiffies = now;
+			suppressed = buck_flt_suppressed;
+			buck_flt_suppressed = 0;
+			should_log = true;
+		} else if (buck_flt_suppressed < UINT_MAX) {
+			buck_flt_suppressed++;
+		}
+		spin_unlock_irqrestore(&buck_flt_log_lock, flags);
+
+		if (flush_suppressed)
+			mca_log_err("Buck FAULT : 0x%x (suppressed %u prior)\n",
+				    flush_flt, flush_suppressed);
+		if (should_log) {
+			if (suppressed)
+				mca_log_err("Buck FAULT : 0x%x (suppressed %u)\n",
+					    flt, suppressed);
+			else
+				mca_log_err("Buck FAULT : 0x%x\n", flt);
+		}
+	} else {
+		unsigned long flags;
+		u32 flush_flt = 0;
+		u32 flush_suppressed = 0;
+
+		spin_lock_irqsave(&buck_flt_log_lock, flags);
+		if (last_buck_flt != 0 && buck_flt_suppressed > 0) {
+			flush_flt = last_buck_flt;
+			flush_suppressed = buck_flt_suppressed;
+		}
+		last_buck_flt = 0;
+		buck_flt_suppressed = 0;
+		spin_unlock_irqrestore(&buck_flt_log_lock, flags);
+
+		if (flush_suppressed)
+			mca_log_err("Buck FAULT : 0x%x (suppressed %u before clear)\n",
+				    flush_flt, flush_suppressed);
+	}
 
 	ret = subpmic_chg_bulk_read(sc, SUBPMIC_REG_CHG_INT_STAT, val, 3);
 	if (ret < 0)
@@ -4244,6 +4392,9 @@ static ssize_t subpmic_chg_show_regs(struct device *dev,
 {
 	struct subpmic_chg_device *sc = dev_get_drvdata(dev);
 
+	if (!sc)
+		return -ENODEV;
+
 	return subpmic_chg_dump_regs(sc, buf);
 }
 static int get_parameters(char *buf, unsigned long *param, int num_of_par)
@@ -4269,75 +4420,90 @@ static ssize_t subpmic_chg_test_store_property(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct subpmic_chg_device *sc = dev_get_drvdata(dev);
-	int ret/*, i*/;
-	long val;
+	char kbuf[64];
+	size_t copy_len;
+	int ret = 0;
+	unsigned long val = 0;
 
-	ret = get_parameters((char *)buf, &val, 1);
+	if (!sc)
+		return -ENODEV;
+
+	copy_len = min(count, sizeof(kbuf) - 1);
+	memcpy(kbuf, buf, copy_len);
+	kbuf[copy_len] = '\0';
+
+	ret = get_parameters(kbuf, &val, 1);
 	if (ret < 0) {
 		dev_err(dev, "get parameters fail\n");
 		return -EINVAL;
 	}
 	switch (val) {
 	case 1: /* enable otg */
-		subpmic_chg_request_otg(sc, 0, true);
+		ret = subpmic_chg_request_otg(sc, 0, true);
 		break;
 	case 2: /* disenable otg */
-		subpmic_chg_request_otg(sc, 0, false);
+		ret = subpmic_chg_request_otg(sc, 0, false);
 		break;
 	case 3: /* open led1 flash mode */
-		subpmic_chg_set_led_flash_curr(sc, LED1_FLASH, 300);
+		ret = subpmic_chg_set_led_flash_curr(sc, LED1_FLASH, 300);
 		break;
 	case 4:
-		subpmic_chg_set_led_flash_curr(sc, LED2_FLASH, 300);
+		ret = subpmic_chg_set_led_flash_curr(sc, LED2_FLASH, 300);
 		break;
 	case 5:
-		subpmic_chg_set_led_flash_curr(sc, LED_ALL_FLASH, 300);
+		ret = subpmic_chg_set_led_flash_curr(sc, LED_ALL_FLASH, 300);
 		break;
 	case 6:
-		subpmic_chg_set_led_flash_enable(sc, LED1_FLASH, true);
+		ret = subpmic_chg_set_led_flash_enable(sc, LED1_FLASH, true);
 		break;
 	case 7:
-		subpmic_chg_set_led_flash_enable(sc, LED2_FLASH, true);
+		ret = subpmic_chg_set_led_flash_enable(sc, LED2_FLASH, true);
 		break;
 	case 8:
-		subpmic_chg_set_led_flash_enable(sc, LED_ALL_FLASH, true);
+		ret = subpmic_chg_set_led_flash_enable(sc, LED_ALL_FLASH, true);
 		break;
 	case 9:
-		subpmic_chg_set_led_flash_enable(sc, LED_ALL_FLASH, false);
+		ret = subpmic_chg_set_led_flash_enable(sc, LED_ALL_FLASH, false);
 		break;
 	case 10:
 		switch (subpmic_chg_qc_identify(sc)) {
 		case QC2_MODE:
-			subpmic_chg_request_qc20(sc, 9000);
+			ret = subpmic_chg_request_qc20(sc, 9000);
 			break;
 		case QC3_MODE:
-			subpmic_chg_request_qc30(sc, 9000);
+			ret = subpmic_chg_request_qc30(sc, 9000);
 			mdelay(2000);
-			subpmic_chg_request_qc30(sc, 5000);
+			if (ret == 0)
+				ret = subpmic_chg_request_qc30(sc, 5000);
 			break;
 		case QC3_5_18W_MODE:
 		case QC3_5_27W_MODE:
 		case QC3_5_45W_MODE:
-			subpmic_chg_request_qc35(sc, 9000);
+			ret = subpmic_chg_request_qc35(sc, 9000);
 			mdelay(2000);
-			subpmic_chg_request_qc35(sc, 5000);
+			if (ret == 0)
+				ret = subpmic_chg_request_qc35(sc, 5000);
 			break;
 		default:
+			ret = -EOPNOTSUPP;
 			break;
 		}
 		break;
 	case 11:
-		subpmic_chg_request_qc35(sc, 9000);
+		ret = subpmic_chg_request_qc35(sc, 9000);
 		break;
 	case 12:
-		subpmic_chg_field_write(sc, F_QC3_PULS, true);
+		ret = subpmic_chg_field_write(sc, F_QC3_PULS, true);
 		break;
 	case 13:
-		subpmic_chg_field_write(sc, F_QC3_MINUS, true);
+		ret = subpmic_chg_field_write(sc, F_QC3_MINUS, true);
 		break;
 	default:
-		break;
+		return -EINVAL;
 	}
+
+	if (ret < 0)
+		return ret;
 
 	return count;
 }

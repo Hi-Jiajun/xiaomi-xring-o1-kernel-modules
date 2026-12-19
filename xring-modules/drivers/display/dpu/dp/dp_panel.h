@@ -221,6 +221,10 @@ void dp_panel_send_metadata_intr_handler(struct dp_panel *panel);
 int dp_panel_config_hdr_commit(struct dp_panel *panel,
 		struct dp_connector_state *dp_conn_state);
 
+int dp_panel_get_dpcd_caps(struct dp_panel *panel, u8 *feature_enum_out);
+int dp_panel_refresh_edid(struct dp_panel *panel, struct drm_connector *conn,
+		u8 feature_enum_dpcd);
+
 int dp_panel_init(struct dp_display *display, struct dp_panel **panel);
 void dp_panel_deinit(struct dp_panel *panel);
 

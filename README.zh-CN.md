@@ -2,12 +2,12 @@
 
 # xiaomi-xring-o1-kernel-modules
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![开源许可证: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-2563eb)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![开源许可证: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零专有二进制**：本仓仅收录纯文本 Linux 内核驱动源码、零 KMI 漂移补丁与离线门禁脚手架，严禁存放任何 `.ko` / `.bin` / `.img` / `.ta` 闭源制品。
 
-面向小米玄戒 `XRING O1` SoC 平台（`dijun` / `violin`，ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`，Linux `6.18.32-4k` 及上游内核演进）的操作系统中立纯源码内核驱动模块、零 KMI 漂移补丁栈与四层离线验证体系。
+面向小米玄戒 `XRING O1` SoC 平台（`dijun` / `violin`，ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`，兼容 Linux `6.18.32-4k` 基线与 `6.18.67-4k` LTS 演进）的操作系统中立纯源码内核驱动模块、零 KMI 漂移补丁栈与四层离线验证体系。
 
 ---
 
@@ -24,7 +24,7 @@
 | `sibling-recovered/` | 15 份经核验的 MiCode 同源分支 `GPL-2.0` 找回模块及 `violin-v-oss` `x_sys_pm.c`，附完整 SHA-256 溯源清单（`MANIFEST.json`；已剔除厂商 UFS 固件十六进制数组）。 |
 | `kernel-patches/` | 零 KMI 漂移 Linux `6.18.32-4k` 补丁栈（`6.18.32/` 含 BBML2/BBML3 硅片勘误白名单、`rodata=noalias` 块映射与容器 KABI 栈；`mt6639-r2/` 并发/netns/卸载补丁）。 |
 | `scripts/` | 软链接校验修复、同源模块溯源拉取、仓库卫生与 DCO 门禁、隔离 `6.18.32-4k` kbuild 引导、Linux 7.x K7 就绪度审计与 L1-L3 离线验证调度器。 |
-| `tests/` | L1 宿主机四模单元测试（`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`）与原生 Linux KUnit 套件（`tests/kunit/xring_o1_kunit_suite.c`）及内核自测模块、L2 编译期 `_Static_assert` ABI 布局断言，以及 L3 黄金协议向量回放与 4 核 SMP QEMU `6.18.32-4k` 压测夹具。 |
+| `tests/` | L1 宿主机四模单元测试（`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`，含 `tests/host/` 新增的 `dp_link_status_618`、`r8r8_lane_e` 与 `wave_h1b_hw_native` 三组宿主单测）与原生 Linux KUnit 套件（`tests/kunit/xring_o1_kunit_suite.c`）及内核自测模块、L2 编译期 `_Static_assert` ABI 布局断言，以及 L3 黄金协议向量回放与 4 核 SMP QEMU `6.18.32-4k` 压测夹具。 |
 
 ---
 
@@ -57,9 +57,9 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 
 ## 4. 上下游协同与关联生态仓库
 
-- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源驱动专题](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源驱动专题](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 - **基础设备树与 KMI 基线**：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
-- **UniOHOS 内核与硬件适配仓**：[`UniOHOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)、[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) 与 [`UniOHOS/gki-sdk`](https://github.com/UniOHOS/gki-sdk)
+- **PaeoniaOS 内核与硬件适配仓**：[`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)、[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) 与 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)
 - **配套用户态驱动、固件工具与无线研究**：[`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers)、[`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware) 与 [`Hi-Jiajun/mt6639-wifi7-dijun`](https://github.com/Hi-Jiajun/mt6639-wifi7-dijun)
 
 ---

@@ -140,6 +140,7 @@ int fk_acore_register(uint16_t session_id, fk_acore_cb cb, void *priv)
 {
 	int ret = EOK;
 	struct acore_stream *ac_strm = NULL;
+	bool newly_alloc = false;
 
 	AUD_LOG_INFO(AUD_CORE, "session(0x%x)", session_id);
 	get_adsp_time();
@@ -158,19 +159,22 @@ int fk_acore_register(uint16_t session_id, fk_acore_cb cb, void *priv)
 			AUD_LOG_ERR(AUD_CORE, "register 0x%x fail.", session_id);
 			goto FUNC_ERR;
 		}
+		newly_alloc = true;
 	}
 
-	if (atomic_read(&ac_strm->init_flag) == 0)
-		fk_acore_stream_prepare(ac_strm);
+	/* Atomically publish cb/priv before init_flag under strm_lock; skip on SSR. */
+	ret = fk_acore_stream_prepare_cb(ac_strm, cb, priv);
+	if (ret != EOK) {
+		AUD_LOG_ERR(AUD_CORE, "register 0x%x prepare fail(%d).", session_id, ret);
+		if (newly_alloc)
+			goto FUNC_ERR;
+		return ret;
+	}
 
 	fk_adsp_vote_register(ac_strm->sess_id);
 
 	AUD_LOG_DBG(AUD_CORE, "session id 0x%x init flag %d.",
 		session_id, atomic_read(&ac_strm->init_flag));
-
-	/* update callback function and private parameters */
-	ac_strm->cb = cb;
-	ac_strm->priv = priv;
 
 	/*
 	 *  if stream type is ultra, create queue and process thread.
@@ -200,6 +204,7 @@ int fk_acore_register(uint16_t session_id, fk_acore_cb cb, void *priv)
 FUNC_ERR:
 	if (ac_strm) {
 		AUD_LOG_INFO(AUD_CORE, "idle acore");
+		/* Contract: fk_acore_register runs in sleepable, non-callback context. */
 		fk_acore_stream_idle(ac_strm);
 	}
 
@@ -265,7 +270,7 @@ int fk_acore_unregister(uint16_t session_id)
 	 */
 	ret = fk_acore_stream_shutdown(ac_strm);
 	if (ret < 0) {
-		/* idle stream instance after unregister */
+		/* Contract: fk_acore_unregister runs in sleepable, non-callback context. */
 		fk_acore_stream_idle(ac_strm);
 
 		AUD_LOG_ERR(AUD_CORE, "stream(0x%x) shutdown failure", session_id);
@@ -280,7 +285,7 @@ int fk_acore_unregister(uint16_t session_id)
 
 	fk_adsp_vote_unregister(ac_strm->sess_id);
 
-	/* idle stream instance after unregister */
+	/* Contract: fk_acore_unregister runs in sleepable, non-callback context. */
 	fk_acore_stream_idle(ac_strm);
 
 	AUD_LOG_DBG(AUD_CORE, "completed");

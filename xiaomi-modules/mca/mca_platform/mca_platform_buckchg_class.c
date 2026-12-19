@@ -159,8 +159,10 @@ int platform_class_buckchg_ops_get_bus_curr(unsigned int role, int *bus_curr)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!bus_curr)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_curr))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_bus_curr(temp_data->data, bus_curr);
 }
@@ -170,8 +172,10 @@ int platform_class_buckchg_ops_get_bus_volt(unsigned int role, int *bus_volt)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!bus_volt)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_volt))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_bus_volt(temp_data->data, bus_volt);
 
@@ -182,8 +186,10 @@ int platform_class_buckchg_ops_get_usb_sns_volt(unsigned int role, int *bus_volt
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_volt))
-		return -1;
+	if (!bus_volt)
+		return -EINVAL;
+	if (platform_class_buckchg_invalid_ops(temp_data, get_usb_sns_volt))
+		return -ENODEV;
 
 	return temp_data->ops->get_usb_sns_volt(temp_data->data, bus_volt);
 
@@ -194,8 +200,10 @@ int platform_class_buckchg_ops_get_ac_volt(unsigned int role, int *mV)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!mV)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_ac_volt))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_ac_volt(temp_data->data, mV);
 
@@ -206,8 +214,10 @@ int platform_class_buckchg_ops_get_batt_volt_sns(unsigned int role, int *sns)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!sns)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_volt_sns))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_batt_volt_sns(temp_data->data, sns);
 }
@@ -217,8 +227,10 @@ int platform_class_buckchg_ops_get_batt_volt(unsigned int role, int *mV)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!mV)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_volt))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_batt_volt(temp_data->data, mV);
 }
@@ -228,8 +240,10 @@ int platform_class_buckchg_ops_get_batt_curr(unsigned int role, int *mA)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!mA)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_curr))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_batt_curr(temp_data->data, mA);
 
@@ -240,8 +254,10 @@ int platform_class_buckchg_ops_get_sys_volt(unsigned int role, int *vsys_min)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!vsys_min)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_sys_volt))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_sys_volt(temp_data->data, vsys_min);
 }
@@ -290,8 +306,10 @@ int platform_class_buckchg_ops_get_batt_id(unsigned int role, int *id)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!id)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_id))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_batt_id(temp_data->data, id);
 }
@@ -822,8 +840,10 @@ int platform_class_buckchg_ops_get_lpd_enable(unsigned int role, int *lpd_en)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_en)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_enable))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_enable(temp_data->data, lpd_en);
 
@@ -834,8 +854,10 @@ int platform_class_buckchg_ops_get_lpd_status(unsigned int role, int *lpd_status
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_status)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_status))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_status(temp_data->data, lpd_status);
 
@@ -846,8 +868,10 @@ int platform_class_buckchg_ops_get_lpd_sbu1(unsigned int role, int *lpd_sbu1)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_sbu1)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_sbu1))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_sbu1(temp_data->data, lpd_sbu1);
 
@@ -858,8 +882,10 @@ int platform_class_buckchg_ops_get_lpd_sbu2(unsigned int role, int *lpd_sbu2)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_sbu2)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_sbu2))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_sbu2(temp_data->data, lpd_sbu2);
 
@@ -870,8 +896,10 @@ int platform_class_buckchg_ops_get_lpd_cc1(unsigned int role, int *lpd_cc1)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_cc1)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_cc1))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_cc1(temp_data->data, lpd_cc1);
 
@@ -882,8 +910,10 @@ int platform_class_buckchg_ops_get_lpd_cc2(unsigned int role, int *lpd_cc2)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_cc2)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_cc2))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_cc2(temp_data->data, lpd_cc2);
 
@@ -894,8 +924,10 @@ int platform_class_buckchg_ops_get_lpd_dp(unsigned int role, int *lpd_dp)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_dp)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_dp))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_dp(temp_data->data, lpd_dp);
 
@@ -906,8 +938,10 @@ int platform_class_buckchg_ops_get_lpd_dm(unsigned int role, int *lpd_dm)
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_dm)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_dm))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_dm(temp_data->data, lpd_dm);
 
@@ -919,7 +953,7 @@ int platform_class_buckchg_ops_set_lpd_sbu1(unsigned int role, int lpd_sbu1)
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
 	if (platform_class_buckchg_invalid_ops(temp_data, set_lpd_sbu1))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->set_lpd_sbu1(temp_data->data, lpd_sbu1);
 }
@@ -930,7 +964,7 @@ int platform_class_buckchg_ops_set_lpd_control(unsigned int role, int lpd_contro
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
 	if (platform_class_buckchg_invalid_ops(temp_data, set_lpd_control))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->set_lpd_control(temp_data->data, lpd_control);
 }
@@ -940,8 +974,10 @@ int platform_class_buckchg_ops_get_lpd_control(unsigned int role, int *lpd_contr
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_control)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_control))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_control(temp_data->data, lpd_control);
 
@@ -953,7 +989,7 @@ int platform_class_buckchg_ops_set_lpd_uart_control(unsigned int role, int lpd_u
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
 	if (platform_class_buckchg_invalid_ops(temp_data, set_lpd_uart_control))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->set_lpd_uart_control(temp_data->data, lpd_uart_control);
 }
@@ -963,8 +999,10 @@ int platform_class_buckchg_ops_get_lpd_uart_control(unsigned int role, int *lpd_
 {
 	struct platform_class_buckchg_data *temp_data = platform_class_buckchg_get_ops_data(role);
 
+	if (!lpd_uart_control)
+		return -EINVAL;
 	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_uart_control))
-		return -1;
+		return -ENODEV;
 
 	return temp_data->ops->get_lpd_uart_control(temp_data->data, lpd_uart_control);
 

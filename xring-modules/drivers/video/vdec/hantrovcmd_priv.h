@@ -109,6 +109,16 @@ extern "C" {
 #define HW_WORK_STATE_PEND		3
 #define HW_WORK_STATE_ABORT		4
 
+enum cmdbuf_slot_state {
+	CMDBUF_SLOT_FREE = 0,
+	CMDBUF_SLOT_RESERVED,
+	CMDBUF_SLOT_LINKING,
+	CMDBUF_SLOT_LINKED,
+	CMDBUF_SLOT_DETACHED,
+	CMDBUF_SLOT_REMOVING,
+	CMDBUF_SLOT_RELEASING,
+};
+
 #define _GET_PO(filp)	((struct proc_obj *)((struct vcmd_priv_ctx *)filp->private_data)->po)
 
 #define CMDBUF_OFF(id)		((id) * SLOT_SIZE_CMDBUF)
@@ -124,6 +134,7 @@ extern "C" {
 	(1 << ABNORMAL_IRQ_BIT_MASK(DEC_INTR_SRC_BIT))
 /* abnormal irq schedule */
 #define ABN_IRQ_SCHEDULE_BUFFER_EMPTY (0x1)
+#define ABN_IRQ_SCHEDULE_BUS_ERR      (0x2)
 
 /*offset of vcmd register*/
 enum {
@@ -182,7 +193,7 @@ extern int vsi_dumplvl;
 #define CMDBUF_ID_CHECK(id) \
 	({ \
 		int valid = 0; \
-		if ((id) >= SLOT_NUM_CMDBUF) { \
+		if ((u32)(id) >= SLOT_NUM_CMDBUF) { \
 			vcmd_klog(LOGLVL_ERROR, "%s: error cmdbuf id!\n", __func__); \
 			valid = -1; \
 		} \
@@ -260,6 +271,7 @@ struct proc_obj {
 	dma_addr_t xplayer_iova[4];
 	u32 vcmd_get_slice_info_flags;
 	u32 released;
+	u8 abi_mode;		/* XRING_K5_VDEC_ABI_{UNKNOWN,LEGACY_40B,OS4_56B} */
 };
 
 
@@ -332,6 +344,10 @@ struct cmdbuf_obj {
 	u8 jmp_ie;
 	/* the cmdbuf is occupied (1) or not (in free_obj_list). */
 	u8 is_occupied;
+	/* per-slot leaf lock (always irqsave) serializing lifecycle */
+	spinlock_t slot_lock;
+	u64 slot_gen;
+	u8 slot_state;
 	/* current CMDBUF physical address. */
 	addr_t cmd_pa;
 	/*current status CMDBUF physical address.*/
@@ -457,6 +473,7 @@ struct hantrovcmd_dev {
 	u32 init_cmd_idx;	//for setting init cmd
 
 	u32 aborted_cmdbuf_id;
+	u32 abort_waiters;
 
 	u8 mmu_enable;
 

@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/ratelimit.h>
 #include <linux/version.h>
 #include <mca/platform/platform_fg_ic_ops.h>
 #include <mca/common/mca_log.h>
@@ -38,6 +39,13 @@
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "fuelgauge_ic"
 #endif
+
+#define fg_log_err_ratelimited(fmt, ...) do { \
+	static DEFINE_RATELIMIT_STATE(_rs, DEFAULT_RATELIMIT_INTERVAL, \
+				      DEFAULT_RATELIMIT_BURST); \
+	if (__ratelimit(&_rs)) \
+		mca_log_err(fmt, ##__VA_ARGS__); \
+} while (0)
 
 #define BLOCK_LENGTH_MAX	64
 #define REG_BLOCK_LENGTH	32
@@ -377,6 +385,10 @@ static int fg_write_byte(struct bq_fg_chip *bq, u8 reg, u8 val)
 	int ret;
 
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
 	ret = __fg_write_byte(bq->client, reg, val);
 	mutex_unlock(&bq->i2c_rw_lock);
 
@@ -388,6 +400,10 @@ static int fg_read_byte(struct bq_fg_chip *bq, u8 reg, u8 *val)
 	int ret;
 
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
 	ret = __fg_read_byte(bq->client, reg, val);
 	mutex_unlock(&bq->i2c_rw_lock);
 
@@ -399,6 +415,10 @@ static int fg_read_word(struct bq_fg_chip *bq, u8 reg, u16 *val)
 	int ret;
 
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
 	ret = __fg_read_word(bq->client, reg, val);
 	mutex_unlock(&bq->i2c_rw_lock);
 
@@ -410,6 +430,10 @@ static int fg_write_word(struct bq_fg_chip *bq, u8 reg, u16 val)
 	int ret = 0;
 
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
 	ret = __fg_write_word(bq->client, reg, val);
 	mutex_unlock(&bq->i2c_rw_lock);
 	return ret;
@@ -420,6 +444,10 @@ static int fg_write_block(struct bq_fg_chip *bq, u8 reg, u8 *data, u8 len)
 	int ret;
 
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
 	ret = __fg_write_block(bq->client, reg, data, len);
 	mutex_unlock(&bq->i2c_rw_lock);
 
@@ -431,6 +459,10 @@ static int fg_read_block(struct bq_fg_chip *bq, u8 reg, u8 *buf, u8 len)
 	int ret;
 
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
 	ret = __fg_read_block(bq->client, reg, buf, len);
 	mutex_unlock(&bq->i2c_rw_lock);
 
@@ -496,6 +528,11 @@ static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 
 	mutex_lock(&bq->data_lock);
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		ret = -ESHUTDOWN;
+		mutex_unlock(&bq->i2c_rw_lock);
+		goto out;
+	}
 	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, 2, 36);
 	mutex_unlock(&bq->i2c_rw_lock);
 
@@ -544,6 +581,11 @@ static noinline int fg_mac_read_block_strict(struct bq_fg_chip *bq, u16 cmd, u8 
 
 	mutex_lock(&bq->data_lock);
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		ret = -ESHUTDOWN;
+		mutex_unlock(&bq->i2c_rw_lock);
+		goto out;
+	}
 	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf,
 				  FG_MAC_HEADER_LEN, FG_MAC_FRAME_LEN);
 	mutex_unlock(&bq->i2c_rw_lock);
@@ -607,6 +649,10 @@ static int fg_mac_write_block(struct bq_fg_chip *bq, u16 cmd, u8 *data, u8 len)
 	mutex_lock(&bq->data_lock);
 	/*write command/addr, data*/
 	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown_mode) {
+		ret = -ESHUTDOWN;
+		goto err_handle;
+	}
 	ret = __fg_write_block(bq->client, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, len + 2);
 	if (ret < 0) {
 		mca_log_err("wirte block failed %d %d\n", t_buf[0], t_buf[1]);
@@ -638,6 +684,10 @@ static int fg_read_i2c_block_data(struct bq_fg_chip *info, u8 reg, unsigned shor
 
 	if (!client || !client->adapter)
 		return -ENODEV;
+
+	/* Caller holds info->i2c_rw_lock. */
+	if (info->shutdown_mode)
+		return -ESHUTDOWN;
 
 	ret = i2c_smbus_read_i2c_block_data(client, reg, len, buf);
 	if (ret < 0) {
@@ -2937,17 +2987,26 @@ static int fg_sha256_auth(struct bq_fg_chip *bq, u8 *rand_num, int length)
 	t_buf[2 + length] = cksum_calc;
 	t_buf[2 + length + 1] = 0x24;
 	atomic_set(&bq->digest_in_process, 1); /* 1: set flag */
+	mutex_lock(&bq->data_lock);
 	ret = fg_write_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, length + 4);
 	if (ret < 0) {
-		mca_log_err("batt_auth write BQ_FG_REG_ALT_MAC fail\n");
+		mutex_unlock(&bq->data_lock);
+		if (ret == -ESHUTDOWN)
+			fg_log_err_ratelimited("batt_auth blocked by shutdown\n");
+		else
+			mca_log_err("batt_auth write BQ_FG_REG_ALT_MAC fail\n");
 		atomic_set(&bq->digest_in_process, 0); /* 0: clear flag */
 		return ret;
 	}
 	msleep(400);
 
 	ret = fg_read_block(bq, bq->regs[BQ_FG_REG_MAC_DATA], bq->digest, length);
+	mutex_unlock(&bq->data_lock);
 	if (ret < 0) {
-		mca_log_err("batt_auth read verify_digest fail\n");
+		if (ret == -ESHUTDOWN)
+			fg_log_err_ratelimited("batt_auth blocked by shutdown after delay\n");
+		else
+			mca_log_err("batt_auth read verify_digest fail\n");
 		atomic_set(&bq->digest_in_process, 0); /* 0: clear flag */
 		return ret;
 	}
@@ -2989,9 +3048,8 @@ static int set_verify_digest(struct bq_fg_chip *bq, u8 *rand_num)
 
 	strscpy(kbuf, rand_num, BATTERY_RANDOM_LEN + 1);
 	StringToHex(kbuf, random, &i);
-	fg_sha256_auth(bq, random, BATTERY_DIGEST_LEN);
 
-	return 0;
+	return fg_sha256_auth(bq, random, BATTERY_DIGEST_LEN);
 }
 
 static void fg_update_lifetime_data(struct bq_fg_chip *bq)
@@ -4796,11 +4854,11 @@ struct mca_sysfs_attr_info fg_sysfs_field_tbl[] = {
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_RSOC, rsoc),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_TEMP, temp),
 	mca_sysfs_attr_rw(fg_sysfs, 0664, FG_IC_PROP_CYCLE, cyclecount),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_QMAX, qmax),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_RM, rm),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_FCC, charger_full),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_SOH, soh),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_FCC_SOH, fcc_soh),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_QMAX, qmax),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_RM, rm),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_FCC, charger_full),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_SOH, soh),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_FCC_SOH, fcc_soh),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_FAST_CHARGE, fast_charge),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_RESISTANCE_ID, resistance_id),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_TSIM, tsim),
@@ -4814,7 +4872,7 @@ struct mca_sysfs_attr_info fg_sysfs_field_tbl[] = {
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_PACK_VENDOR_ID, pack_vendor),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CELL_VENDOR_ID, cell_vendor),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_EEPROM_VERSION, eeprom_version),
-	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_DESIGN_CAPACITY, design_capacity),
+	mca_sysfs_attr_ro(fg_sysfs, 0444, FG_IC_PROP_DESIGN_CAPACITY, design_capacity),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_CALC_RVALUE, calc_rvalue),
 	mca_sysfs_attr_ro(fg_sysfs, 0440, FG_IC_PROP_AGED_FLAG, aged_flag),
 	mca_sysfs_attr_rw(fg_sysfs, 0664, FG_IC_PROP_UI_SOH, ui_soh),
@@ -5561,6 +5619,7 @@ static int bq_fg_probe(struct i2c_client *client)
 	bq->fake_temp = FG_FAKE_TEMP_NONE;
 	bq->fg_vendor = VENDOR_INVALID;
 	bq->vendor_identified = false;
+	bq->shutdown_mode = false;
 	bq->batt_fcc = FG_RM_FCC_DEFAULT_TH * 1000;
 	i2c_set_clientdata(client, bq);
 	mutex_init(&bq->i2c_rw_lock);
@@ -5693,6 +5752,19 @@ static void bq_fg_remove(struct i2c_client *client)
 
 static void bq_fg_shutdown(struct i2c_client *client)
 {
+	struct bq_fg_chip *bq = client ? i2c_get_clientdata(client) : NULL;
+
+	if (bq) {
+		/*
+		 * OS4.0.5.0 bq_fg_shutdown locks +0x58 (i2c_rw_lock, the leaf
+		 * lock beneath data_lock at +0x80). Holding i2c_rw_lock drains
+		 * any active I2C transfer and keeps strict data_lock ->
+		 * i2c_rw_lock ordering without stalling on msleep(400).
+		 */
+		mutex_lock(&bq->i2c_rw_lock);
+		bq->shutdown_mode = true;
+		mutex_unlock(&bq->i2c_rw_lock);
+	}
 	mca_log_info("bq fuel gauge driver shutdown!\n");
 }
 

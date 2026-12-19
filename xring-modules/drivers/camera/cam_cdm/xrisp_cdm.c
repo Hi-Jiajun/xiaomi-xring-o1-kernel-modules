@@ -36,12 +36,10 @@ static int xrisp_cdm_open(struct file *filep)
 	if (!priv)
 		return -ENODEV;
 
-	xrisp_sys_set_user_task();
-
 	mutex_lock(&priv->dev_lock);
-	ret = atomic_cmpxchg(&priv->dev_opened, 0, 1);
-	if (ret != 0) {
+	if (atomic_cmpxchg(&priv->dev_opened, 0, 1) != 0) {
 		XRISP_PR_ERROR("xrisp_cdm busy, alreadly open, exit");
+		ret = -EBUSY;
 		goto out;
 	}
 
@@ -53,12 +51,16 @@ static int xrisp_cdm_open(struct file *filep)
 		priv->eventq = filep->private_data;
 		filep->private_data = priv->eventq;
 		g_provider_pid = current->pid;
+		xrisp_sys_set_user_task();
 	}
 
 out:
 	mutex_unlock(&priv->dev_lock);
-	XRISP_PR_INFO("xrisp cdm opened by %s(pid: %d), total_vm:%ld, rss:%ld", current->comm,
-		      current->pid, current->mm->total_vm, get_mm_rss(current->mm));
+	if (!ret)
+		XRISP_PR_INFO("xrisp cdm opened by %s(pid: %d), total_vm:%ld, rss:%ld",
+			      current->comm, current->pid,
+			      current->mm ? current->mm->total_vm : 0,
+			      current->mm ? get_mm_rss(current->mm) : 0);
 	return ret;
 }
 

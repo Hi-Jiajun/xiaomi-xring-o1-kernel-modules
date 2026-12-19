@@ -420,11 +420,37 @@ struct f1_wlan_policy {
 	int cpu;
 };
 
+#define F1_BCP_BIG_CPU_MIN_KHZ		1900000
+#define F1_BCP_BIG_CPU_MAX_KHZ		3000000
+#define F1_BCP_LIT_CPU_MIN_KHZ		600000
+#define F1_BCP_LIT_CPU_MAX_KHZ		1700000
+#define F1_BCP_INIT_SAMPLE_CNT		10U
+#define F1_BCP_TUNE_SAMPLE_CNT		5U
+#define F1_BCP_OUT_OF_MARGIN_LIMIT	6U
+
 static DEFINE_MUTEX(f1_boost_state_mutex);
 static DEFINE_MUTEX(f1_boost_mutex);
 static LIST_HEAD(f1_wlan_policy_list);
 static enum ENUM_F1_CPU_BOOST_STATUS f1_eCurrBoost = ENUM_F1_CPU_BOOST_INIT;
+static enum ENUM_F1_CPU_BOOST_STATUS f1_eLastPolicyBoost = ENUM_F1_CPU_BOOST_INIT;
+static struct BOOST_INFO f1_rPolicyBoostInfo;
+static uint64_t f1_u8AvgTputMbps;
+static uint64_t f1_u8LastTxTotal;
+static uint64_t f1_u8LastTxFail;
+static uint8_t f1_ucPolicySampleCnt;
+static uint8_t f1_ucOutOfMarginCnt;
 static atomic_t f1_boost_deinited = ATOMIC_INIT(0);
+
+static void f1_kalResetBoostPolicyLocked(void)
+{
+	f1_eLastPolicyBoost = ENUM_F1_CPU_BOOST_INIT;
+	memset(&f1_rPolicyBoostInfo, 0, sizeof(f1_rPolicyBoostInfo));
+	f1_u8AvgTputMbps = 0;
+	f1_u8LastTxTotal = 0;
+	f1_u8LastTxFail = 0;
+	f1_ucPolicySampleCnt = 0;
+	f1_ucOutOfMarginCnt = 0;
+}
 
 uint32_t f1_kalGetCpuBoostThreshold(void)
 {
@@ -750,6 +776,7 @@ void kalBoostCpuInit(struct ADAPTER *prAdapter)
 	mutex_lock(&f1_boost_state_mutex);
 	atomic_set(&f1_boost_deinited, 0);
 	f1_eCurrBoost = ENUM_F1_CPU_BOOST_LV0;
+	f1_kalResetBoostPolicyLocked();
 	f1_kalUpdateBoostInfo(prAdapter);
 	f1_kalSetCpuBoost(prAdapter, &f1_rBoostInfo[ENUM_F1_CPU_BOOST_LV0]);
 	mutex_unlock(&f1_boost_state_mutex);
@@ -768,8 +795,139 @@ void kalBoostCpuDeinit(void)
 		kfree(wReq);
 	}
 	f1_eCurrBoost = ENUM_F1_CPU_BOOST_INIT;
+	f1_kalResetBoostPolicyLocked();
 	mutex_unlock(&f1_boost_mutex);
 	mutex_unlock(&f1_boost_state_mutex);
+}
+
+static int32_t f1_kalBoostCpuPolicy(struct ADAPTER *prAdapter)
+{
+	struct PERF_MONITOR *prPerMonitor;
+	uint64_t u8CurTotal, u8CurFail, u8DiffTotal, u8DiffFail, u8Per;
+	uint64_t u8CurMbps;
+
+	if (!prAdapter || !prAdapter->rWifiVar.fgBoostCpuPolicyEn)
+		return 0;
+
+	prPerMonitor = &prAdapter->rPerMonitor;
+
+	mutex_lock(&f1_boost_state_mutex);
+	if (atomic_read(&f1_boost_deinited))
+		goto out_unlock;
+
+	if (f1_eCurrBoost >= ENUM_F1_CPU_BOOST_NUM)
+		goto out_unlock;
+
+	if (f1_rBoostInfo[f1_eCurrBoost].rCpuInfo.i4BigCpuFreq == 0 &&
+	    f1_rBoostInfo[f1_eCurrBoost].rCpuInfo.i4LittleCpuFreq == 0) {
+		prPerMonitor->fgPolicyReady = FALSE;
+		f1_ucPolicySampleCnt = 0;
+		f1_u8AvgTputMbps = 0;
+		f1_ucOutOfMarginCnt = 0;
+		goto out_unlock;
+	}
+
+	u8CurTotal = (uint64_t)prPerMonitor->ulTotalTxSuccessCount +
+		     (uint64_t)prPerMonitor->ulTotalTxFailCount;
+	u8CurFail = (uint64_t)prPerMonitor->ulTotalTxFailCount;
+	u8DiffTotal = (u8CurTotal > f1_u8LastTxTotal) ?
+		      (u8CurTotal - f1_u8LastTxTotal) : 0;
+	u8DiffFail = (u8CurFail > f1_u8LastTxFail) ?
+		     (u8CurFail - f1_u8LastTxFail) : 0;
+	u8Per = u8DiffTotal ? (u8DiffFail * 1000ULL / u8DiffTotal) : 0;
+	f1_u8LastTxTotal = u8CurTotal;
+	f1_u8LastTxFail = u8CurFail;
+
+	if (u8Per > prAdapter->rWifiVar.ucBCPPerTh)
+		goto out_unlock;
+
+	if (f1_eLastPolicyBoost != f1_eCurrBoost &&
+	    (f1_eCurrBoost == ENUM_F1_CPU_BOOST_LV0 ||
+	     !f1_kalCheckBoostCpuMargin(prAdapter))) {
+		f1_eLastPolicyBoost = f1_eCurrBoost;
+		prPerMonitor->fgPolicyReady = FALSE;
+		f1_rPolicyBoostInfo = f1_rBoostInfo[f1_eCurrBoost];
+		f1_ucPolicySampleCnt = 0;
+		f1_u8AvgTputMbps = 0;
+		f1_ucOutOfMarginCnt = 0;
+		goto out_unlock;
+	}
+
+	u8CurMbps = prPerMonitor->ulThroughput >> 20;
+	if (f1_u8AvgTputMbps == 0)
+		f1_u8AvgTputMbps = u8CurMbps;
+	else
+		f1_u8AvgTputMbps = (f1_u8AvgTputMbps >> 1) + (u8CurMbps >> 1);
+	f1_ucPolicySampleCnt++;
+
+	if (!prPerMonitor->fgPolicyReady) {
+		if (f1_ucPolicySampleCnt >= F1_BCP_INIT_SAMPLE_CNT) {
+			prPerMonitor->ulStableTput =
+				(unsigned long)((f1_u8AvgTputMbps * 95ULL) / 100ULL);
+			prPerMonitor->fgPolicyReady = TRUE;
+			f1_ucPolicySampleCnt = 0;
+			f1_u8AvgTputMbps = 0;
+			f1_ucOutOfMarginCnt = 0;
+		}
+		goto out_unlock;
+	}
+
+	if (f1_kalCheckBoostCpuMargin(prAdapter)) {
+		f1_ucOutOfMarginCnt = 0;
+	} else if (++f1_ucOutOfMarginCnt >= F1_BCP_OUT_OF_MARGIN_LIMIT) {
+		prPerMonitor->fgPolicyReady = FALSE;
+		f1_ucOutOfMarginCnt = 0;
+		f1_ucPolicySampleCnt = 0;
+		f1_u8AvgTputMbps = 0;
+		goto out_unlock;
+	}
+
+	if (f1_ucPolicySampleCnt >= F1_BCP_TUNE_SAMPLE_CNT) {
+		int32_t curBig = f1_rPolicyBoostInfo.rCpuInfo.i4BigCpuFreq;
+		int32_t curLit = f1_rPolicyBoostInfo.rCpuInfo.i4LittleCpuFreq;
+
+		if (f1_u8AvgTputMbps > prPerMonitor->ulStableTput) {
+			if (curBig > 0) {
+				int64_t nextBig = (int64_t)curBig -
+					(int64_t)prAdapter->rWifiVar.u4BCPBigCPUDecrementHz;
+				if (nextBig < F1_BCP_BIG_CPU_MIN_KHZ)
+					nextBig = F1_BCP_BIG_CPU_MIN_KHZ;
+				curBig = (int32_t)nextBig;
+			}
+			if (curLit > 0) {
+				int64_t nextLit = (int64_t)curLit -
+					(int64_t)prAdapter->rWifiVar.u4BCPLitCPUDecrementHz;
+				if (nextLit < F1_BCP_LIT_CPU_MIN_KHZ)
+					nextLit = F1_BCP_LIT_CPU_MIN_KHZ;
+				curLit = (int32_t)nextLit;
+			}
+		} else {
+			if (curBig > 0) {
+				int64_t nextBig = (int64_t)curBig +
+					(int64_t)prAdapter->rWifiVar.u4BCPBigCPUIncrementHz;
+				if (nextBig > F1_BCP_BIG_CPU_MAX_KHZ)
+					nextBig = F1_BCP_BIG_CPU_MAX_KHZ;
+				curBig = (int32_t)nextBig;
+			}
+			if (curLit > 0) {
+				int64_t nextLit = (int64_t)curLit +
+					(int64_t)prAdapter->rWifiVar.u4BCPLitCPUIncrementHz;
+				if (nextLit > F1_BCP_LIT_CPU_MAX_KHZ)
+					nextLit = F1_BCP_LIT_CPU_MAX_KHZ;
+				curLit = (int32_t)nextLit;
+			}
+		}
+
+		f1_rPolicyBoostInfo.rCpuInfo.i4BigCpuFreq = curBig;
+		f1_rPolicyBoostInfo.rCpuInfo.i4LittleCpuFreq = curLit;
+		f1_kalSetCpuBoost(prAdapter, &f1_rPolicyBoostInfo);
+		f1_ucPolicySampleCnt = 0;
+		f1_u8AvgTputMbps = 0;
+	}
+
+out_unlock:
+	mutex_unlock(&f1_boost_state_mutex);
+	return 0;
 }
 
 uint32_t kalGetCpuBoostThreshold(void)
@@ -808,6 +966,11 @@ int32_t kalBoostCpu(struct ADAPTER *prAdapter,
 		    uint32_t u4BoostCpuTh)
 {
 	return f1_kalBoostCpu(prAdapter, u4TarPerfLevel, u4BoostCpuTh);
+}
+
+int32_t kalBoostCpuPolicy(struct ADAPTER *prAdapter)
+{
+	return f1_kalBoostCpuPolicy(prAdapter);
 }
 
 uint32_t kalGetLittleCpuMask(void)

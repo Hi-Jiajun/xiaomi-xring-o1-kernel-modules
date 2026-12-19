@@ -20,6 +20,9 @@
 #include <linux/delay.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/preempt.h>
+#include <linux/irqflags.h>
+#include <linux/build_bug.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
@@ -57,6 +60,154 @@
 #define FRAME_PRINT_FREQ			(100)
 
 static struct acore_client aclient;
+
+/*
+ * File-private callback drain state kept outside struct acore_stream so the
+ * exported ABI shared with xring_audio_hw_soc.ko and the 79 gendwarfksyms
+ * CRCs stay completely unchanged.
+ */
+struct fk_acore_cb_token {
+	struct list_head node;
+	struct task_struct *task;
+};
+
+struct fk_acore_stream_priv {
+	struct acore_stream strm;
+	unsigned int cb_active;
+	unsigned int idle_active;
+	bool free_pending;
+	struct list_head cb_owners;
+	wait_queue_head_t cb_wq;
+};
+
+static_assert(offsetof(struct fk_acore_stream_priv, strm) == 0, "strm must be first");
+
+static inline struct fk_acore_stream_priv *fk_acore_wrap(struct acore_stream *ac_strm)
+{
+	return container_of(ac_strm, struct fk_acore_stream_priv, strm);
+}
+
+static inline bool fk_acore_stream_take_free_locked(struct fk_acore_stream_priv *wrap)
+{
+	if (wrap->cb_active == 0 && wrap->idle_active == 0 && wrap->free_pending) {
+		wrap->free_pending = false;
+		return true;
+	}
+	return false;
+}
+
+static unsigned int fk_acore_count_self_cb_locked(struct fk_acore_stream_priv *wrap,
+						  struct task_struct *task)
+{
+	struct fk_acore_cb_token *tok;
+	unsigned int cnt = 0;
+
+	list_for_each_entry(tok, &wrap->cb_owners, node) {
+		if (tok->task == task)
+			cnt++;
+	}
+	return cnt;
+}
+
+static struct acore_stream *fk_acore_stream_acquire_active(uint8_t scene_id, uint8_t ins_id,
+							   struct fk_acore_cb_token *tok)
+{
+	struct acore_stream *ac_strm;
+	struct acore_stream *found = NULL;
+
+	mutex_lock(&aclient.list_lock);
+	list_for_each_entry(ac_strm, &aclient.ac_strm_list, strm_list) {
+		if ((ac_strm->adsp_sc_t == scene_id) && (ac_strm->adsp_ins_id == ins_id)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&ac_strm->strm_lock, flags);
+			if (atomic_read(&ac_strm->init_flag) &&
+			    !fk_acore_wrap(ac_strm)->free_pending) {
+				struct fk_acore_stream_priv *wrap = fk_acore_wrap(ac_strm);
+
+				wrap->cb_active++;
+				tok->task = current;
+				list_add_tail(&tok->node, &wrap->cb_owners);
+				found = ac_strm;
+			}
+			spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+			break;
+		}
+	}
+	mutex_unlock(&aclient.list_lock);
+
+	return found;
+}
+
+static void fk_acore_stream_release_active(struct acore_stream *ac_strm,
+					   struct fk_acore_cb_token *tok)
+{
+	struct fk_acore_stream_priv *wrap = fk_acore_wrap(ac_strm);
+	unsigned long flags;
+	bool do_free = false;
+
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	list_del(&tok->node);
+	if (!WARN_ON_ONCE(wrap->cb_active == 0)) {
+		wrap->cb_active--;
+		/*
+		 * Wake any waiter (including a self-reentrant caller waiting
+		 * for peer callbacks so cb_active drops to self_cnt) under
+		 * strm_lock. In-flight fk_acore_stream_idle() callers keep
+		 * idle_active > 0 through finish_wait() and their reset block,
+		 * so wrap is not freed until cb_active and idle_active both
+		 * reach 0.
+		 */
+		if (waitqueue_active(&wrap->cb_wq))
+			wake_up_all(&wrap->cb_wq);
+		do_free = fk_acore_stream_take_free_locked(wrap);
+	}
+	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	if (do_free)
+		kfree(wrap);
+}
+
+static void fk_acore_invoke_cb(struct acore_stream *ac_strm, struct rsp_payload payload)
+{
+	fk_acore_cb cb;
+	void *priv;
+	uint16_t sess_id;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	cb = READ_ONCE(ac_strm->cb);
+	priv = READ_ONCE(ac_strm->priv);
+	sess_id = ac_strm->sess_id;
+	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	if (cb)
+		cb(sess_id, priv, payload);
+}
+
+static bool fk_acore_cb_drained_or_self(struct acore_stream *ac_strm, bool *self_ctx)
+{
+	struct fk_acore_stream_priv *wrap = fk_acore_wrap(ac_strm);
+	unsigned long flags;
+	unsigned int self_cnt;
+	bool done;
+
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	self_cnt = fk_acore_count_self_cb_locked(wrap, current);
+	if (wrap->cb_active == 0) {
+		*self_ctx = false;
+		done = true;
+	} else if (self_cnt > 0 && wrap->cb_active == self_cnt) {
+		*self_ctx = true;
+		done = true;
+	} else {
+		*self_ctx = false;
+		done = false;
+	}
+	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	return done;
+}
 
 #ifdef SIMULATE_DEBUG
 static int fk_acore_simulate_write(struct acore_stream *ac_strm);
@@ -106,12 +257,23 @@ static void fk_acore_aud_ctrl_handle(struct xring_aud_msg *sc_msg,
 			bufinfo->result = sc_msg->header.result;
 
 			if (ac_strm->smem.vir_addr) {
+				int rel_now = atomic_read(&ac_strm->rel_block_no);
+
 				smem_head_ptr = (ac_strm->smem.vir_addr - SMEM_HEAD_SIZE);
 
-				if ((atomic_read(&ac_strm->rel_block_no) % 50) == 0)
+				if (rel_now < 8)
+					AUD_LOG_INFO_LIM(AUD_CORE,
+						"write_done_diag: id(0x%x) sc(%d) len(%u) off(%u/%u) rel(%d) put(%d)",
+						ac_strm->sess_id, ac_strm->adsp_sc_t,
+						(unsigned int)rsp_data->len,
+						(unsigned int)smem_head_ptr->w_off,
+						(unsigned int)smem_head_ptr->r_off,
+						rel_now, atomic_read(&ac_strm->put_block_no));
+
+				if ((rel_now % 50) == 0)
 					AUD_LOG_DBG(AUD_CORE, "write_done: id(%x) off(%d)(%d) rel_f_no(%d)",
 						ac_strm->sess_id, smem_head_ptr->w_off, smem_head_ptr->r_off,
-						atomic_read(&ac_strm->rel_block_no));
+						rel_now);
 			}
 
 			/* support return mutil-block at once */
@@ -340,8 +502,8 @@ static void fk_acore_aud_ctrl_handle(struct xring_aud_msg *sc_msg,
 		break;
 	}
 
-	if (cb_flag && ac_strm->cb)
-		ac_strm->cb(ac_strm->sess_id, ac_strm->priv, pay_load);
+	if (cb_flag)
+		fk_acore_invoke_cb(ac_strm, pay_load);
 }
 
 /************************************************************************
@@ -408,8 +570,8 @@ static void fk_acore_voice_ctrl_handle(struct xring_aud_msg *sc_msg,
 		break;
 	}
 
-	if (cb_flag && ac_strm->cb)
-		ac_strm->cb(ac_strm->sess_id, ac_strm->priv, payload);
+	if (cb_flag)
+		fk_acore_invoke_cb(ac_strm, payload);
 }
 
 /************************************************************************
@@ -544,8 +706,8 @@ static void fk_acore_kws_ctrl_handle(struct xring_aud_msg *sc_msg,
 		break;
 	}
 
-	if (cb_flag && ac_strm->cb)
-		ac_strm->cb(ac_strm->sess_id, ac_strm->priv, pay_load);
+	if (cb_flag)
+		fk_acore_invoke_cb(ac_strm, pay_load);
 
 	AUD_LOG_DBG_LIM(AUD_CORE, "exit");
 }
@@ -816,6 +978,7 @@ void fk_acore_msg_handle(void *msg, int len, void *priv)
 {
 	struct xring_aud_msg *sc_msg = (struct xring_aud_msg *)msg;
 	struct acore_stream *ac_strm = NULL;
+	struct fk_acore_cb_token cb_tok;
 
 	enum adsp_scene_ctrl_type sc_ctrl_type = 0;
 	struct rsp_payload pay_load = {0};
@@ -835,9 +998,10 @@ void fk_acore_msg_handle(void *msg, int len, void *priv)
 	if (sc_ctrl_type == ADSP_DEBUG_CTRL)
 		fk_acore_adsp_panic_handle(sc_msg);
 
-	/* get audio core stream by session id */
-	ac_strm = fk_acore_stream_get_by_scene(sc_msg->header.scene_id, sc_msg->header.ins_id);
-	if (!ac_strm || !atomic_read(&ac_strm->init_flag)) {
+	/* pin active audio core stream until message dispatch and callback complete */
+	ac_strm = fk_acore_stream_acquire_active(sc_msg->header.scene_id,
+						 sc_msg->header.ins_id, &cb_tok);
+	if (!ac_strm) {
 		AUD_LOG_INFO_LIM(AUD_CORE, "scene_id(0x%x) ins_id(0x%x) idle.",
 			sc_msg->header.scene_id, sc_msg->header.ins_id);
 		return;
@@ -860,8 +1024,7 @@ void fk_acore_msg_handle(void *msg, int len, void *priv)
 		atomic_set(&ac_strm->startup_wait, 0);
 		wake_up(&ac_strm->cmd_wait_que);
 
-		if (ac_strm->cb)
-			ac_strm->cb(ac_strm->sess_id, ac_strm->priv, pay_load);
+		fk_acore_invoke_cb(ac_strm, pay_load);
 		break;
 	case ADSP_AUD_SCENE_SHUTDOWN:
 		if (sc_msg->header.result != RSP_MSG_OK) {
@@ -873,8 +1036,7 @@ void fk_acore_msg_handle(void *msg, int len, void *priv)
 			pay_load.payload.result = RSP_MSG_OK;
 		}
 
-		if (ac_strm->cb)
-			ac_strm->cb(ac_strm->sess_id, ac_strm->priv, pay_load);
+		fk_acore_invoke_cb(ac_strm, pay_load);
 
 		AUD_LOG_INFO(AUD_CORE, "sess(%x) SHUTDOWN RSP", ac_strm->sess_id);
 
@@ -904,6 +1066,8 @@ void fk_acore_msg_handle(void *msg, int len, void *priv)
 	default:
 		break;
 	}
+
+	fk_acore_stream_release_active(ac_strm, &cb_tok);
 }
 
 /************************************************************************
@@ -1299,10 +1463,20 @@ struct acore_stream *fk_acore_stream_alloc(uint16_t session_id)
 		return NULL;
 	}
 
-	acStrm = kzalloc(sizeof(struct acore_stream), GFP_KERNEL);
-	if (!acStrm) {
-		AUD_LOG_ERR(AUD_CORE, "alloc struct fail: session id(0x%x).", session_id);
-		return NULL;
+	{
+		struct fk_acore_stream_priv *wrap;
+
+		wrap = kzalloc(sizeof(*wrap), GFP_KERNEL);
+		if (!wrap) {
+			AUD_LOG_ERR(AUD_CORE, "alloc struct fail: session id(0x%x).", session_id);
+			return NULL;
+		}
+		wrap->cb_active = 0;
+		wrap->idle_active = 0;
+		wrap->free_pending = false;
+		INIT_LIST_HEAD(&wrap->cb_owners);
+		init_waitqueue_head(&wrap->cb_wq);
+		acStrm = &wrap->strm;
 	}
 
 	spin_lock_init(&acStrm->strm_lock);
@@ -1311,6 +1485,7 @@ struct acore_stream *fk_acore_stream_alloc(uint16_t session_id)
 	acStrm->fe_flag = 0;
 	acStrm->be_flag = 0;
 	acStrm->cb = NULL;
+	acStrm->priv = NULL;
 	acStrm->bypass_dsp = 0;
 	acStrm->state = ACORE_STATE_IDLE;
 
@@ -1340,11 +1515,6 @@ struct acore_stream *fk_acore_stream_alloc(uint16_t session_id)
 	mutex_init(&acStrm->cap_lock);
 	mutex_init(&acStrm->play_lock);
 
-	mutex_lock(&aclient.list_lock);
-	list_add_tail(&acStrm->strm_list, &aclient.ac_strm_list);
-	mutex_unlock(&aclient.list_lock);
-
-	atomic_inc(&aclient.ac_num);
 	/* update session id */
 	acStrm->sess_id = session_id;
 
@@ -1373,6 +1543,12 @@ struct acore_stream *fk_acore_stream_alloc(uint16_t session_id)
 
 	atomic_set(&acStrm->init_flag, 1);
 
+	/* Publish only after all identifying fields and init_flag are ready */
+	mutex_lock(&aclient.list_lock);
+	list_add_tail(&acStrm->strm_list, &aclient.ac_strm_list);
+	atomic_inc(&aclient.ac_num);
+	mutex_unlock(&aclient.list_lock);
+
 	return acStrm;
 }
 
@@ -1388,30 +1564,71 @@ int fk_acore_stream_prepare(struct acore_stream *ac_strm)
 {
 	int ret = EOK;
 	unsigned long flags;
+	struct fk_acore_stream_priv *wrap;
 
+	if (!ac_strm)
+		return -EINVAL;
+
+	wrap = fk_acore_wrap(ac_strm);
 	AUD_LOG_INFO(AUD_CORE, "session id is 0x%x.", ac_strm->sess_id);
 
-	if (atomic_read(&aclient.ssr_flag)) {
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	if (atomic_read(&aclient.ssr_flag) || wrap->free_pending) {
+		spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
 		AUD_LOG_INFO(AUD_CORE, "adsp reset");
 		return -1;
 	}
 
-	spin_lock_irqsave(&ac_strm->strm_lock, flags);
-
 	ac_strm->state = ACORE_STATE_IDLE;
 
-	atomic_inc(&aclient.ac_num);
-
-	atomic_set(&ac_strm->init_flag, 1);
+	if (atomic_xchg(&ac_strm->init_flag, 1) == 0)
+		atomic_inc(&aclient.ac_num);
 
 	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
 
 	return ret;
 }
 
+int fk_acore_stream_prepare_cb(struct acore_stream *ac_strm, fk_acore_cb cb, void *priv)
+{
+	unsigned long flags;
+	struct fk_acore_stream_priv *wrap;
+
+	if (!ac_strm)
+		return -EINVAL;
+
+	wrap = fk_acore_wrap(ac_strm);
+	AUD_LOG_INFO(AUD_CORE, "session id is 0x%x.", ac_strm->sess_id);
+
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	if (atomic_read(&aclient.ssr_flag) || wrap->free_pending) {
+		spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+		AUD_LOG_INFO(AUD_CORE, "adsp reset");
+		return -1;
+	}
+
+	if (atomic_read(&ac_strm->init_flag) == 0)
+		ac_strm->state = ACORE_STATE_IDLE;
+
+	WRITE_ONCE(ac_strm->cb, cb);
+	WRITE_ONCE(ac_strm->priv, priv);
+
+	if (atomic_xchg(&ac_strm->init_flag, 1) == 0)
+		atomic_inc(&aclient.ac_num);
+
+	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	return EOK;
+}
+
 /************************************************************************
  * function: fk_acore_stream_idle
- * description: free stream but not destroy stream instance
+ * description: free stream but not destroy stream instance.
+ *		Contract: callers must be in sleepable (non-atomic, IRQs-enabled)
+ *		context and outside ac_strm->cb; violating contexts emit
+ *		WARN_ON_ONCE and return without waiting for remaining active
+ *		callbacks (never kfree ac_strm while cb_active > 0 or
+ *		idle_active > 0).
  * parameter:
  *		ac_strm : stream instance
  * return:
@@ -1419,52 +1636,102 @@ int fk_acore_stream_prepare(struct acore_stream *ac_strm)
  ************************************************************************/
 void fk_acore_stream_idle(struct acore_stream *ac_strm)
 {
+	struct fk_acore_stream_priv *wrap;
 	unsigned long flags;
+	bool need_wait;
+	bool do_free;
 
+	if (!ac_strm)
+		return;
+
+	wrap = fk_acore_wrap(ac_strm);
 	AUD_LOG_INFO(AUD_CORE, "session id is 0x%x.", ac_strm->sess_id);
 
 	spin_lock_irqsave(&ac_strm->strm_lock, flags);
 
-	atomic_set(&ac_strm->init_flag, 0);
+	wrap->idle_active++;
+	if (atomic_xchg(&ac_strm->init_flag, 0) != 0)
+		atomic_dec(&aclient.ac_num);
 
-	atomic_dec(&aclient.ac_num);
-
-	/* init audio core stream */
-	ac_strm->fe_flag = 0;
-	ac_strm->be_flag = 0;
-	ac_strm->cb = NULL;
-	ac_strm->bypass_dsp = 0;
-	ac_strm->state = ACORE_STATE_IDLE;
-
-	atomic_set(&ac_strm->put_block_no, 0);
-	atomic_set(&ac_strm->rel_block_no, 0);
-	ac_strm->cur_len = 0;
-	ac_strm->total_len = 0;
-	ac_strm->cur_timestamp = 0;
-
-	atomic_set(&ac_strm->write_flag, 0);
-	atomic_set(&ac_strm->start_flag, 0);
-	atomic_set(&ac_strm->stop_flag, 0);
-	atomic_set(&ac_strm->resume_flag, 0);
-	atomic_set(&ac_strm->flush_flag, 0);
-	atomic_set(&ac_strm->last_frame, 0);
-
-	atomic_set(&ac_strm->startup_wait, 0);
-	atomic_set(&ac_strm->start_wait, 0);
-	atomic_set(&ac_strm->stop_wait, 0);
-	atomic_set(&ac_strm->shutdown_wait, 0);
-	atomic_set(&ac_strm->timestamp_wait, 0);
-	atomic_set(&ac_strm->event_wait, 0);
-	atomic_set(&ac_strm->start_rec_wait, 0);
-	atomic_set(&ac_strm->stop_rec_wait, 0);
-
-	ac_strm->speech_status = false;
-
-	/* reset smem info */
-	ac_strm->smem.vir_addr = NULL;
-	ac_strm->smem.p_addr = 0;
+	WRITE_ONCE(ac_strm->cb, NULL);
+	WRITE_ONCE(ac_strm->priv, NULL);
+	need_wait = (wrap->cb_active > 0);
 
 	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	if (need_wait) {
+		if (WARN_ON_ONCE(in_atomic() || irqs_disabled())) {
+			AUD_LOG_ERR(AUD_CORE,
+				    "session 0x%x idle called in atomic ctx while cb active",
+				    ac_strm->sess_id);
+		} else {
+			bool self_ctx = false;
+
+			wait_event(wrap->cb_wq, fk_acore_cb_drained_or_self(ac_strm, &self_ctx));
+			WARN_ON_ONCE(self_ctx);
+		}
+	}
+
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	if (atomic_read(&ac_strm->init_flag) == 0) {
+		/* init audio core stream */
+		WRITE_ONCE(ac_strm->cb, NULL);
+		WRITE_ONCE(ac_strm->priv, NULL);
+		ac_strm->fe_flag = 0;
+		ac_strm->be_flag = 0;
+		ac_strm->bypass_dsp = 0;
+		ac_strm->state = ACORE_STATE_IDLE;
+
+		atomic_set(&ac_strm->put_block_no, 0);
+		atomic_set(&ac_strm->rel_block_no, 0);
+		ac_strm->cur_len = 0;
+		ac_strm->total_len = 0;
+		ac_strm->cur_timestamp = 0;
+
+		atomic_set(&ac_strm->write_flag, 0);
+		atomic_set(&ac_strm->start_flag, 0);
+		atomic_set(&ac_strm->stop_flag, 0);
+		atomic_set(&ac_strm->resume_flag, 0);
+		atomic_set(&ac_strm->flush_flag, 0);
+		atomic_set(&ac_strm->last_frame, 0);
+
+		atomic_set(&ac_strm->startup_wait, 0);
+		atomic_set(&ac_strm->start_wait, 0);
+		atomic_set(&ac_strm->stop_wait, 0);
+		atomic_set(&ac_strm->shutdown_wait, 0);
+		atomic_set(&ac_strm->timestamp_wait, 0);
+		atomic_set(&ac_strm->event_wait, 0);
+		atomic_set(&ac_strm->start_rec_wait, 0);
+		atomic_set(&ac_strm->stop_rec_wait, 0);
+
+		ac_strm->speech_status = false;
+
+		/* reset smem info */
+		ac_strm->smem.vir_addr = NULL;
+		ac_strm->smem.p_addr = 0;
+	}
+	if (!WARN_ON_ONCE(wrap->idle_active == 0))
+		wrap->idle_active--;
+	do_free = fk_acore_stream_take_free_locked(wrap);
+	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	if (do_free)
+		kfree(wrap);
+}
+
+static void fk_acore_stream_free_deferred(struct acore_stream *ac_strm)
+{
+	struct fk_acore_stream_priv *wrap = fk_acore_wrap(ac_strm);
+	unsigned long flags;
+	bool do_free;
+
+	spin_lock_irqsave(&ac_strm->strm_lock, flags);
+	wrap->free_pending = true;
+	do_free = fk_acore_stream_take_free_locked(wrap);
+	spin_unlock_irqrestore(&ac_strm->strm_lock, flags);
+
+	if (do_free)
+		kfree(wrap);
 }
 
 /************************************************************************
@@ -1480,15 +1747,19 @@ int fk_acore_stream_free(struct acore_stream *ac_strm)
 {
 	int ret = EOK;
 
+	if (!ac_strm)
+		return ret;
+
 	AUD_LOG_DBG_LIM(AUD_CORE, "session id is 0x%x.", ac_strm->sess_id);
 
 	mutex_lock(&aclient.list_lock);
 	list_del(&ac_strm->strm_list);
 	mutex_unlock(&aclient.list_lock);
 
-	atomic_dec(&aclient.ac_num);
+	/* Contract: sleepable, non-callback context; defer kfree if cb/idle active. */
+	fk_acore_stream_idle(ac_strm);
 
-	kfree(ac_strm);
+	fk_acore_stream_free_deferred(ac_strm);
 
 	return ret;
 }
@@ -1506,6 +1777,7 @@ void fk_acore_stream_free_all(void)
 {
 	struct acore_stream *acStrm = NULL;
 	struct acore_stream *acStrm_temp;
+	LIST_HEAD(free_list);
 
 	AUD_LOG_INFO(AUD_CORE, "begin.");
 
@@ -1515,13 +1787,15 @@ void fk_acore_stream_free_all(void)
 	}
 
 	mutex_lock(&aclient.list_lock);
-
-	list_for_each_entry_safe(acStrm, acStrm_temp, &aclient.ac_strm_list, strm_list) {
-		list_del(&acStrm->strm_list);
-		kfree(acStrm);
-	}
-
+	list_splice_init(&aclient.ac_strm_list, &free_list);
 	mutex_unlock(&aclient.list_lock);
+
+	list_for_each_entry_safe(acStrm, acStrm_temp, &free_list, strm_list) {
+		list_del(&acStrm->strm_list);
+		/* Contract: sleepable, non-callback context; defer kfree if cb/idle active. */
+		fk_acore_stream_idle(acStrm);
+		fk_acore_stream_free_deferred(acStrm);
+	}
 }
 
 /************************************************************************
@@ -4489,18 +4763,29 @@ void fk_acore_post_ssr(void *priv)
 	mutex_lock(&aclient.list_lock);
 
 	list_for_each_entry_safe(acStrm, acStrm_temp, &aclient.ac_strm_list, strm_list) {
-		if (!atomic_read(&acStrm->init_flag))
+		unsigned long flags;
+		bool was_active;
+		int prev_state = ACORE_STATE_IDLE;
+
+		spin_lock_irqsave(&acStrm->strm_lock, flags);
+		was_active = (atomic_xchg(&acStrm->init_flag, 0) != 0);
+		if (was_active) {
+			atomic_dec(&aclient.ac_num);
+			prev_state = (int)acStrm->state;
+			acStrm->fe_flag = 0;
+			acStrm->state = ACORE_STATE_IDLE;
+		}
+		WRITE_ONCE(acStrm->cb, NULL);
+		WRITE_ONCE(acStrm->priv, NULL);
+		spin_unlock_irqrestore(&acStrm->strm_lock, flags);
+
+		if (!was_active)
 			continue;
 
 		AUD_LOG_INFO(AUD_CORE, "session(0x%x) still active", acStrm->sess_id);
 
-		if (acStrm->state != ACORE_STATE_IDLE)
-			AUD_LOG_ERR(AUD_CORE, "session(0x%x) state unexpect", acStrm->state);
-
-		/* update stream state */
-		atomic_set(&acStrm->init_flag, 0);
-		acStrm->fe_flag = 0;
-		acStrm->state = ACORE_STATE_IDLE;
+		if (prev_state != ACORE_STATE_IDLE)
+			AUD_LOG_ERR(AUD_CORE, "session(0x%x) state unexpect", prev_state);
 	}
 
 	mutex_unlock(&aclient.list_lock);

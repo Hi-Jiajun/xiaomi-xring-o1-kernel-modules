@@ -42,9 +42,11 @@ struct app_router_s {
 };
 
 struct out_warpper {
-	char *buffer;
+	char __user *buffer;
 	size_t st;
 	uint32_t payload;
+	struct app_router_multiplex *service;
+	uint32_t index;
 };
 
 static struct class *dev_class;
@@ -59,10 +61,13 @@ static DEFINE_MUTEX(g_app_router_lock);
 static int sh_shub_app_router_cb(struct notifier_block *nb,
 				 unsigned long action, void *data)
 {
+	struct app_router_s *router;
+
 	if (action == ACTION_SH_RESET) {
 		pr_info("%s reset receive\n", __func__);
-		if (app_router && app_router->service)
-			atomic_set(&app_router->service->sensor_framework_states,
+		router = READ_ONCE(app_router);
+		if (router && router->service)
+			atomic_set(&router->service->sensor_framework_states,
 				   STATES_NOT_READY);
 #if IS_ENABLED(CONFIG_XRING_SH_APP_ROUTER_RESET_SENSOR_POWER)
 		sensor_power_off_all();
@@ -132,16 +137,30 @@ static uint32_t copy_data(uint8_t *first_clip, uint32_t first_len,
 	uint32_t len = first_len;
 
 	struct out_warpper *warpper = (struct out_warpper *)arg;
-	struct adt_packet *packet;
 	int clip;
 	int err = 0;
 
 	for (clip = 0; clip < 2; clip++) {
+		uint32_t wake_cnt = 0;
+		bool short_buf = false;
+
 		for (i = 0; i < len;) {
-			packet = (struct adt_packet *)r_current;
-			if (packet->type == DISCARD_PACKET)
+			struct adt_packet hdr;
+
+			if (len - i < sizeof(struct adt_packet))
 				break;
-			tmp = sizeof(struct adt_packet) + packet->data_len;
+			memcpy(&hdr, r_current, sizeof(hdr));
+			if (hdr.type == DISCARD_PACKET)
+				break;
+			tmp = sizeof(struct adt_packet) + hdr.data_len;
+			if (tmp > len - i)
+				break;
+			if (tmp > warpper->st - warpper->payload - all_len) {
+				short_buf = true;
+				break;
+			}
+			if (hdr.is_wakeup)
+				wake_cnt++;
 			all_len += tmp;
 			i += tmp;
 			r_current += tmp;
@@ -153,8 +172,14 @@ static uint32_t copy_data(uint8_t *first_clip, uint32_t first_len,
 				return first_len;
 			else if (err)
 				return 0;
+			if (wake_cnt)
+				app_router_multiplex_wakeup_dec(warpper->service,
+								warpper->index,
+								wake_cnt);
 		}
 		warpper->payload += all_len;
+		if (short_buf)
+			return clip ? (first_len + i) : i;
 		len = second_len;
 		r_current = second_clip;
 		all_len = 0;
@@ -182,6 +207,8 @@ static ssize_t app_router_read(struct file *fp, char __user *buffer, size_t st,
 
 	if (buffer_empty(app_router->service->buffers[index]))
 		return 0;
+	warpper.service = app_router->service;
+	warpper.index = index;
 	buffer_read(app_router->service->buffers[index], copy_data,
 		    (void *)&warpper);
 	return warpper.payload;
@@ -202,6 +229,7 @@ static ssize_t app_router_read_lock(struct file *fp, char __user *buffer,
 static ssize_t app_router_write(struct file *fp, const char __user *buffer,
 				size_t write_size, loff_t *pos)
 {
+	uint8_t raw_meta[sizeof(struct msg_meta)];
 	struct msg_meta meta;
 	int err;
 	uint32_t index;
@@ -229,21 +257,44 @@ static ssize_t app_router_write(struct file *fp, const char __user *buffer,
 	private_data = app_router->service->private_datas[index];
 	if (!private_data || !private_data->buffer)
 		return -ENODEV;
-	memset(&meta, 0, sizeof(meta));
-	if (copy_from_user(&meta, buffer, sizeof(meta)))
+	memset(raw_meta, 0, sizeof(raw_meta));
+	if (copy_from_user(raw_meta, buffer, sizeof(raw_meta)))
 		return -EFAULT;
-	if (!meta.msg)
+	if (raw_meta[offsetof(struct msg_meta, need_rsp)] > 1U ||
+	    raw_meta[offsetof(struct msg_meta, is_response)] > 1U ||
+	    raw_meta[offsetof(struct msg_meta, disconnect)] > 1U ||
+	    raw_meta[offsetof(struct msg_meta, rsvd_attr0)] > 1U ||
+	    raw_meta[offsetof(struct msg_meta, rsvd_attr1)] > 1U) {
+		pr_err("invalid packet attr fields\n");
 		return -EINVAL;
+	}
+	memcpy(&meta, raw_meta, sizeof(meta));
+	if (!meta.bit_flag) {
+		pr_err("bit_flag is zero, no target client\n");
+		return -EINVAL;
+	}
+	if ((meta.msg && meta.msg_len == 0) ||
+	    (!meta.msg && meta.msg_len > 0)) {
+		pr_err("invalid msg param. msg:%pK, msg_len:%u\n",
+		       meta.msg, meta.msg_len);
+		return -EINVAL;
+	}
 
 	if (app_router->service->service->tx->size <= sizeof(struct adt_packet) ||
 	    meta.msg_len >
-	    app_router->service->service->tx->size - sizeof(struct adt_packet))
+	    app_router->service->service->tx->size - sizeof(struct adt_packet)) {
+		pr_err("attr.msg_len over tx size.\n");
 		return -EINVAL;
+	}
 
-	err = copy_from_user(private_data->buffer, meta.msg, meta.msg_len);
-	if (err)
-		return -EFAULT;
-	meta.msg = private_data->buffer;
+	if (meta.msg_len > 0) {
+		err = copy_from_user(private_data->buffer, meta.msg, meta.msg_len);
+		if (err)
+			return -EFAULT;
+		meta.msg = private_data->buffer;
+	} else {
+		meta.msg = NULL;
+	}
 
 	written_size = app_router_multiplex_send(app_router->service, &meta);
 
@@ -271,10 +322,11 @@ static int app_router_release(struct inode *inode, struct file *fp)
 		return 0;
 
 	index = *(uint32_t *)fp->private_data;
-	if (app_router && app_router->service) {
+	if (app_router && app_router->service && index < MAX_MULTIPLEX_CLIENT) {
 		if (index != CAMERA_INDEX)
 			app_router_multiplex_notify_exit(app_router->service, index);
 		app_router_multiplex_unreg_hal(app_router->service, index);
+		app_router_multiplex_wakeup_force_relax(app_router->service, index);
 	}
 	kfree(fp->private_data);
 	fp->private_data = NULL;
@@ -405,11 +457,10 @@ static unsigned int app_router_poll(struct file *fp, poll_table *wait)
 		return EPOLLERR;
 	}
 
+	app_router_multiplex_wakeup_relax_idle(app_router->service, index);
 	poll_wait(fp, &private_data->ready, wait);
-	if (unlikely(private_data->sensor_reset)) {
+	if (unlikely(app_router_multiplex_consume_reset(app_router->service, index)))
 		mask |= POLLPRI;
-		private_data->sensor_reset = false;
-	}
 	if (!buffer_empty(app_router->service->buffers[index]))
 		mask |= POLLIN | POLLRDNORM;
 	mutex_unlock(&g_app_router_lock);
@@ -528,7 +579,7 @@ static void shub_app_router_exit(void)
 	shm_manager_uninit();
 	mutex_lock(&g_app_router_lock);
 	router = app_router;
-	app_router = NULL;
+	WRITE_ONCE(app_router, NULL);
 	mutex_unlock(&g_app_router_lock);
 	if (router) {
 		cdev_del(&router->cdev);

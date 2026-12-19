@@ -322,6 +322,9 @@ static void dsi_encoder_enable(struct drm_encoder *encoder)
 			DSI_ERROR("failed to enable dsi display\n");
 			return;
 		}
+#ifdef MI_DISPLAY_MODIFY
+		mi_dsi_display_read_panel_infos(display);
+#endif
 	}
 }
 

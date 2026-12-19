@@ -9,6 +9,8 @@
 #define pr_fmt(fmt) "ModelProtect: [%s %d] " fmt, __func__, __LINE__
 
 #include <linux/kernel.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/version.h>
@@ -75,28 +77,41 @@ static int alloc_shared_mem(struct tee_context *ctx,
 			    struct tee_shm **pshm)
 {
 	errno_t errno;
+	u32 roundup_size;
+	unsigned int order;
 
-	*pbuf = kzalloc(size, GFP_KERNEL);
+	if (!ctx || !pbuf || !pshm || size == 0 || size > (U32_MAX - PAGE_SIZE + 1)) {
+		pr_err("invalid shared mem parameter size=%u\n", size);
+		return -EINVAL;
+	}
+
+	roundup_size = roundup(size, PAGE_SIZE);
+	order = get_order(roundup_size);
+	*pbuf = (u8 *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
 	if (*pbuf == NULL) {
-		pr_err("kzalloc failed\n");
+		pr_err("__get_free_pages failed\n");
 		return -ENOMEM;
 	}
 
 	*pshm = tee_shm_register(ctx,
 				 (unsigned long)*pbuf,
-				 size,
+				 roundup_size,
 				 TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
 	if (IS_ERR(*pshm)) {
-		kfree(*pbuf);
+		free_pages((unsigned long)*pbuf, order);
+		*pbuf = NULL;
+		*pshm = NULL;
 		pr_err("tee_shm_register failed\n");
 		return -EINVAL;
 	}
 
 	if (data != NULL) {
-		errno = memcpy_s(*pbuf, size, data, size);
+		errno = memcpy_s(*pbuf, roundup_size, data, size);
 		if (errno != EOK) {
 			tee_shm_free(*pshm);
-			kfree(*pbuf);
+			free_pages((unsigned long)*pbuf, order);
+			*pbuf = NULL;
+			*pshm = NULL;
 			pr_err("memcpy_s failed\n");
 			return errno;
 		}
@@ -105,10 +120,12 @@ static int alloc_shared_mem(struct tee_context *ctx,
 	return 0;
 }
 
-static void free_shared_mem(u8 *buf, struct tee_shm *shm)
+static void free_shared_mem(u8 *buf, u32 size, struct tee_shm *shm)
 {
-	tee_shm_free(shm);
-	kfree(buf);
+	if (shm != NULL)
+		tee_shm_free(shm);
+	if (buf != NULL && size > 0 && size <= (U32_MAX - PAGE_SIZE + 1))
+		free_pages((unsigned long)buf, get_order(roundup(size, PAGE_SIZE)));
 }
 
 static void set_invoke_arg(struct tee_ioctl_invoke_arg *arg, enum xing_model_protection_cmd_id cmd, u32 session)
@@ -150,8 +167,13 @@ int get_model_key(const u8 *header, size_t header_size, u8 *key, size_t *key_siz
 	struct tee_shm *key_shm = NULL;
 	u8 *header_buf = NULL;
 	u8 *key_buf = NULL;
+	u32 alloc_header_size;
+	u32 alloc_key_size;
 
-	if (header == NULL || key == NULL || key_size == NULL || header_size == 0 || *key_size == 0) {
+	if (header == NULL || key == NULL || key_size == NULL ||
+	    header_size == 0 || *key_size == 0 ||
+	    header_size > (U32_MAX - PAGE_SIZE + 1) ||
+	    *key_size > (U32_MAX - PAGE_SIZE + 1)) {
 		pr_err("Invalid parameter: header %s NULL, header_size = %zu, key %s NULL, key_size %s NULL\n",
 		       (header == NULL) ? "=" : "!=", header_size, (key == NULL) ? "=" : "!=",
 		       (key_size == NULL) ? "=" : "!=");
@@ -160,22 +182,25 @@ int get_model_key(const u8 *header, size_t header_size, u8 *key, size_t *key_siz
 		return -EINVAL;
 	}
 
+	alloc_header_size = (u32)header_size;
+	alloc_key_size = (u32)(*key_size);
+
 	ret = open_context_and_session(&tee_ctx, &sess_arg);
 	if (ret != 0) {
 		pr_err("open_context_and_session failed\n");
 		return ret;
 	}
 
-	ret = alloc_shared_mem(tee_ctx, header, header_size, &header_buf, &header_shm);
+	ret = alloc_shared_mem(tee_ctx, header, alloc_header_size, &header_buf, &header_shm);
 	if (ret != 0) {
 		pr_err("alloc_shared_mem failed\n");
 		goto error;
 	}
 
-	ret = alloc_shared_mem(tee_ctx, NULL, *key_size, &key_buf, &key_shm);
+	ret = alloc_shared_mem(tee_ctx, NULL, alloc_key_size, &key_buf, &key_shm);
 	if (ret != 0) {
 		pr_err("alloc_shared_mem failed\n");
-		free_shared_mem(header_buf, header_shm);
+		free_shared_mem(header_buf, alloc_header_size, header_shm);
 		goto error;
 	}
 
@@ -197,8 +222,8 @@ int get_model_key(const u8 *header, size_t header_size, u8 *key, size_t *key_siz
 		}
 	}
 
-	free_shared_mem(key_buf, key_shm);
-	free_shared_mem(header_buf, header_shm);
+	free_shared_mem(key_buf, alloc_key_size, key_shm);
+	free_shared_mem(header_buf, alloc_header_size, header_shm);
 
 error:
 	close_session_and_context(tee_ctx, &sess_arg);

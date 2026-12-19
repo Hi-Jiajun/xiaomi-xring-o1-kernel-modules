@@ -28,6 +28,8 @@
 #include <dt-bindings/xring/vote_mng_define.h>
 
 #define BM_SHIFT 16
+#define PM_COMM_LPIS_ACTRL_SIGN_OFF 0x7a0U
+#define PM_COMM_LPIS_ACTRL_PAGE_SIZE 0x1000U
 #define xr_pm_comm_print(s, fmt, args ...) \
 	do { \
 		if (s == NULL) \
@@ -124,17 +126,56 @@ void sys_state_votemng_lpctrl_shmem(int flag)
 }
 EXPORT_SYMBOL(sys_state_votemng_lpctrl_shmem);
 
+static int pm_comm_resolve_sign_offset(const struct resource *mem, size_t *off_out)
+{
+	resource_size_t res_size;
+	size_t sign_off;
+
+	if (!mem || !off_out || resource_type(mem) != IORESOURCE_MEM)
+		return -EINVAL;
+
+	res_size = resource_size(mem);
+	sign_off = (res_size >= PM_COMM_LPIS_ACTRL_PAGE_SIZE) ?
+		   PM_COMM_LPIS_ACTRL_SIGN_OFF : 0U;
+
+	if (res_size < sizeof(u32) || sign_off > res_size ||
+	    (res_size - sign_off) < sizeof(u32))
+		return -EINVAL;
+
+	*off_out = sign_off;
+	return 0;
+}
+
 static int pm_comm_probe(struct platform_device *plat_dev)
 {
 	struct device *dev = &plat_dev->dev;
 	struct resource *mem = NULL;
+	void __iomem *base = NULL;
+	size_t sign_off = 0;
+	int ret;
 
-	g_sign = devm_platform_get_and_ioremap_resource(plat_dev, 0, &mem);
-	if (IS_ERR_OR_NULL(g_sign)) {
+	mem = platform_get_resource_byname(plat_dev, IORESOURCE_MEM, "lpis_actrl");
+	if (!mem)
+		mem = platform_get_resource(plat_dev, IORESOURCE_MEM, 0);
+	ret = pm_comm_resolve_sign_offset(mem, &sign_off);
+	if (ret) {
+		dev_err(dev, "invalid lpis_actrl resource for pm_comm\n");
+		g_sign = NULL;
+		return ret;
+	}
+
+	/*
+	 * Use devm_ioremap() so OS4 whole-page LPIS_ACTRL (0xe1508000/0x1000)
+	 * does not claim an exclusive region blocking shared sub-register users
+	 * such as xring-hpc (0xe15087b8).
+	 */
+	base = devm_ioremap(dev, mem->start, resource_size(mem));
+	if (!base) {
 		pr_err("%s:%d g_sign ioremap failed!\n", __func__, __LINE__);
 		g_sign = NULL;
-		return -EINVAL;
+		return -ENOMEM;
 	}
+	g_sign = base + sign_off;
 
 	g_vote_mng_ptr.xctrl_shmem = vote_mng_get(dev, "xctrl_cpu_doze_shmem");
 	g_vote_mng_ptr.lpctrl_shmem = vote_mng_get(dev, "lpctrl_doze_shmem");

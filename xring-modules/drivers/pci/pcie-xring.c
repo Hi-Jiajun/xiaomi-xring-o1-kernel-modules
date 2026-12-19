@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/interrupt.h>
+#include <linux/irqdesc.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/of_device.h>
@@ -42,10 +43,12 @@ MODULE_PARM_DESC(num_lanes,
 
 static DEFINE_MUTEX(tcu_mutex);
 static DEFINE_SPINLOCK(xring_pcie_port_lock);
+static DEFINE_SPINLOCK(xring_pcie_status_lock);
 static const struct of_device_id xring_pcie_of_match[];
 static void xring_pcie_app_l1sub_cfg_hw(struct xring_pcie *xring_pcie, bool enable);
 struct pcie_info xring_pcie_status;
 
+#define XRING_SOFT_ON_LINK_WAIT_RETRIES	100
 #ifndef LINK_WAIT_MAX_RETRIES
 #define LINK_WAIT_MAX_RETRIES	10
 #endif
@@ -58,10 +61,14 @@ struct pcie_info xring_pcie_status;
 
 static void xring_pcie_status_update(struct xring_pcie *xring_pcie, bool is_on)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&xring_pcie_status_lock, flags);
 	if (xring_pcie->port_num == 0)
 		xring_pcie_status.modem = is_on;
 	else
 		xring_pcie_status.wifi = is_on;
+	spin_unlock_irqrestore(&xring_pcie_status_lock, flags);
 }
 
 static void xring_pcie_diffbuf_shutdown(struct xring_pcie *xring_pcie, bool state)
@@ -84,16 +91,21 @@ static void xring_pcie_diffbuf_shutdown(struct xring_pcie *xring_pcie, bool stat
 static u32 xring_pcie_read_apb32_to_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg,
 					size_t size)
 {
+	struct xring_pcie *xring_pcie = to_xring_pcie(pci);
 	void __iomem *addr = base + reg;
 	void __iomem *aligned_addr = PTR_ALIGN_DOWN(addr, 0x4);
-	u32 val = readl(aligned_addr);
+	u32 val;
 	unsigned int offset = (unsigned long)addr & 0x3;
+
+	if (!xring_pcie->clk_enable)
+		return size >= 4 ? ~0U : (1U << (size * 8)) - 1;
 
 	if (!IS_ALIGNED((uintptr_t)addr, size)) {
 		dev_err(pci->dev, "read Address %p and size %zd are not aligned\n", addr, size);
 		return 0;
 	}
 
+	val = readl(aligned_addr);
 	if (size == 4)
 		return val;
 
@@ -103,11 +115,15 @@ static u32 xring_pcie_read_apb32_to_dbi(struct dw_pcie *pci, void __iomem *base,
 static void xring_pcie_write_apb32_to_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg,
 					size_t size, u32 val)
 {
+	struct xring_pcie *xring_pcie = to_xring_pcie(pci);
 	void __iomem *addr = base + reg;
 	void __iomem *aligned_addr = PTR_ALIGN_DOWN(addr, 0x4);
 	unsigned int offset = (unsigned long)addr & 0x3;
 	u32 mask;
 	u32 value;
+
+	if (!xring_pcie->clk_enable)
+		return;
 
 	if (!IS_ALIGNED((uintptr_t)addr, size)) {
 		dev_err(pci->dev, "write Address %p and size %zd are not aligned\n", addr, size);
@@ -129,9 +145,12 @@ static int xring_pcie_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
 					int where, int size, u32 *val)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct xring_pcie *xring_pcie = to_xring_pcie(pci);
 
-	if (PCI_SLOT(devfn))
+	if (PCI_SLOT(devfn) || !xring_pcie->clk_enable) {
+		*val = ~0U;
 		return PCIBIOS_DEVICE_NOT_FOUND;
+	}
 
 	*val = dw_pcie_read_dbi(pci, where, size);
 	return PCIBIOS_SUCCESSFUL;
@@ -141,8 +160,9 @@ static int xring_pcie_wr_own_conf(struct pci_bus *bus, unsigned int devfn,
 					int where, int size, u32 val)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct xring_pcie *xring_pcie = to_xring_pcie(pci);
 
-	if (PCI_SLOT(devfn))
+	if (PCI_SLOT(devfn) || !xring_pcie->clk_enable)
 		return PCIBIOS_DEVICE_NOT_FOUND;
 
 	dw_pcie_write_dbi(pci, where, size, val);
@@ -181,6 +201,9 @@ static void xring_pcie_hot_reset(struct xring_pcie *xring_pcie, int status)
 static void xring_pcie_rc_rst_assert(struct xring_pcie *xring_pcie)
 {
 	u32 reg;
+
+	if (!xring_pcie->clk_enable)
+		return;
 
 	reg = readl(xring_pcie->pci_ctrl + PCIE_CTRL_PERST_N_OVERRIDE);
 	reg &= ~PCIE_CTRL_PERST_N_OVERRIDE_PERST_N_SRC_OVER_MASK;
@@ -374,7 +397,10 @@ static void xring_pcie_unmask_sys_int(struct xring_pcie *xring_pcie)
 		return;
 	}
 
-	xring_pcie->sysint_mask_flag = false;
+	WRITE_ONCE(xring_pcie->sysint_mask_flag, false);
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+	smp_wmb();
+#endif
 	for (i = 0; i < SYS_INT_SET_NUM; i++)
 		writel(xring_pcie->sys_int_mask[i],
 			xring_pcie->pci_ctrl +
@@ -531,7 +557,7 @@ static int xring_pcie_wait_for_link(struct dw_pcie *pci)
 {
 	int retries;
 
-	for (retries = 0; retries < LINK_WAIT_MAX_RETRIES; retries++) {
+	for (retries = 0; retries < XRING_SOFT_ON_LINK_WAIT_RETRIES; retries++) {
 		if (dw_pcie_link_up(pci))
 			return 0;
 		usleep_range(LINK_WAIT_USLEEP_MIN, LINK_WAIT_USLEEP_MAX);
@@ -539,6 +565,18 @@ static int xring_pcie_wait_for_link(struct dw_pcie *pci)
 
 	dev_info(pci->dev, "Phy link never came up\n");
 	return -ETIMEDOUT;
+}
+
+static void xring_pcie_report_link(struct dw_pcie *pci)
+{
+	u8 offset;
+	u16 val;
+
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	val = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKSTA);
+	dev_info(pci->dev, "PCIe Gen.%u x%u link up\n",
+		 val & PCI_EXP_LNKSTA_CLS,
+		 (val & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
 }
 
 static void phy_status_not_ready_check(struct xring_pcie *xring_pcie)
@@ -606,8 +644,10 @@ static int xring_pcie_start_link(struct dw_pcie *pci)
 	writel(reg, xring_pcie->pci_ctrl + PCIE_CTRL_SII_GENERAL_CORE_CTRL);
 
 	for (retries = 0; retries < XRING_LINK_WAIT_MAX_RETRIES; retries++) {
-		if (dw_pcie_link_up(pci))
+		if (dw_pcie_link_up(pci)) {
+			xring_pcie_report_link(pci);
 			return 0;
+		}
 		usleep_range(XRING_LINK_WAIT_USLEEP_MIN, XRING_LINK_WAIT_USLEEP_MAX);
 	}
 
@@ -630,6 +670,9 @@ static void xring_pcie_stop_link(struct dw_pcie *pci)
 	if (!xring_pcie->insr)
 		xring_pcie_dev_rst_assert(xring_pcie);
 
+	if (!xring_pcie->clk_enable)
+		return;
+
 	reg = readl(xring_pcie->pci_ctrl + PCIE_CTRL_SII_GENERAL_CORE_CTRL);
 	reg &= ~PCIE_CTRL_SII_GENERAL_CORE_CTRL_APP_LTSSM_ENABLE_MASK;
 	writel(reg, xring_pcie->pci_ctrl + PCIE_CTRL_SII_GENERAL_CORE_CTRL);
@@ -641,6 +684,9 @@ static bool xring_pcie_link_up(struct dw_pcie *pci)
 {
 	struct xring_pcie *xring_pcie = to_xring_pcie(pci);
 	u32 debug_info_0, link_statu;
+
+	if (!xring_pcie->clk_enable)
+		return false;
 
 	debug_info_0 = readl(xring_pcie->pci_ctrl + PCIE_CTRL_SII_DEBUG_INFO_0);
 	link_statu = readl(xring_pcie->pci_ctrl + PCIE_CTRL_SII_LINK_RST_OR_STATU);
@@ -660,15 +706,23 @@ static const struct dw_pcie_ops xring_dw_pcie_ops = {
 static irqreturn_t xring_pcie_sys_irq_handler(int irq, void *arg)
 {
 	struct xring_pcie *xring_pcie = arg;
+	bool handled = false;
 	u32 reg;
 	int i;
+
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+	if (!READ_ONCE(xring_pcie->clk_enable) ||
+	    READ_ONCE(xring_pcie->sysint_mask_flag))
+		return IRQ_NONE;
+#endif
 
 	for (i = 0; i < SYS_INT_SET_NUM; i++) {
 		reg = readl(xring_pcie->pci_ctrl +
 				PCIE_CTRL_SYS_INT0_IRQ_INT_STATUS +
 				i * SYS_INT_BLOCK_SIZE);
 		if (reg) {
-			dev_err(xring_pcie->pci->dev,
+			handled = true;
+			dev_err_ratelimited(xring_pcie->pci->dev,
 				"pcie sys int triggered: set = %d, val = 0x%x\n",
 				i, reg);
 			writel(reg, xring_pcie->pci_ctrl +
@@ -677,7 +731,7 @@ static irqreturn_t xring_pcie_sys_irq_handler(int irq, void *arg)
 		}
 	}
 
-	return IRQ_HANDLED;
+	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static ssize_t pci_ctrl_register_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -721,6 +775,11 @@ static ssize_t enable_sys_int_store(struct device *dev,
 	if (kstrtoint(buf, 0, &irq_num) < 0)
 		return -EINVAL;
 
+	if (irq_num < 0) {
+		dev_err(dev, "Invalid interrupt num: %d\n", irq_num);
+		return -EINVAL;
+	}
+
 	reg_count = irq_num / SYS_INT_PER_REG;
 
 	switch (reg_count) {
@@ -745,6 +804,10 @@ static ssize_t enable_sys_int_store(struct device *dev,
 
 	reg = readl(xring_pcie->pci_ctrl + offs);
 	reg &= ~BIT(irq_num);
+	WRITE_ONCE(xring_pcie->sysint_mask_flag, false);
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+	smp_wmb();
+#endif
 	writel(reg, xring_pcie->pci_ctrl + offs);
 
 	return count;
@@ -1112,46 +1175,39 @@ static int xring_pcie_mem_shutdown(struct platform_device *pdev)
 {
 	struct xring_pcie *xring_pcie = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
-	void __iomem *pctrl;
 	u32 val;
 
-	pctrl = ioremap(PCIE_PCTRL_BASE, PCIE_PCTRL_SIZE);
-	if (!pctrl) {
-		dev_err(dev, "failed to ioremap pctrl\n");
-		return -ENOMEM;
+	if (!xring_pcie || !xring_pcie->pctrl) {
+		dev_err(dev, "failed to get pctrl resource\n");
+		return -EINVAL;
 	}
 
 	if (xring_pcie->port_num == 0) {
 		val = (PCTRL_MEM_LGROUP0_SC_PCIE0_MEM_SD_MASK << 16) &
 			(~PCTRL_MEM_LGROUP0_SC_PCIE0_MEM_SD_MASK);
-		writel(val, pctrl + PCTRL_MEM_LGROUP0);
+		writel(val, xring_pcie->pctrl + PCTRL_MEM_LGROUP0);
 
-		if ((readl(pctrl + PCTRL_MEM_LPSTATUS0) &
+		if ((readl(xring_pcie->pctrl + PCTRL_MEM_LPSTATUS0) &
 			PCTRL_MEM_LPSTATUS0_PCIE0_MEM_SD_ACK_MASK) != 0) {
 			dev_err(dev, "failed to set pcie0 mem shutdown\n");
-			iounmap(pctrl);
 			return -EINVAL;
 		}
 
 	} else if (xring_pcie->port_num == 1) {
 		val = (PCTRL_MEM_LGROUP1_SC_PCIE1_MEM_SD_MASK << 16) &
 			(~PCTRL_MEM_LGROUP1_SC_PCIE1_MEM_SD_MASK);
-		writel(val, pctrl + PCTRL_MEM_LGROUP1);
+		writel(val, xring_pcie->pctrl + PCTRL_MEM_LGROUP1);
 
-		if ((readl(pctrl + PCTRL_MEM_LPSTATUS1) &
+		if ((readl(xring_pcie->pctrl + PCTRL_MEM_LPSTATUS1) &
 			PCTRL_MEM_LPSTATUS1_PCIE1_MEM_SD_ACK_MASK) != 0) {
 			dev_err(dev, "failed to set pcie1 mem shutdown\n");
-			iounmap(pctrl);
 			return -EINVAL;
 		}
 
 	} else {
 		dev_err(dev, "Invalid port num, %d\n", xring_pcie->port_num);
-		iounmap(pctrl);
 		return -EINVAL;
 	}
-
-	iounmap(pctrl);
 
 	return 0;
 }
@@ -1217,11 +1273,17 @@ static void xring_pcie_mask_sys_int(struct xring_pcie *xring_pcie)
 	struct device *dev = xring_pcie->pci->dev;
 	int i;
 
-	xring_pcie->sysint_mask_flag = true;
-
 	for (i = 0; i < SYS_INT_SET_NUM; i++)
 		writel(0xffffffff, xring_pcie->pci_ctrl +
 			PCIE_CTRL_SYS_INT0_IRQ_INT_MASK + i * SYS_INT_BLOCK_SIZE);
+
+	(void)readl(xring_pcie->pci_ctrl +
+		PCIE_CTRL_SYS_INT0_IRQ_INT_MASK +
+		(SYS_INT_SET_NUM - 1) * SYS_INT_BLOCK_SIZE);
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+	smp_wmb();
+#endif
+	WRITE_ONCE(xring_pcie->sysint_mask_flag, true);
 
 	dev_info(dev, "mask all sys int\n");
 }
@@ -1364,7 +1426,7 @@ static int xring_pcie_clk_enable(struct xring_pcie *xring_pcie)
 		goto err_pcie_fw;
 	}
 
-	xring_pcie->clk_enable = true;
+	WRITE_ONCE(xring_pcie->clk_enable, true);
 	dev_info(dev, "enable clk done\n");
 
 	return 0;
@@ -1388,7 +1450,7 @@ err_tcu_tpc:
 err_hss2_tcu:
 	clk_disable_unprepare(clk->pclk_hss2_tcu_slv);
 
-	xring_pcie->clk_enable = false;
+	WRITE_ONCE(xring_pcie->clk_enable, false);
 
 	return ret;
 }
@@ -1399,10 +1461,17 @@ static void xring_pcie_clk_disable(struct xring_pcie *xring_pcie)
 	struct device *dev = pci->dev;
 	struct xring_pcie_clk *clk = xring_pcie->clk;
 
-	if (!xring_pcie->clk_enable) {
+	if (!READ_ONCE(xring_pcie->clk_enable)) {
 		dev_info(dev, "clk is already disabled.\n");
 		return;
 	}
+
+	WRITE_ONCE(xring_pcie->clk_enable, false);
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+	smp_mb();
+	if (xring_pcie->sys_irq_requested)
+		synchronize_irq(xring_pcie->sys_intr);
+#endif
 
 	clk_disable_unprepare(clk->clk_pcie_fw);
 	clk_disable_unprepare(clk->clk_pcie_tpc);
@@ -1415,7 +1484,6 @@ static void xring_pcie_clk_disable(struct xring_pcie *xring_pcie)
 	clk_disable_unprepare(clk->aclk_hss2_tcu);
 	clk_disable_unprepare(clk->pclk_hss2_tcu_slv);
 
-	xring_pcie->clk_enable = false;
 	dev_info(dev, "disable clk done.\n");
 }
 
@@ -1533,6 +1601,7 @@ static int xring_add_pcie_port(struct xring_pcie *xring_pcie,
 	struct dw_pcie_rp *pp = &pci->pp;
 	struct device *dev = &pdev->dev;
 	int ret;
+	int cnt;
 
 	xring_pcie->sys_intr = platform_get_irq_byname(pdev, "sys_intr");
 	if (xring_pcie->sys_intr < 0)
@@ -1540,12 +1609,66 @@ static int xring_add_pcie_port(struct xring_pcie *xring_pcie,
 
 	pp->num_vectors = MAX_MSI_IRQS;
 	pp->ops = &xring_pcie_host_ops;
+	pp->use_linkup_irq = true;
 
 	ret = devm_request_irq(dev, xring_pcie->sys_intr, xring_pcie_sys_irq_handler,
 			       IRQF_SHARED, "xring-pcie-sys", xring_pcie);
 	if (ret) {
 		dev_err(dev, "failed to request sys irq\n");
 		return ret;
+	}
+	xring_pcie->sys_irq_requested = true;
+
+	/* Validate & parse suspend/resume register lists before initializing host */
+	cnt = of_property_count_elems_of_size(dev->of_node,
+					      "xring,sr_reg_list",
+					      sizeof(u32));
+	if (cnt < 0 || cnt > ARRAY_SIZE(xring_pcie->sr_data.sr_reg_list)) {
+		ret = cnt < 0 ? cnt : -EINVAL;
+		dev_err(dev, "Failed to read %d elements from xring,sr_reg_list: %d\n",
+			cnt, ret);
+		return ret;
+	}
+	xring_pcie->sr_data.sr_reg_list_len = cnt;
+
+	ret = of_property_read_u32_array(dev->of_node,
+						"xring,sr_reg_list",
+						xring_pcie->sr_data.sr_reg_list,
+						xring_pcie->sr_data.sr_reg_list_len);
+	if (ret) {
+		dev_err(dev, "Failed to read %d elements from xring,sr_reg_list: %d\n",
+			xring_pcie->sr_data.sr_reg_list_len, ret);
+		return ret;
+	}
+
+	cnt = of_property_count_elems_of_size(dev->of_node,
+					      "xring,route_data_address",
+					      sizeof(u32));
+	if (cnt != ARRAY_SIZE(xring_pcie->sr_data.sr_route_reg_addr)) {
+		ret = cnt < 0 ? cnt : -EINVAL;
+		dev_err(dev, "Failed to read %d elements from xring,route_data_address: %d\n",
+			cnt, ret);
+		return ret;
+	}
+	xring_pcie->sr_data.sr_route_reg_len = cnt;
+	ret = of_property_read_u32_array(dev->of_node,
+						"xring,route_data_address",
+						xring_pcie->sr_data.sr_route_reg_addr,
+						xring_pcie->sr_data.sr_route_reg_len);
+	if (ret) {
+		dev_err(dev, "Failed to read %d elements from xring,route_data_address: %d\n",
+			xring_pcie->sr_data.sr_route_reg_len, ret);
+		return ret;
+	}
+	if (xring_pcie->sr_data.sr_route_reg_addr[0] >
+	    xring_pcie->sr_data.sr_route_reg_addr[1] ||
+	    ((xring_pcie->sr_data.sr_route_reg_addr[1] -
+	      xring_pcie->sr_data.sr_route_reg_addr[0]) / 4 + 1) >
+	    ARRAY_SIZE(xring_pcie->sr_data.sr_route_data)) {
+		dev_err(dev, "Invalid xring,route_data_address range: 0x%x..0x%x\n",
+			xring_pcie->sr_data.sr_route_reg_addr[0],
+			xring_pcie->sr_data.sr_route_reg_addr[1]);
+		return -EINVAL;
 	}
 
 	/* PCIe Phy Firmware update */
@@ -1561,32 +1684,6 @@ static int xring_add_pcie_port(struct xring_pcie *xring_pcie,
 		return ret;
 	}
 
-	xring_pcie->sr_data.sr_reg_list_len = of_property_count_elems_of_size(dev->of_node,
-									"xring,sr_reg_list",
-									sizeof(u32));
-
-	ret = of_property_read_u32_array(dev->of_node,
-						"xring,sr_reg_list",
-						xring_pcie->sr_data.sr_reg_list,
-						xring_pcie->sr_data.sr_reg_list_len);
-	if (ret) {
-		dev_err(dev, "Failed to read %d elements from xring,sr_reg_list: %d\n",
-			xring_pcie->sr_data.sr_reg_list_len, ret);
-		return ret;
-	}
-	xring_pcie->sr_data.sr_route_reg_len = of_property_count_elems_of_size(dev->of_node,
-									"xring,route_data_address",
-									sizeof(u32));
-	ret = of_property_read_u32_array(dev->of_node,
-						"xring,route_data_address",
-						xring_pcie->sr_data.sr_route_reg_addr,
-						xring_pcie->sr_data.sr_route_reg_len);
-	if (ret) {
-		dev_err(dev, "Failed to read %d elements from xring,route_data_address: %d\n",
-			xring_pcie->sr_data.sr_route_reg_len, ret);
-		return ret;
-	}
-
 	return 0;
 }
 
@@ -1594,7 +1691,7 @@ static irqreturn_t xring_handle_msi_irq(struct dw_pcie_rp *pp)
 {
 	int i, pos;
 	unsigned long val;
-	u32 status, num_ctrls;
+	u32 raw_status, status, num_ctrls;
 	u32 msi_mask;
 	irqreturn_t ret = IRQ_NONE;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
@@ -1603,24 +1700,29 @@ static irqreturn_t xring_handle_msi_irq(struct dw_pcie_rp *pp)
 	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
 
 	for (i = 0; i < num_ctrls; i++) {
-		status = dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS +
-					   (i * MSI_REG_CTRL_BLOCK_SIZE));
+		raw_status = dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS +
+					       (i * MSI_REG_CTRL_BLOCK_SIZE));
 
 		msi_mask = readl(xring_pcie->pci_ctrl + PCIE_CTRL_ACPU_MSI_ROUTE_0 +
 				(i * MSI_ROUTE_BLOCK_SIZE));
 
-		status &= msi_mask;
-		if (!status)
+		status = raw_status & msi_mask;
+		if (!status) {
+			if (raw_status)
+				dev_err_ratelimited(pci->dev,
+					"pcie msi masked by route: ctrl = %d, raw_status = 0x%x, msi_mask = 0x%x\n",
+					i, raw_status, msi_mask);
 			continue;
+		}
 
 		ret = IRQ_HANDLED;
 		val = status;
 		pos = 0;
 		while ((pos = find_next_bit(&val, MAX_MSI_IRQS_PER_CTRL,
 					    pos)) != MAX_MSI_IRQS_PER_CTRL) {
-			generic_handle_domain_irq(pp->irq_domain,
-						  (i * MAX_MSI_IRQS_PER_CTRL) +
-						  pos);
+			generic_handle_demux_domain_irq(pp->irq_domain,
+							(i * MAX_MSI_IRQS_PER_CTRL) +
+							pos);
 			pos++;
 		}
 	}
@@ -1702,22 +1804,22 @@ static void xring_pcie_sram_boot_mode(struct xring_pcie *xring_pcie)
 
 static void xring_pcie_hss2_top_doze_unmask(struct xring_pcie *xring_pcie, bool unmask)
 {
-	u32 reg = 0;
+	unsigned long flags;
 	u32 val = 0;
 
+	if (!xring_pcie || IS_ERR_OR_NULL(xring_pcie->regmap_hss2_top))
+		return;
+
+	spin_lock_irqsave(&xring_pcie_status_lock, flags);
 	if (xring_pcie_status.modem == 0)
 		val = HSS2_TOP_HSS2_DOZE_MASK_PCIE0_L1SS_STATE_MASK_MASK;
 	if (xring_pcie_status.wifi == 0)
 		val |= HSS2_TOP_HSS2_DOZE_MASK_PCIE1_L1SS_STATE_MASK_MASK;
-	if (!val)
-		return;
-
-	regmap_read(xring_pcie->regmap_hss2_top, HSS2_TOP_HSS2_DOZE_MASK, &reg);
-	if (unmask)
-		reg &= ~val;
-	else
-		reg |= val;
-	regmap_write(xring_pcie->regmap_hss2_top, HSS2_TOP_HSS2_DOZE_MASK, reg);
+	if (val)
+		regmap_update_bits(xring_pcie->regmap_hss2_top,
+				   HSS2_TOP_HSS2_DOZE_MASK,
+				   val, unmask ? 0 : val);
+	spin_unlock_irqrestore(&xring_pcie_status_lock, flags);
 }
 
 static void xring_pcie_L12_doze(struct xring_pcie *xring_pcie, bool status)
@@ -1768,6 +1870,8 @@ static int xring_pcie_probe(struct platform_device *pdev)
 	struct dw_pcie *pci;
 	struct device_node *np = dev->of_node;
 	struct xring_pcie_clk *clk;
+	struct resource *res;
+	bool rmem_inited = false;
 	int ret;
 
 	xring_pcie = devm_kzalloc(dev, sizeof(*xring_pcie), GFP_KERNEL);
@@ -1784,6 +1888,7 @@ static int xring_pcie_probe(struct platform_device *pdev)
 
 	pci->dev = dev;
 	pci->ops = &xring_dw_pcie_ops;
+	pci->l1ss_support = true;
 	xring_pcie->pci = pci;
 	xring_pcie->clk = clk;
 
@@ -1817,7 +1922,7 @@ static int xring_pcie_probe(struct platform_device *pdev)
 					"hss2-crg-syscon");
 	if (IS_ERR(xring_pcie->regmap_hss2_crg)) {
 		dev_err(dev, "unable to find hss2_crg syscon registers\n");
-		return -ENOMEM;
+		return PTR_ERR(xring_pcie->regmap_hss2_crg);
 	}
 
 	xring_pcie->pcie_phy = devm_platform_ioremap_resource_byname(pdev, "pcie_phy");
@@ -1832,6 +1937,16 @@ static int xring_pcie_probe(struct platform_device *pdev)
 	if (IS_ERR(xring_pcie->pcie_phy_apb0))
 		return PTR_ERR(xring_pcie->pcie_phy_apb0);
 
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pctrl");
+	if (!res) {
+		dev_err(dev, "failed to get pctrl resource\n");
+		return -EINVAL;
+	}
+
+	xring_pcie->pctrl = devm_ioremap(dev, res->start, resource_size(res));
+	if (IS_ERR_OR_NULL(xring_pcie->pctrl))
+		return xring_pcie->pctrl ? PTR_ERR(xring_pcie->pctrl) : -ENOMEM;
+
 	ret = device_property_read_u32(dev, "reset-assert-ms",
 					&xring_pcie->rst_intrvl);
 	if (ret)
@@ -1840,14 +1955,16 @@ static int xring_pcie_probe(struct platform_device *pdev)
 	ret = of_reserved_mem_device_init(&pdev->dev);
 	if (ret)
 		dev_err(dev, "Failed to parse reserved mem. Alloc 32-bit msi-data may fail\n");
+	else
+		rmem_inited = true;
 
 	ret = xring_pcie_parse_clk(xring_pcie);
 	if (ret)
-		return ret;
+		goto err_rmem;
 
 	ret = xring_pcie_clk_enable(xring_pcie);
 	if (ret)
-		return ret;
+		goto err_rmem;
 
 	ret = xring_pcie_clk_set_rate(xring_pcie);
 	if (ret)
@@ -1861,16 +1978,20 @@ static int xring_pcie_probe(struct platform_device *pdev)
 					"hss2-top-syscon");
 	if (IS_ERR(xring_pcie->regmap_hss2_top)) {
 		dev_err(dev, "unable to find hss2_top syscon registers\n");
+		ret = PTR_ERR(xring_pcie->regmap_hss2_top);
 		goto err_crg_init;
 	}
 	xring_pcie_diffbuf_shutdown(xring_pcie, false);
 	xring_pcie_status_update(xring_pcie, true);
 
 	/* enable pcie pll */
-	ret = clk_prepare_enable(clk->clk_pcie_pll);
-	if (ret) {
-		dev_err(dev, "failed to enable clk clk_pcie_pll\n");
-		goto err_crg_init;
+	if (!xring_pcie->pll_enabled) {
+		ret = clk_prepare_enable(clk->clk_pcie_pll);
+		if (ret) {
+			dev_err(dev, "failed to enable clk clk_pcie_pll\n");
+			goto err_pll;
+		}
+		xring_pcie->pll_enabled = true;
 	}
 
 	ret = xring_pcie_dev_rst_init(xring_pcie);
@@ -1936,25 +2057,36 @@ static int xring_pcie_probe(struct platform_device *pdev)
 
 err_add_port:
 	xring_pcie_powerup_rst_assert(pdev);
-
-	if (!of_property_read_bool(dev->of_node, "no-diffbuf-shutdown"))
-		xring_pcie_diffbuf_shutdown(xring_pcie, true);
-
 	xring_pcie_sram_load_done(xring_pcie, false);
 err_dev_rst:
-	clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+	if (xring_pcie->pll_enabled) {
+		clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+		xring_pcie->pll_enabled = false;
+	}
+err_pll:
+	if (!of_property_read_bool(dev->of_node, "no-diffbuf-shutdown"))
+		xring_pcie_diffbuf_shutdown(xring_pcie, true);
+	xring_pcie_status_update(xring_pcie, false);
+	xring_pcie_hss2_top_doze_unmask(xring_pcie, true);
 err_crg_init:
 	xring_pcie_hss2_dbi_rst(pdev);
 err_set_rate:
 	xring_pcie_clk_disable(xring_pcie);
+err_rmem:
+	if (rmem_inited)
+		of_reserved_mem_device_release(&pdev->dev);
 
 	return ret;
 }
 
 static void xring_pcie_sys_int_deinit(struct xring_pcie *xring_pcie)
 {
-	xring_pcie_mask_sys_int(xring_pcie);
-	devm_free_irq(xring_pcie->pci->dev, xring_pcie->sys_intr, xring_pcie);
+	if (xring_pcie->clk_enable)
+		xring_pcie_mask_sys_int(xring_pcie);
+	if (xring_pcie->sys_irq_requested) {
+		devm_free_irq(xring_pcie->pci->dev, xring_pcie->sys_intr, xring_pcie);
+		xring_pcie->sys_irq_requested = false;
+	}
 }
 
 static void xring_pcie_remove_sysfs(struct device *dev)
@@ -1972,22 +2104,82 @@ static void xring_pcie_irq_save_restore(struct xring_pcie *xring_pcie, bool save
 {
 	uint32_t num = 0, route_reg_addr = 0;
 	uint32_t reg_index = 0;
+	uint32_t reg_limit = min_t(uint32_t, xring_pcie->sr_data.sr_reg_list_len,
+				   ARRAY_SIZE(xring_pcie->sr_data.sr_restore_data));
 
 	if (save) {
 		for (route_reg_addr = xring_pcie->sr_data.sr_route_reg_addr[0];
-			route_reg_addr <= xring_pcie->sr_data.sr_route_reg_addr[1];
+			route_reg_addr <= xring_pcie->sr_data.sr_route_reg_addr[1] &&
+			num < ARRAY_SIZE(xring_pcie->sr_data.sr_route_data);
 				++num, route_reg_addr += 4)
 			xring_pcie->sr_data.sr_route_data[num] = readl(xring_pcie->pci_ctrl + route_reg_addr);
-		for (reg_index = 0; reg_index < xring_pcie->sr_data.sr_reg_list_len; reg_index++)
+		for (reg_index = 0; reg_index < reg_limit; reg_index++)
 			xring_pcie->sr_data.sr_restore_data[reg_index] = readl(xring_pcie->pci->dbi_base +
 						xring_pcie->sr_data.sr_reg_list[reg_index]);
 	} else {
 		for (route_reg_addr = xring_pcie->sr_data.sr_route_reg_addr[0];
-			route_reg_addr <= xring_pcie->sr_data.sr_route_reg_addr[1]; ++num, route_reg_addr += 4)
+			route_reg_addr <= xring_pcie->sr_data.sr_route_reg_addr[1] &&
+			num < ARRAY_SIZE(xring_pcie->sr_data.sr_route_data);
+				++num, route_reg_addr += 4)
 			writel(xring_pcie->sr_data.sr_route_data[num], xring_pcie->pci_ctrl + route_reg_addr);
-		for (reg_index = 0; reg_index < xring_pcie->sr_data.sr_reg_list_len; reg_index++)
+		for (reg_index = 0; reg_index < reg_limit; reg_index++)
 			writel(xring_pcie->sr_data.sr_restore_data[reg_index], (xring_pcie->pci->dbi_base +
 			xring_pcie->sr_data.sr_reg_list[reg_index]));
+	}
+}
+
+static void xring_pcie_set_target_speed(struct dw_pcie *pci, u32 speed)
+{
+	u8 offset;
+	u32 cap, ctrl2, link_speed;
+	enum pci_bus_speed bus_speed = PCI_SPEED_UNKNOWN;
+
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	cap = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
+	ctrl2 = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCTL2);
+	ctrl2 &= ~PCI_EXP_LNKCTL2_TLS;
+
+	if (speed <= PCI_EXP_LNKSTA_CLS)
+		bus_speed = pcie_link_speed[speed];
+
+	switch (bus_speed) {
+	case PCIE_SPEED_2_5GT:
+		link_speed = PCI_EXP_LNKCTL2_TLS_2_5GT;
+		break;
+	case PCIE_SPEED_5_0GT:
+		link_speed = PCI_EXP_LNKCTL2_TLS_5_0GT;
+		break;
+	case PCIE_SPEED_8_0GT:
+		link_speed = PCI_EXP_LNKCTL2_TLS_8_0GT;
+		break;
+	case PCIE_SPEED_16_0GT:
+		link_speed = PCI_EXP_LNKCTL2_TLS_16_0GT;
+		break;
+	default:
+		link_speed = cap & PCI_EXP_LNKCAP_SLS;
+		ctrl2 &= ~PCI_EXP_LNKCTL2_HASD;
+		break;
+	}
+
+	dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCTL2, ctrl2 | link_speed);
+	dev_info(pci->dev, "set target speed to %d\n", link_speed);
+}
+
+static void xring_pcie_xfer_pending(struct dw_pcie_rp *pp, bool enable)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+	struct xring_pcie *xring_pcie = to_xring_pcie(pci);
+	u32 val;
+
+	val = readl(xring_pcie->pci_ctrl + PCIE_CTRL_SII_POWER_MANAGEMENT_0);
+	if (enable) {
+		val |= 1 << PCIE_CTRL_SII_POWER_MANAGEMENT_0_APP_XFER_PENDING_SHIFT;
+		writel(val, xring_pcie->pci_ctrl + PCIE_CTRL_SII_POWER_MANAGEMENT_0);
+		dev_info(pci->dev, "aspm xfer pending enable 0x%x\n", val);
+	} else {
+		val &= ~(1 << PCIE_CTRL_SII_POWER_MANAGEMENT_0_APP_XFER_PENDING_SHIFT);
+		writel(val, xring_pcie->pci_ctrl + PCIE_CTRL_SII_POWER_MANAGEMENT_0);
+		dev_info(pci->dev, "aspm xfer pending disable 0x%x\n", val);
 	}
 }
 
@@ -2037,7 +2229,12 @@ static int xring_pcie_suspend_noirq(struct device *dev)
 	pci = xring_pcie->pci;
 
 	dev_info(pci->dev, "%s: xring pcie suspend enter\n", __func__);
-	xring_pcie->insr = true;
+	if (READ_ONCE(xring_pcie->insr) &&
+	    !xring_pcie->clk_enable && !xring_pcie->pll_enabled) {
+		dev_info(pci->dev, "%s: xring pcie already suspended\n", __func__);
+		return 0;
+	}
+	WRITE_ONCE(xring_pcie->insr, true);
 	/* PCIe route address:
 	 * route_reg_addr[0] is the starting address of the route data register
 	 * route_reg_addr[1] is the end address of the route data register
@@ -2050,7 +2247,7 @@ static int xring_pcie_suspend_noirq(struct device *dev)
 		/* need reset pcie and try linkup again*/
 		xring_pcie_linkup_retry(pdev, xring_pcie, dev);
 		xring_pcie_restore_l1ss_ctrl(xring_pcie);
-		xring_pcie->insr = false;
+		WRITE_ONCE(xring_pcie->insr, false);
 		return ret;
 	}
 
@@ -2060,9 +2257,23 @@ static int xring_pcie_suspend_noirq(struct device *dev)
 	if (of_property_read_bool(dev->of_node, "l2-diffbuf-shutdown"))
 		xring_pcie_diffbuf_shutdown(xring_pcie, true);
 
+	if (xring_pcie->clk_enable && !READ_ONCE(xring_pcie->sysint_mask_flag)) {
+		xring_pcie_mask_sys_int(xring_pcie);
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+		xring_pcie_clear_sys_int(xring_pcie);
+#endif
+	}
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+	smp_mb();
+	if (xring_pcie->sys_irq_requested)
+		synchronize_irq(xring_pcie->sys_intr);
+#endif
 	xring_pcie_hss2_dbi_rst(pdev);
 	xring_pcie_clk_disable(xring_pcie);
-	clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+	if (xring_pcie->pll_enabled) {
+		clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+		xring_pcie->pll_enabled = false;
+	}
 
 	dev_info(pci->dev, "%s: xring pcie suspend success\n", __func__);
 	return 0;
@@ -2076,6 +2287,13 @@ static int xring_pcie_resume_noirq(struct device *dev)
 	struct dw_pcie_rp *pp;
 
 	struct device_node *np = dev->of_node;
+	bool clk_on = false;
+	bool crg_on = false;
+	bool diffbuf_on = false;
+	bool pll_on = false;
+	bool dev_rst_on = false;
+	bool sram_loaded = false;
+	bool rc_inited = false;
 	int ret = 0;
 
 	pdev = container_of(dev, struct platform_device, dev);
@@ -2086,25 +2304,36 @@ static int xring_pcie_resume_noirq(struct device *dev)
 
 	dev_info(pci->dev, "%s: xring pcie resume enter\n", __func__);
 	xring_pcie_powerup_rst_assert(pdev);
-	ret = xring_pcie_clk_enable(xring_pcie);
-	if (ret)
-		goto err_resume;
+	if (!xring_pcie->clk_enable) {
+		ret = xring_pcie_clk_enable(xring_pcie);
+		if (ret)
+			goto err_resume;
+		clk_on = true;
+	}
 
 	ret = xring_pcie_crg_init(pdev);
 	if (ret)
 		goto err_resume;
+	crg_on = true;
 
-	if (of_property_read_bool(dev->of_node, "l2-diffbuf-shutdown"))
+	if (of_property_read_bool(dev->of_node, "l2-diffbuf-shutdown")) {
 		xring_pcie_diffbuf_shutdown(xring_pcie, false);
+		diffbuf_on = true;
+	}
 
-	ret = clk_prepare_enable(xring_pcie->clk->clk_pcie_pll);
-	if (ret) {
-		dev_err(dev, "failed to enable clk clk_pcie_pll\n");
-		goto err_resume;
+	if (!xring_pcie->pll_enabled) {
+		ret = clk_prepare_enable(xring_pcie->clk->clk_pcie_pll);
+		if (ret) {
+			dev_err(dev, "failed to enable clk clk_pcie_pll\n");
+			goto err_resume;
+		}
+		xring_pcie->pll_enabled = true;
+		pll_on = true;
 	}
 
 	//hurry up pull up ep's perst because we need stable clk req.
 	xring_pcie_dev_rst_deassert(xring_pcie);
+	dev_rst_on = true;
 
 	/* rc exit from L2 if in ap sr */
 	xring_pcie_rc_rst_assert(xring_pcie);
@@ -2136,33 +2365,76 @@ static int xring_pcie_resume_noirq(struct device *dev)
 		ret = xring_pcie_phy_firmware_upd(xring_pcie);
 		if (ret)
 			goto err_resume;
+		sram_loaded = true;
 	}
 
 	xring_pcie_rc_init(pp);
+	rc_inited = true;
 	dw_pcie_setup_rc(pp);
 
-	if (xring_pcie_start_link(pci) == 0)
-		dev_info(dev, "link up");
+	xring_pcie_set_target_speed(pci, PCI_EXP_LNKCTL2_TLS_2_5GT);
 
-	/* PCI_CTRL register,  restore route data
-	 * PCIe route address:
-	 * route_reg_addr[0] is the starting address of the route data register
-	 * route_reg_addr[1] is the end address of the route data register
-	 */
-	xring_pcie_irq_save_restore(xring_pcie, false);
+	ret = xring_pcie_start_link(pci);
+	if (ret == 0) {
+		/* PCI_CTRL register, restore route data
+		 * PCIe route address:
+		 * route_reg_addr[0] is the starting address of the route data register
+		 * route_reg_addr[1] is the end address of the route data register
+		 */
+		xring_pcie_irq_save_restore(xring_pcie, false);
 
-	if (of_property_read_bool(np, "bypass-smmu"))
-		bypass_smmu(pdev);
+		if (of_property_read_bool(np, "bypass-smmu"))
+			bypass_smmu(pdev);
 
-	xring_pcie_restore_l1ss_ctrl(xring_pcie);
+		xring_pcie_xfer_pending(pp, true);
 
-	if (of_property_read_bool(np, "l12-doze-unmask"))
-		xring_pcie_L12_doze(xring_pcie, 0);
-	xring_pcie_hss2_top_doze_unmask(xring_pcie, true);
+		if (of_property_read_bool(np, "l12-doze-unmask"))
+			xring_pcie_L12_doze(xring_pcie, 0);
+		xring_pcie_hss2_top_doze_unmask(xring_pcie, true);
+		WRITE_ONCE(xring_pcie->insr, false);
+		dev_info(pci->dev, "%s: xring pcie resume done\n", __func__);
+		return 0;
+	}
+
+	dev_err(dev, "%s: start_link failed (%d), keeping insr set\n",
+		__func__, ret);
+	if (ret > 0)
+		ret = -ETIMEDOUT;
 
 err_resume:
-	xring_pcie->insr = false;
-	dev_info(pci->dev, "%s: xring pcie resume success\n", __func__);
+	if (crg_on && xring_pcie->clk_enable) {
+		if (rc_inited || !READ_ONCE(xring_pcie->sysint_mask_flag)) {
+			xring_pcie_mask_sys_int(xring_pcie);
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+			xring_pcie_clear_sys_int(xring_pcie);
+#endif
+		}
+#if defined(__KERNEL__) || defined(XRING_PCIE_R8R7_HOST_TEST)
+		smp_mb();
+		if (xring_pcie->sys_irq_requested)
+			synchronize_irq(xring_pcie->sys_intr);
+#endif
+	}
+	if (dev_rst_on)
+		xring_pcie_dev_rst_assert(xring_pcie);
+	if (pll_on && xring_pcie->pll_enabled) {
+		clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+		xring_pcie->pll_enabled = false;
+	}
+	if (diffbuf_on)
+		xring_pcie_diffbuf_shutdown(xring_pcie, true);
+	if (crg_on && xring_pcie->clk_enable) {
+		if (rc_inited)
+			xring_pcie_rc_rst_assert(xring_pcie);
+		if (sram_loaded)
+			xring_pcie_sram_load_done(xring_pcie, false);
+	}
+	if (crg_on)
+		xring_pcie_hss2_dbi_rst(pdev);
+	if (clk_on)
+		xring_pcie_clk_disable(xring_pcie);
+	WRITE_ONCE(xring_pcie->insr, true);
+	dev_err(pci->dev, "%s: xring pcie resume failed (%d)\n", __func__, ret);
 
 	return ret;
 }
@@ -2171,13 +2443,68 @@ static int xring_pcie_resume_early(struct device *dev)
 {
 	struct platform_device *pdev;
 	struct xring_pcie *xring_pcie;
+	struct dw_pcie *pci;
+	u8 offset;
+	u16 linkstat;
 
 	pdev = container_of(dev, struct platform_device, dev);
 	xring_pcie = platform_get_drvdata(pdev);
+	if (!xring_pcie || !xring_pcie->pci)
+		return -ENODEV;
+	pci = xring_pcie->pci;
 
 	dev_info(dev, "%s: xring pcie resume early enter\n", __func__);
+
+	if (READ_ONCE(xring_pcie->insr) || !dw_pcie_link_up(pci)) {
+		dev_warn(dev, "%s: skip resume early (insr=%d)\n",
+			 __func__, READ_ONCE(xring_pcie->insr));
+		return 0;
+	}
+
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	linkstat = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKSTA);
+	xring_pcie_set_target_speed(pci, linkstat & PCI_EXP_LNKSTA_CLS);
+
 	xring_pcie_clkreq_sw_mux_set(xring_pcie, 0);
+	xring_pcie_xfer_pending(&pci->pp, false);
 	return 0;
+}
+
+static void xring_pcie_resume_complete(struct device *dev)
+{
+	struct platform_device *pdev;
+	struct xring_pcie *xring_pcie;
+	struct dw_pcie *pci;
+	struct pci_bus *bus;
+	struct pci_dev *pci_dev;
+
+	dev_info(dev, ">>>enter %s\n", __func__);
+	pdev = container_of(dev, struct platform_device, dev);
+	xring_pcie = platform_get_drvdata(pdev);
+	if (!xring_pcie || !xring_pcie->pci)
+		return;
+	pci = xring_pcie->pci;
+
+	if (READ_ONCE(xring_pcie->insr) || !dw_pcie_link_up(pci)) {
+		dev_warn(dev, "%s: skip resume complete (insr=%d)\n",
+			 __func__, READ_ONCE(xring_pcie->insr));
+		return;
+	}
+
+	bus = pci_find_bus(xring_pcie->port_num, 1);
+	if (!bus) {
+		dev_err(dev, "can not find bus>>>>%s\n", __func__);
+		return;
+	}
+
+	pci_dev = pci_get_slot(bus, 0);
+	if (!pci_dev) {
+		dev_err(dev, "can not find pci_dev>>>>%s\n", __func__);
+		return;
+	}
+
+	xring_pcie_set_speed(pci_dev, pci->max_link_speed);
+	pci_dev_put(pci_dev);
 }
 
 static int xring_pcie_runtime_suspend(struct device *dev)
@@ -2206,20 +2533,29 @@ static int xring_pcie_runtime_resume(struct device *dev)
 	pdev = container_of(dev, struct platform_device, dev);
 	xring_pcie = platform_get_drvdata(pdev);
 
-	xring_pcie_resume_noirq(dev);
-
-	ret = devm_request_irq(dev, xring_pcie->sys_intr, xring_pcie_sys_irq_handler,
-			       IRQF_SHARED, "xring-pcie-sys", xring_pcie);
+	ret = xring_pcie_resume_noirq(dev);
 	if (ret) {
-		dev_err(dev, "failed to request sys irq\n");
+		dev_err(dev, "resume_noirq failed: %d\n", ret);
 		return ret;
 	}
+
+	if (!xring_pcie->sys_irq_requested) {
+		ret = devm_request_irq(dev, xring_pcie->sys_intr, xring_pcie_sys_irq_handler,
+				       IRQF_SHARED, "xring-pcie-sys", xring_pcie);
+		if (ret) {
+			dev_err(dev, "failed to request sys irq\n");
+			return ret;
+		}
+		xring_pcie->sys_irq_requested = true;
+	}
 	xring_pcie_resume_early(dev);
+	xring_pcie_resume_complete(dev);
 
 	return 0;
 }
 
 static const struct dev_pm_ops xring_pcie_pm_ops = {
+	.complete = xring_pcie_resume_complete,
 	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(xring_pcie_suspend_noirq,
 				      xring_pcie_resume_noirq)
 	SET_LATE_SYSTEM_SLEEP_PM_OPS(NULL, xring_pcie_resume_early)
@@ -2248,19 +2584,39 @@ static void xring_pcie_remove(struct platform_device *pdev)
 		xring_pcie_disable_rpm(xring_pcie);
 
 	xring_pcie_remove_sysfs(dev);
+	if (!xring_pcie->clk_enable) {
+		int ret = xring_pcie_clk_enable(xring_pcie);
+
+		if (ret) {
+			dev_warn(dev, "failed to enable clk for remove: %d\n", ret);
+		} else {
+			ret = xring_pcie_crg_init(pdev);
+			if (ret) {
+				dev_warn(dev, "failed to init crg for remove: %d\n", ret);
+				xring_pcie_clk_disable(xring_pcie);
+			}
+		}
+	}
 	xring_pcie_sys_int_deinit(xring_pcie);
 	dw_pcie_host_deinit(pp);
+	of_reserved_mem_device_release(&pdev->dev);
 
-	if (!of_property_read_bool(dev->of_node, "no-diffbuf-shutdown"))
+	if (xring_pcie->clk_enable &&
+	    !of_property_read_bool(dev->of_node, "no-diffbuf-shutdown"))
 		xring_pcie_diffbuf_shutdown(xring_pcie, true);
 
 	xring_pcie_powerup_rst_assert(pdev);
 	xring_pcie_status_update(xring_pcie, false);
 	xring_pcie_hss2_top_doze_unmask(xring_pcie, true);
-	xring_pcie_sram_load_done(xring_pcie, false);
-	xring_pcie_hss2_dbi_rst(pdev);
-	xring_pcie_clk_disable(xring_pcie);
-	clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+	if (xring_pcie->clk_enable) {
+		xring_pcie_sram_load_done(xring_pcie, false);
+		xring_pcie_hss2_dbi_rst(pdev);
+		xring_pcie_clk_disable(xring_pcie);
+	}
+	if (xring_pcie->pll_enabled) {
+		clk_disable_unprepare(xring_pcie->clk->clk_pcie_pll);
+		xring_pcie->pll_enabled = false;
+	}
 }
 
 /*
@@ -2395,10 +2751,15 @@ int xring_pcie_set_speed(struct pci_dev *dev, int speed)
 	struct dw_pcie *pci;
 	struct xring_pcie *xring_pcie;
 
+	if (!dev || !dev->bus || !dev->bus->sysdata || !dev->bus->self)
+		return -ENODEV;
+
 	pp = dev->bus->sysdata;
 	pci = to_dw_pcie_from_pp(pp);
 	xring_pcie = to_xring_pcie(pci);
-	if (xring_pcie->insr) {
+	if (!xring_pcie)
+		return -ENODEV;
+	if (READ_ONCE(xring_pcie->insr)) {
 		dev_err(pci->dev, "pcie in suspend, can't set speed\n");
 		return -ENODEV;
 	}
@@ -2437,6 +2798,12 @@ int xring_pcie_set_speed(struct pci_dev *dev, int speed)
 	return 0;
 }
 EXPORT_SYMBOL(xring_pcie_set_speed);
+
+int xring_pcie_disable_ordering(int port)
+{
+	return 0;
+}
+EXPORT_SYMBOL(xring_pcie_disable_ordering);
 
 int xring_pcie_probe_port_by_port(int port)
 {
@@ -2543,7 +2910,7 @@ void xring_pcie_pm_runtime_allow(int port, bool en)
 	}
 
 	xring_pcie = platform_get_drvdata(pdev);
-	if (!xring_pcie) {
+	if (!xring_pcie || !xring_pcie->pci || !xring_pcie->pci->pp.bridge) {
 		dev_err(&pdev->dev, "PCIe port not found!\n");
 		put_device(&pdev->dev);
 		return;
@@ -2568,7 +2935,7 @@ int xring_pcie_soft_on(struct pci_bus *bus)
 	struct xring_pcie *xring_pcie;
 	struct pci_dev *rc_dev;
 
-	if (!bus) {
+	if (!bus || !bus->sysdata) {
 		pr_info("xring-pcie: There is no bus, please check the host driver\n");
 		return -ENODEV;
 	}
@@ -2576,6 +2943,8 @@ int xring_pcie_soft_on(struct pci_bus *bus)
 	pp = bus->sysdata;
 	pci = to_dw_pcie_from_pp(pp);
 	xring_pcie = to_xring_pcie(pci);
+	if (!xring_pcie)
+		return -ENODEV;
 
 	dev_info(pci->dev, "enter xring pcie soft on...\n");
 
@@ -2627,7 +2996,7 @@ int xring_pcie_soft_off(struct pci_bus *bus)
 	struct xring_pcie *xring_pcie;
 	struct pci_dev *rc_dev;
 
-	if (!bus) {
+	if (!bus || !bus->sysdata) {
 		pr_info("xring-pcie: There is no bus, please check the host driver\n");
 		return -ENODEV;
 	}
@@ -2635,6 +3004,8 @@ int xring_pcie_soft_off(struct pci_bus *bus)
 	pp = bus->sysdata;
 	pci = to_dw_pcie_from_pp(pp);
 	xring_pcie = to_xring_pcie(pci);
+	if (!xring_pcie)
+		return -ENODEV;
 
 	dev_info(pci->dev, "enter xring pcie soft off...\n");
 
@@ -2694,7 +3065,7 @@ int xring_pcie_app_l1sub_cfg(int port, bool enable)
 	}
 
 	xring_pcie = platform_get_drvdata(pdev);
-	if (!xring_pcie) {
+	if (!xring_pcie || !xring_pcie->pci_ctrl) {
 		dev_err(&pdev->dev, "PCIe port not found!\n");
 		put_device(&pdev->dev);
 		return -ENODEV;
@@ -2729,7 +3100,7 @@ int xring_pcie_disable_data_trans(int port)
 	dev_info(&pdev->dev, "port %d enter %s...\n", port, __func__);
 
 	xring_pcie = platform_get_drvdata(pdev);
-	if (!xring_pcie) {
+	if (!xring_pcie || !xring_pcie->pci || !xring_pcie->pci_ctrl) {
 		dev_err(&pdev->dev, "PCIe port not found!\n");
 		put_device(&pdev->dev);
 		return -ENODEV;
@@ -2743,6 +3114,11 @@ int xring_pcie_disable_data_trans(int port)
 	}
 
 	pp = &xring_pcie->pci->pp;
+	if (!pp->bridge || !pp->bridge->bus) {
+		dev_err(xring_pcie->pci->dev, "PCIe bridge bus not ready!\n");
+		put_device(&pdev->dev);
+		return -ENODEV;
+	}
 	bus = pp->bridge->bus;
 
 	list_for_each_entry(rc_dev, &bus->devices, bus_list) {

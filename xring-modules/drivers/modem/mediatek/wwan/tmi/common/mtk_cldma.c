@@ -156,7 +156,7 @@ static int mtk_cldma_open(struct cldma_dev *cd, struct sk_buff *skb)
 	}
 
 exit:
-	trb->status = err;
+	WRITE_ONCE(trb->status, err);
 	trb->trb_complete(skb);
 
 	return err;
@@ -226,7 +226,7 @@ static int mtk_cldma_close(struct cldma_dev *cd, struct sk_buff *skb)
 	cd->hw_ops->txq_free(hw, trb->vqno);
 	cd->hw_ops->rxq_free(hw, trb->vqno);
 
-	trb->status = 0;
+	WRITE_ONCE(trb->status, 0);
 	trb->trb_complete(skb);
 
 	return 0;
@@ -244,8 +244,15 @@ static int mtk_cldma_submit_tx(void *dev, struct sk_buff *skb)
 	int ret = 0;
 	int err;
 
+	if (!cd)
+		return -EFAULT;
+
 	vq = cd->trans->vq_tbl + trb->vqno;
 	hw = cd->cldma_hw[vq->hif_id & HIF_ID_BITMASK];
+	if (!hw || vq->txqno < 0 || vq->txqno >= HW_QUEUE_NUM) {
+		ret = -EFAULT;
+		goto err;
+	}
 
 	txq = hw->txq[vq->txqno];
 	if (!txq) {
@@ -253,7 +260,7 @@ static int mtk_cldma_submit_tx(void *dev, struct sk_buff *skb)
 		goto err;
 	}
 
-	if (!txq->req_budget) {
+	if (!atomic_read(&txq->req_budget)) {
 		if (mtk_hw_mmio_check(hw->mdev)) {
 			mtk_except_report_evt(hw->mdev, EXCEPT_LINK_ERR);
 			ret = -EFAULT;
@@ -270,9 +277,7 @@ static int mtk_cldma_submit_tx(void *dev, struct sk_buff *skb)
 		return err;
 	}
 
-	mutex_lock(&txq->lock);
-	txq->req_budget--;
-	mutex_unlock(&txq->lock);
+	atomic_dec(&txq->req_budget);
 	req = txq->req_pool + txq->wr_idx;
 	req->gpd->tx_gpd.debug_id = 0x01;
 	req->gpd->tx_gpd.data_buff_ptr_h = cpu_to_le32((u64)(data_dma_addr) >> 32);
@@ -426,6 +431,26 @@ static void mtk_cldma_dump(struct mtk_ctrl_trans *trans)
 	}
 }
 
+static int mtk_cldma_get_tx_budget(void *dev, struct virtq *vq)
+{
+	struct cldma_dev *cd = dev;
+	struct cldma_hw *hw;
+	struct txq *txq;
+
+	if (!cd || !vq || vq->txqno < 0 || vq->txqno >= HW_QUEUE_NUM)
+		return -EFAULT;
+
+	hw = cd->cldma_hw[vq->hif_id & HIF_ID_BITMASK];
+	if (!hw)
+		return -EFAULT;
+
+	txq = hw->txq[vq->txqno];
+	if (!txq)
+		return -EFAULT;
+
+	return atomic_read(&txq->req_budget);
+}
+
 struct hif_ops cldma_ops = {
 	.init = mtk_cldma_init,
 	.exit = mtk_cldma_exit,
@@ -436,4 +461,5 @@ struct hif_ops cldma_ops = {
 	.submit_tx = mtk_cldma_submit_tx,
 	.fsm_state_listener = mtk_cldma_fsm_state_listener,
 	.dump = mtk_cldma_dump,
+	.get_tx_budget = mtk_cldma_get_tx_budget,
 };

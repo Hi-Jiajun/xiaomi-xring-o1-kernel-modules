@@ -77,6 +77,8 @@ def load_files(root: Path, overrides: dict[str, str] | None = None) -> dict[str,
         "xring-modules/drivers/camera/cam_sky/cam_sky.c",
         "xring-modules/drivers/connectivity/conninfra/conn_drv/connv3/src/connv3_drv.c",
         "xring-modules/include/soc/xring/xr_clk_trace.h",
+        "scripts/build_k65b_b1_batch_618.py",
+        "scripts/build_k65b_b3a_batch_618.py",
     }
     data: dict[str, str] = {}
     for rel in sorted(needed):
@@ -172,6 +174,13 @@ def evaluate_contracts(root: Path, overrides: dict[str, str] | None = None) -> l
     req("R4_CAM_NO_DUP_CLK_TOP", cam_kb.count("cam_clk/xrisp_clk_top.o") == 1, "camera/Kbuild must not duplicate cam_clk/xrisp_clk_top.o")
     req("R4_CAM_TOF_SPLIT", "$(XRISP)-$(CONFIG_XRING_TOF_IN_ISP) += cam_tof/vi5301/xrisp_tof.o" in cam_kb, "camera/Kbuild must keep vi5301 split out of xr_isp.ko by default to avoid DT collision")
     req("R4_CAM_TOP_NS_STR", 'MODULE_IMPORT_NS("DMA_BUF")' in files["xring-modules/drivers/camera/xrisp_top.c"], "xrisp_top.c must quote DMA_BUF namespace on 6.13+")
+    for bld_rel in ("scripts/build_k65b_b1_batch_618.py", "scripts/build_k65b_b3a_batch_618.py"):
+        bld_txt = files[bld_rel]
+        req(
+            "R4_CAM_EDR_TRACE_DISABLED",
+            '"CONFIG_XRING_ISP_EDR_TRACE=n"' in bld_txt and '"CONFIG_XRING_ISP_EDR_TRACE=y"' not in bld_txt,
+            f"{bld_rel} must set CONFIG_XRING_ISP_EDR_TRACE=n (18-entry OS4 xrisp_driver_modules; o2s ramlog-da is 3 MiB)",
+        )
 
     sens_ctrl = files["xring-modules/drivers/camera/cam_module/cam_sensor/xrisp_sensor_ctrl.c"]
     req("R4_CAM_GPIO_ROLLBACK", "gpio_request_one(" in sens_ctrl and "while (i--)" in sens_ctrl, "xrisp_sensor_ctrl.c must use gpio_request_one with rollback loop")
@@ -263,6 +272,8 @@ MUTATIONS = [
     ("shub_notify_oob", "xring-modules/drivers/sensorhub/connectivity/shub_conn_ipc_if.c", "to_shub_msg->module >= MODULE_NUM_MAX", "0", "R3_SHUB_NOTIFY_BOUNDS"),
     ("gpufreq_oob_prof", "xring-modules/drivers/gpufreq/xr_gpu_freq.c", "mult_frac(", "/* overflow */(", "R2_GPUFREQ_REJECT_OOB_PROF"),
     ("gpu_cdev_signed_cnt", "xring-modules/drivers/thermal/gpu_hotplug_cdev.c", "gpu_hp_cdev = NULL;", "/* dangling */", "R2_GPU_CDEV_SIGNED_COUNT"),
+    ("cam_edr_trace_b1", "scripts/build_k65b_b1_batch_618.py", '"CONFIG_XRING_ISP_EDR_TRACE=n"', '"CONFIG_XRING_ISP_EDR_TRACE=y"', "R4_CAM_EDR_TRACE_DISABLED"),
+    ("cam_edr_trace_b3a", "scripts/build_k65b_b3a_batch_618.py", '"CONFIG_XRING_ISP_EDR_TRACE=n"', '"CONFIG_XRING_ISP_EDR_TRACE=y"', "R4_CAM_EDR_TRACE_DISABLED"),
 ]
 
 

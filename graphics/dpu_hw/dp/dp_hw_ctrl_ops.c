@@ -824,6 +824,12 @@ void dp_hw_ctrl_enable_fec(struct dpu_hw_blk *hw, bool enable)
 	DP_BIT_WRITE(hw, CCTL_OFFSET, enable, ENABLE_FEC_SHIFT, ENABLE_FEC_LEN);
 }
 
+void dp_hw_ctrl_enable_enhance_framing(struct dpu_hw_blk *hw, bool enable)
+{
+	DP_BIT_WRITE(hw, CCTL_OFFSET, !!enable,
+			ENHANCE_FRAMING_EN_SHIFT, ENHANCE_FRAMING_EN_LEN);
+}
+
 void dp_hw_ctrl_enable_enhance_frame_with_fec(struct dpu_hw_blk *hw, bool enable)
 {
 	DP_BIT_WRITE(hw, CCTL_OFFSET, enable,

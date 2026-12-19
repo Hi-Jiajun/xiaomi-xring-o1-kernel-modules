@@ -19,7 +19,7 @@
 #include "dpu_intr_core.h"
 #include "dpu_idle_utils.h"
 #include "dsi_encoder.h"
-#include "dpu_idle_utils.h"
+#include "dsi_power.h"
 #include "dpu_exception.h"
 #include "dpu_hw_power_ops.h"
 #include "dpu_hw_dvfs.h"
@@ -28,13 +28,15 @@
 #include "dpu_crtc.h"
 #include "dpu_trace.h"
 
-#define BASIC_POLICY (IDLE_ISR_OFF | IDLE_MIPI_ULPS)
+#define BASIC_POLICY (IDLE_ISR_OFF)
 
 static u32 g_avail_idle_policy[] = {
-	/* 0x6 */
+	/* 0x04 */
 	BASIC_POLICY,
-	/* 0x386 */
-	BASIC_POLICY | IDLE_P1_POWER_OFF | IDLE_P2_POWER_OFF | IDLE_P0_POWER_OFF,
+	/* 0x0c */
+	BASIC_POLICY | IDLE_MIPI_ULPS,
+	/* 0xec */
+	BASIC_POLICY | IDLE_MIPI_ULPS | IDLE_P1_POWER_OFF | IDLE_P2_POWER_OFF | IDLE_P0_POWER_OFF,
 };
 
 bool dpu_cmd_idle_check_idle_policy(u32 idle_policy)
@@ -65,18 +67,20 @@ int dpu_cmd_idle_init(struct dpu_idle_ctx *idle_ctx)
 
 static bool need_cfg_work(u32 idle_policy)
 {
-	if ((idle_policy & IDLE_DSI_CLK_OFF) || (idle_policy & IDLE_P1_POWER_OFF) ||
-		(idle_policy & IDLE_P2_POWER_OFF) || (idle_policy & IDLE_P0_POWER_OFF))
+	if ((idle_policy & IDLE_DSI_POWER_OFF) || (idle_policy & IDLE_DSI_CLK_OFF) ||
+		(idle_policy & IDLE_P1_POWER_OFF) || (idle_policy & IDLE_P2_POWER_OFF) ||
+		(idle_policy & IDLE_P0_POWER_OFF))
 		return true;
 	return false;
 }
 
 /* HW Constraints:
- * Need to disable tmg firstly if wants to close dsi clk in idle.
+ * Need to disable tmg firstly if wants to close dsi power/clk in idle.
  */
 static bool need_disable_tmg_first(u32 idle_policy)
 {
-	return (idle_policy & IDLE_DSI_CLK_OFF) ||
+	return (idle_policy & IDLE_DSI_POWER_OFF) ||
+			(idle_policy & IDLE_DSI_CLK_OFF) ||
 			(idle_policy & IDLE_P0_POWER_OFF);
 }
 
@@ -170,8 +174,6 @@ int dpu_cmd_idle_prepare(struct dpu_idle_ctx *idle_ctx)
 
 void dpu_cmd_idle_enter(struct dpu_idle_ctx *idle_ctx)
 {
-	struct dsi_connector *dsi_connector;
-	struct dsi_encoder *dsi_encoder;
 	u32 power_mask;
 	ktime_t start_time;
 
@@ -189,10 +191,19 @@ void dpu_cmd_idle_enter(struct dpu_idle_ctx *idle_ctx)
 	}
 
 	if (idle_ctx->idle_policy & IDLE_P0_POWER_OFF) {
-		dsi_connector = to_dsi_connector(idle_ctx->conn);
-		dsi_encoder = to_dsi_encoder(dsi_connector->encoder);
 		dpu_intr_pipe_irq_disable(idle_ctx->intr_ctx, DPU_INTR_ONLINE0);
 		IDLE_DEBUG("IDLE_P0_POWER_OFF");
+	}
+
+	/*
+	 * Lock-order DAG: display_lock -> idle_lock -> power_mgr->lock.
+	 * Callers hold idle_ctx->idle_lock, so never take dsi_display_lock() here;
+	 * dsi_power_put() serializes teardown and initialized=false under power_mgr->lock.
+	 * Keep dsi_power_put() before dpu_idle_power_disable() matching stock 0xf0c98 -> 0xf0d1c.
+	 */
+	if (idle_ctx->idle_policy & IDLE_DSI_POWER_OFF) {
+		dsi_power_put(idle_ctx->conn);
+		IDLE_DEBUG("IDLE_DSI_POWER_OFF");
 	}
 
 	/* Constraint: P0 clk off need to be later than P1/P2 power off */
@@ -212,37 +223,64 @@ void dpu_cmd_idle_exit(struct dpu_idle_ctx *idle_ctx)
 	struct dsi_connector *dsi_connector;
 	struct dsi_encoder *dsi_encoder;
 	u32 power_mask = 0;
+	bool dsi_ready = true;
 	ktime_t start_time;
 
 	dsi_connector = to_dsi_connector(idle_ctx->conn);
 	dsi_encoder = to_dsi_encoder(dsi_connector->encoder);
 	power_mask = get_crtc_desired_power_mask(idle_ctx->dpu_kms, idle_ctx->crtc);
 
+	/* Keep dpu_idle_power_enable() before DSI power-on matching stock 0xf1118 -> 0xf1194. */
 	dpu_idle_power_enable(idle_ctx);
+	if (idle_ctx->idle_policy & IDLE_DSI_POWER_OFF) {
+		int ret;
+
+		/*
+		 * Lock-order DAG: callers hold idle_ctx->idle_lock; serialize DSI power-on
+		 * and ctrl/PHY rebuild solely under leaf lock power_mgr->lock (no display_lock).
+		 */
+		ret = dsi_power_get_and_reinit(idle_ctx->conn);
+		if (ret || !is_dsi_powered_on() ||
+				!dsi_display_initialized_get(dsi_encoder->display)) {
+			IDLE_ERROR("failed to power on or reinit dsi on idle exit, ret=%d powered=%d init=%d\n",
+					ret, is_dsi_powered_on(),
+					dsi_display_initialized_get(dsi_encoder->display));
+			dsi_ready = false;
+		}
+		IDLE_DEBUG("IDLE_DSI_POWER_ON");
+	}
 	if (idle_ctx->idle_policy & IDLE_P0_POWER_OFF) {
 		dsi_display_tmg_init(dsi_encoder->display);
 		dpu_intr_pipe_irq_restore(idle_ctx->intr_ctx, DPU_INTR_ONLINE0);
 		IDLE_DEBUG("IDLE_P0_POWER_ON");
 	}
 
-	if (idle_ctx->idle_policy & IDLE_DSI_CLK_OFF) {
+	if ((idle_ctx->idle_policy & IDLE_DSI_CLK_OFF) && dsi_ready) {
 		dsi_connector_clk_ctrl(idle_ctx->conn, true);
 		IDLE_DEBUG("IDLE_DSI_CLK_ON");
 	}
 
 	if (need_disable_tmg_first(idle_ctx->idle_policy)) {
-		dsi_connector = to_dsi_connector(idle_ctx->conn);
-		dsi_encoder = to_dsi_encoder(dsi_connector->encoder);
-		dsi_encoder_tmg_enable(dsi_encoder);
-		IDLE_DEBUG("enable tmg\n");
+		if (dsi_ready) {
+			dsi_connector = to_dsi_connector(idle_ctx->conn);
+			dsi_encoder = to_dsi_encoder(dsi_connector->encoder);
+			dsi_encoder_tmg_enable(dsi_encoder);
+			IDLE_DEBUG("enable tmg\n");
+		} else {
+			IDLE_ERROR("skip tmg enable because dsi is not ready\n");
+		}
 	}
 
 	if ((idle_ctx->idle_policy & IDLE_MIPI_ULPS) && (idle_ctx->ulps_status == true)) {
-		INIT_START_TIMING(start_time);
-		dsi_connector_ulps_exit(idle_ctx->conn);
-		idle_ctx->ulps_status = false;
-		END_TIMING_AND_PRINT_IF_EXCEEDS("ulps exit", 1, start_time);
-		IDLE_DEBUG("exit ulps\n");
+		if (dsi_ready) {
+			INIT_START_TIMING(start_time);
+			dsi_connector_ulps_exit(idle_ctx->conn);
+			idle_ctx->ulps_status = false;
+			END_TIMING_AND_PRINT_IF_EXCEEDS("ulps exit", 1, start_time);
+			IDLE_DEBUG("exit ulps\n");
+		} else {
+			IDLE_ERROR("skip ulps exit because dsi is not ready\n");
+		}
 	}
 
 	if (idle_ctx->idle_policy & IDLE_ISR_OFF)

@@ -1116,9 +1116,7 @@ static void dpu_power_finish_for_connector(
 				dsi_display = dsi_conn->display;
 				/* dsi should be reinitialize after next power up */
 				dsi_display_lock(dsi_display);
-				if (dsi_power_put(connector))
-					dsi_display_initialized_set(dsi_display, false);
-
+				dsi_power_put(connector);
 				dsi_display_unlock(dsi_display);
 			}
 

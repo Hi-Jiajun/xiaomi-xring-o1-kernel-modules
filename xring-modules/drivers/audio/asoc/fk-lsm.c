@@ -40,7 +40,7 @@
 
 #include "../common/fk-audio-log.h"
 #include "fk-lsm.h"
-#define DRV_NAME "fk-lsm"
+#define DRV_NAME "xr-lsm"
 static int kws_status;
 static struct fk_audio_lsm lsm_info = {0};
 
@@ -636,7 +636,7 @@ MODULE_DEVICE_TABLE(of, fk_lsm_dt_match);
 
 static struct platform_driver fk_lsm_driver = {
 	.driver = {
-		.name = "fk-lsm-dsp",
+		.name = "xr-lsm-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_lsm_dt_match,
 		.suppress_bind_attrs = true,

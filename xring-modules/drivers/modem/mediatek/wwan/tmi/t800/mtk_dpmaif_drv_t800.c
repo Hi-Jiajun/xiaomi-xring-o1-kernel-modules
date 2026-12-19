@@ -14,6 +14,9 @@
 #include "mtk_dpmaif_drv.h"
 #include "mtk_dpmaif_reg_t800.h"
 #include "mtk_reg.h"
+#if IS_ENABLED(CONFIG_MTK_WWAN_PWRCTL_SUPPORT)
+#include "mtk_pwrctl.h"
+#endif
 
 #ifdef CONFIG_TX00_UT_DPMAIF_DRV_T800
 #include "ut_dpmaif_drv_t800_fake.h"
@@ -1358,14 +1361,24 @@ static int mtk_dpmaif_drv_mask_ulq_intr(struct dpmaif_drv_info *drv_info, u32 q_
 		    ui_que_done_mask) != ui_que_done_mask))
 			break;
 
+		mtk_hw_write32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TISR0, ui_que_done_mask);
+		mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TISR0);
 		cnt++;
 		udelay(POLL_INTERVAL_US);
 	} while (cnt < POLL_MAX_TIMES);
 
 	if (cnt >= POLL_MAX_TIMES) {
-		MTK_ERR(DRV_TO_MDEV(drv_info), "Failed to mask ul%u interrupt done-0x%08x\n", q_num,
-			mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TIMR0));
+		MTK_ERR(DRV_TO_MDEV(drv_info),
+			"Failed to mask ul%u interrupt done,sts:0x%08x clr:0x%08x set:0x%08x\n",
+			q_num,
+			mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TIMR0),
+			mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TICR0),
+			mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TISR0));
+#if IS_ENABLED(CONFIG_MTK_WWAN_PWRCTL_SUPPORT)
+		mtk_pwrctl_trigger_MDEE();
+#else
 		MTK_BUG(DRV_TO_MDEV(drv_info));
+#endif
 		return -DATA_HW_REG_TIMEOUT;
 	}
 	drv_info->drv_irq_en_mask.ap_ul_l2intr_en_mask &= ~ui_que_done_mask;
@@ -1688,11 +1701,19 @@ static void mtk_dpmaif_drv_ul_mask_intr(struct dpmaif_drv_info *drv_info, u32 ma
 		mask) != mask) {
 		if (++cnt >= POLL_MAX_TIMES) {
 			MTK_ERR(DRV_TO_MDEV(drv_info),
-				"Failed to mask interrupt done-0x%08x\n",
-				mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TIMR0));
+				"Failed to mask interrupt done sts:0x%08x clr:0x%08x set:0x%08x\n",
+				mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TIMR0),
+				mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TICR0),
+				mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TISR0));
+#if IS_ENABLED(CONFIG_MTK_WWAN_PWRCTL_SUPPORT)
+			mtk_pwrctl_trigger_MDEE();
+#else
 			MTK_BUG(DRV_TO_MDEV(drv_info));
+#endif
 			return;
 		}
+		mtk_hw_write32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TISR0, mask);
+		mtk_hw_read32(DRV_TO_MDEV(drv_info), DPMAIF_PD_AP_UL_L2TISR0);
 		udelay(POLL_INTERVAL_US);
 	}
 }

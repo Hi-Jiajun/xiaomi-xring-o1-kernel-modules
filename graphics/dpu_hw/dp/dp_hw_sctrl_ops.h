@@ -35,6 +35,8 @@ void dp_hw_sctrl_set_g_combo_mode(enum dp_combo_mode combo_mode);
 void dp_hw_sctrl_set_g_orientation(enum dp_orientation orientation);
 
 int _dp_hw_sctrl_wait_phy_status(struct dpu_hw_blk *hw);
+void _dp_hw_sctrl_reset_module(struct dpu_hw_blk *hw);
+void _dp_hw_sctrl_set_ipi_src(struct dpu_hw_blk *hw);
 void _dp_hw_sctrl_combo_mode_ack(struct dpu_hw_blk *hw, bool ack);
 int dp_hw_sctrl_pll_request(struct dpu_hw_blk *hw, u8 req);
 int _dp_hw_sctrl_restart_combo_phy_pll(struct dpu_hw_blk *hw);

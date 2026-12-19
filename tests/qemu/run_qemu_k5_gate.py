@@ -14,7 +14,7 @@
        insmod: xring_vpu_memmap -> xring_vdec -> xring_venc ->
                xring_audio_hw_third -> xring_audio_asoc
        verify: /dev/xring_vpu_memmap, /dev/xring_audio_cal,
-               platform drivers (xring_vdec / xring_venc / xr-audio-ipc-drv / xr-audio-mbx-drv)
+               platform drivers (xring_vdec / xring_venc / xr-audio-ipc / xr-audio-mbx)
        rmmod : xring_audio_asoc -> xring_audio_hw_third ->
                xring_venc -> xring_vdec -> xring_vpu_memmap
   4. Real guest userspace ioctl() boundary checks against live /dev/xring_audio_cal
@@ -358,8 +358,8 @@ int main(void)
         if (cyc == 1) {
             int d_mm  = path_is_mode("/sys/class/misc/xring_vpu_memmap/dev", S_IFREG);
             int d_cal = path_is_mode("/sys/class/misc/xring_audio_cal/dev", S_IFREG);
-            int p_ipc = path_is_mode("/sys/bus/platform/drivers/xr-audio-ipc-drv", S_IFDIR);
-            int p_mbx = path_is_mode("/sys/bus/platform/drivers/xr-audio-mbx-drv", S_IFDIR);
+            int p_ipc = path_is_mode("/sys/bus/platform/drivers/xr-audio-ipc", S_IFDIR);
+            int p_mbx = path_is_mode("/sys/bus/platform/drivers/xr-audio-mbx", S_IFDIR);
             int p_vd  = path_is_mode("/sys/bus/platform/drivers/xring_vdec", S_IFDIR);
             int p_ve  = path_is_mode("/sys/bus/platform/drivers/vsi_vcx", S_IFDIR);
             nodes_ok = (d_mm && d_cal && p_ipc && p_mbx && p_vd && p_ve);

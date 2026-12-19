@@ -928,7 +928,7 @@ static void mtk_fsm_evt_finish(struct mtk_md_fsm *fsm,
 			       struct mtk_fsm_evt *event, int retval)
 {
 	if (event->mode & EVT_MODE_BLOCKING) {
-		event->status = retval;
+		WRITE_ONCE(event->status, retval);
 		wake_up(&fsm->evt_waitq);
 	}
 	mtk_fsm_evt_put(event);
@@ -1277,6 +1277,8 @@ int mtk_fsm_pause(struct mtk_md_dev *mdev)
 
 	if (!fsm)
 		return -EINVAL;
+	if (!fsm->fsm_handler)
+		return -EFAULT;
 
 	MTK_INFO(mdev, "Pause fsm by %ps!\n", __builtin_return_address(0));
 	if (!test_and_set_bit(EVT_TF_PAUSE, &fsm->t_flag)) {
@@ -1288,7 +1290,13 @@ int mtk_fsm_pause(struct mtk_md_dev *mdev)
 	}
 	MTK_WARN(mdev,
                          "start wait for fsm->paused status in mtk_fsm_pause \n");
-	wait_for_completion(&fsm->paused);
+	if (!wait_for_completion_timeout(&fsm->paused, EVT_HANDLER_TIMEOUT)) {
+		MTK_ERR(mdev, "Wait for fsm->paused timeout!\n");
+		clear_bit(EVT_TF_PAUSE, &fsm->t_flag);
+		if (fsm->fsm_handler)
+			wake_up_process(fsm->fsm_handler);
+		return -ETIMEDOUT;
+	}
 	return 0;
 }
 
@@ -1477,12 +1485,18 @@ int mtk_fsm_evt_submit(struct mtk_md_dev *mdev,
 
 	wake_up_process(fsm->fsm_handler);
 	if (mode & EVT_MODE_BLOCKING) {
-		ret = wait_event_timeout(fsm->evt_waitq,
-					 (event->status != 0), BLOCKING_EVT_TIMEOUT);
-		if (!ret && event->status != FSM_EVT_RET_DONE)
-			MTK_ERR(mdev, "Handling fsm blocking event timeout!\n");
+		int status;
 
-		ret = event->status;
+		ret = wait_event_timeout(fsm->evt_waitq,
+					 READ_ONCE(event->status) != FSM_EVT_RET_ONGOING,
+					 BLOCKING_EVT_TIMEOUT);
+		status = READ_ONCE(event->status);
+		if (!ret && status == FSM_EVT_RET_ONGOING) {
+			MTK_ERR(mdev, "Handling fsm blocking event timeout!\n");
+			ret = -ETIMEDOUT;
+		} else {
+			ret = status;
+		}
 	}
 	mtk_fsm_evt_put(event);
 

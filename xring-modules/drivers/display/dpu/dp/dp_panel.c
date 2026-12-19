@@ -13,6 +13,8 @@
  */
 
 #include <linux/list.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_mode.h>
 #include "dp_display.h"
@@ -340,6 +342,7 @@ static void dp_panel_update_dsc_caps(struct dp_panel *panel)
 	u8 throughput_0_idx;
 	u8 idx;
 
+	memset(dsc_caps, 0, sizeof(*dsc_caps));
 	dsc_caps->dsc_supported = !!(dsc_dpcd[DP_DSC_SUPPORT - DP_DSC_SUPPORT] &
 			DP_DSC_DECOMPRESSION_IS_SUPPORTED);
 
@@ -1038,13 +1041,42 @@ static int dp_panel_calculate_tu(struct tu_calculate_param *param,
 static int dp_panel_get_edid(struct dp_panel *panel, struct drm_connector *conn)
 {
 	struct drm_dp_aux *aux = &panel->aux->base;
+	const struct drm_edid *drm_edid;
+	const struct edid *raw;
+	struct edid *edid;
+	u8 *raw_bytes;
+	u8 sum = 0;
+	int i;
 
-	if (panel->edid != NULL)
-		kfree(panel->edid);
+	kfree(panel->edid);
+	panel->edid = NULL;
 
 	panel->edid = drm_get_edid(conn, &aux->ddc);
+	if (panel->edid)
+		return 0;
 
-	return (panel->edid == NULL) ? -EPROTO : 0;
+	drm_edid = drm_edid_read_base_block(&aux->ddc);
+	if (!drm_edid)
+		return -EPROTO;
+
+	raw = drm_edid_raw(drm_edid);
+	edid = raw ? kmemdup(raw, EDID_LENGTH, GFP_KERNEL) : NULL;
+	drm_edid_free(drm_edid);
+	if (!edid)
+		return -ENOMEM;
+
+	edid->extensions = 0;
+	raw_bytes = (u8 *)edid;
+	for (i = 0; i < EDID_LENGTH - 1; i++)
+		sum += raw_bytes[i];
+	edid->checksum = (u8)(-sum);
+
+	panel->edid = edid;
+	if (conn)
+		drm_connector_update_edid_property(conn, edid);
+	DP_INFO("get only basic edid block\n");
+
+	return 0;
 }
 
 static int dp_panel_get_caps(struct dp_panel *panel, struct drm_connector *conn)
@@ -1052,6 +1084,8 @@ static int dp_panel_get_caps(struct dp_panel *panel, struct drm_connector *conn)
 	struct dp_panel_caps *caps = &panel->sink_caps;
 	struct drm_dp_aux *aux = &panel->aux->base;
 	u8 feature_enum_dpcd = 0;
+	bool fec_ok = true;
+	ssize_t ret;
 
 	if (dp_panel_get_edid(panel, conn)) {
 		DP_ERROR("failed to get edid\n");
@@ -1070,21 +1104,29 @@ static int dp_panel_get_caps(struct dp_panel *panel, struct drm_connector *conn)
 		memset(panel->lttpr_common_dpcd, 0, DP_LTTPR_COMMON_CAP_SIZE);
 	}
 
-	if (drm_dp_dpcd_readb(aux, DP_FEC_CAPABILITY, &panel->fec_dpcd) < 1) {
-		DP_ERROR("failed to read sink fec capabilities\n");
-		return -EPROTO;
+	ret = drm_dp_dpcd_readb(aux, DP_FEC_CAPABILITY, &panel->fec_dpcd);
+	if (ret < 1) {
+		DP_WARN("failed to read sink fec capabilities: %zd\n", ret);
+		panel->fec_dpcd = 0;
+		fec_ok = false;
 	}
 
-	if (drm_dp_dpcd_read(aux, DP_DSC_SUPPORT, panel->dsc_dpcd,
-			SINK_DSC_CAP_SIZE) < SINK_DSC_CAP_SIZE) {
-		DP_ERROR("failed to read sink dsc capabilities\n");
-		return -EPROTO;
+	ret = drm_dp_dpcd_read(aux, DP_DSC_SUPPORT, panel->dsc_dpcd,
+			SINK_DSC_CAP_SIZE);
+	if (ret < SINK_DSC_CAP_SIZE) {
+		DP_WARN("failed to read sink dsc capabilities: %zd\n", ret);
+		memset(panel->dsc_dpcd, 0, SINK_DSC_CAP_SIZE);
+	} else if (!fec_ok) {
+		/* Keep DSC conservatively disabled when FEC capability read failed. */
+		DP_INFO("fec read failed, clearing sink dsc capabilities\n");
+		memset(panel->dsc_dpcd, 0, SINK_DSC_CAP_SIZE);
 	}
 
-	if (drm_dp_dpcd_readb(aux, DP_DPRX_FEATURE_ENUMERATION_LIST,
-			&feature_enum_dpcd) < 1) {
-		DP_ERROR("failed to read sink feature_enumeration_list\n");
-		return -EPROTO;
+	ret = drm_dp_dpcd_readb(aux, DP_DPRX_FEATURE_ENUMERATION_LIST,
+			&feature_enum_dpcd);
+	if (ret < 1) {
+		DP_WARN("failed to read sink feature_enumeration_list: %zd\n", ret);
+		feature_enum_dpcd = 0;
 	}
 
 	/* update sink caps */
@@ -1127,6 +1169,110 @@ static int dp_panel_get_caps(struct dp_panel *panel, struct drm_connector *conn)
 	dp_connector_update_hdr_caps_property(conn);
 
 	return 0;
+}
+
+int dp_panel_get_dpcd_caps(struct dp_panel *panel, u8 *feature_enum_out)
+{
+	struct dp_panel_caps *caps = &panel->sink_caps;
+	struct drm_dp_aux *aux = &panel->aux->base;
+	u8 feature_enum_dpcd = 0;
+	bool fec_ok = true;
+	ssize_t ret;
+
+	if (drm_dp_read_dpcd_caps(aux, panel->dpcd_caps)) {
+		DP_ERROR("failed to read dpcd caps\n");
+		return -EPROTO;
+	}
+
+	if (drm_dp_read_lttpr_common_caps(aux, panel->dpcd_caps,
+			panel->lttpr_common_dpcd)) {
+		DP_WARN("failed to read lttpr common caps\n");
+		memset(panel->lttpr_common_dpcd, 0, DP_LTTPR_COMMON_CAP_SIZE);
+	}
+
+	ret = drm_dp_dpcd_readb(aux, DP_FEC_CAPABILITY, &panel->fec_dpcd);
+	if (ret < 1) {
+		DP_WARN("failed to read sink fec capabilities: %zd\n", ret);
+		panel->fec_dpcd = 0;
+		fec_ok = false;
+	}
+
+	ret = drm_dp_dpcd_read(aux, DP_DSC_SUPPORT, panel->dsc_dpcd,
+			SINK_DSC_CAP_SIZE);
+	if (ret < SINK_DSC_CAP_SIZE) {
+		DP_WARN("failed to read sink dsc capabilities: %zd\n", ret);
+		memset(panel->dsc_dpcd, 0, SINK_DSC_CAP_SIZE);
+	} else if (!fec_ok) {
+		/* Keep DSC conservatively disabled when FEC capability read failed. */
+		DP_INFO("fec read failed, clearing sink dsc capabilities\n");
+		memset(panel->dsc_dpcd, 0, SINK_DSC_CAP_SIZE);
+	}
+
+	ret = drm_dp_dpcd_readb(aux, DP_DPRX_FEATURE_ENUMERATION_LIST,
+			&feature_enum_dpcd);
+	if (ret < 1) {
+		DP_WARN("failed to read sink feature_enumeration_list: %zd\n", ret);
+		feature_enum_dpcd = 0;
+	}
+
+	caps->dpcd_version = panel->dpcd_caps[DP_DPCD_REV];
+	dp_panel_update_dsc_caps(panel);
+	dp_panel_update_link_caps(panel);
+
+	caps->max_ext_sdp_cnt =
+			feature_enum_dpcd & DP_VSC_EXT_CEA_SDP_CHAINING_SUPPORTED ?
+			DP_MAX_EXT_SDP_COUNT : 1;
+	caps->hdr_caps.max_metadata_size = caps->max_ext_sdp_cnt * DP_SDP_PAYLOAD_SIZE;
+
+	if (feature_enum_out)
+		*feature_enum_out = feature_enum_dpcd;
+
+	DP_INFO("dpcd rev=0x%02x max_lanes=%u max_rate=%u ef=%d ssc=%d fec=%d dsc=%d feat=0x%02x\n",
+			caps->dpcd_version, caps->link_caps.max_lane_count,
+			caps->link_caps.max_link_rate,
+			caps->link_caps.enhance_frame_supported,
+			caps->link_caps.ssc_supported,
+			caps->link_caps.fec_supported,
+			caps->dsc_caps.dsc_supported,
+			feature_enum_dpcd);
+
+	return 0;
+}
+
+int dp_panel_refresh_edid(struct dp_panel *panel, struct drm_connector *conn,
+		u8 feature_enum_dpcd)
+{
+	struct dp_panel_caps *caps = &panel->sink_caps;
+	u32 max_metadata_size = caps->hdr_caps.max_metadata_size;
+	int ret;
+
+	memset(&caps->audio_blk, 0, sizeof(caps->audio_blk));
+	memset(&caps->hdr_caps, 0, sizeof(caps->hdr_caps));
+	caps->hdr_caps.max_metadata_size = max_metadata_size;
+
+	ret = dp_panel_get_edid(panel, conn);
+	if (ret == 0 && panel->edid) {
+		dp_panel_parse_edid_cta(panel);
+	} else if (conn) {
+		drm_connector_update_edid_property(conn, NULL);
+	}
+
+	if ((feature_enum_dpcd & DP_VSC_EXT_CEA_SDP_SUPPORTED) == 0) {
+		caps->hdr_caps.hdr10_plus_metadata_version = 0;
+		caps->hdr_caps.hdr10_plus_supported = false;
+		caps->hdr_caps.hdr_dolby_metadata_version = 0;
+		caps->hdr_caps.hdr_dolby_supported = false;
+	}
+
+	if (caps->hdr_caps.caps_valid)
+		dp_panel_dump_hdr_caps(panel, feature_enum_dpcd);
+	else
+		DP_INFO("sink doesn`t support hdr\n");
+
+	if (conn)
+		dp_connector_update_hdr_caps_property(conn);
+
+	return ret;
 }
 
 static void dp_panel_clear_hdr_state(struct dp_panel *panel)
@@ -1232,5 +1378,8 @@ int dp_panel_init(struct dp_display *display, struct dp_panel **panel)
 
 void dp_panel_deinit(struct dp_panel *panel)
 {
+	if (!panel)
+		return;
+	kfree(panel->edid);
 	kfree(panel);
 }

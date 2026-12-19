@@ -304,8 +304,11 @@ void vdec_power_mgr_deinit(vdec_power_mgr *power_mgr) {
 
 int vdec_subsys_hw_init(vdec_power_mgr *pm) {
 	int ret;
-	WARN_ON(!pm);
-	WARN_ON(!pm->dev);
+
+	if (!pm || !pm->dev) {
+		WARN_ON(!pm || !pm->dev);
+		return -EINVAL;
+	}
 
 	/* OS4.0.5.0 xring_vdec_subsys_hw_init order: tcu_power_on -> sid_set -> tbu_power_on */
 	ret = xring_smmu_tcu_ctrl(pm->dev, XRING_SMMU_TCU_POWER_ON);
@@ -338,11 +341,11 @@ err1:
 void vdec_subsys_hw_deinit(vdec_power_mgr *pm) {
 	int ret = 0;
 
-	if (!pm) {
-		vdec_pm_klog(LOGLVL_ERROR, "vdec_subsys_hw_deinit dev is NULL!\n");
+	if (!pm || !pm->dev) {
+		WARN_ON(!pm || !pm->dev);
+		vdec_pm_klog(LOGLVL_ERROR, "vdec_subsys_hw_deinit pm or dev is NULL!\n");
 		return;
 	}
-	WARN_ON(!pm->dev);
 
 	ret = xring_smmu_tbu_ctrl(pm->dev, pm->tbu_name, XRING_SMMU_TBU_POWER_OFF);
 	if (ret) {

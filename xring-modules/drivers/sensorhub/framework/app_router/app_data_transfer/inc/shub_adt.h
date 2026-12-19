@@ -46,9 +46,11 @@ struct msg_meta {
 	uint16_t msg_len;
 	bool need_rsp;
 	bool is_response;
-	uint8_t bit_flag;
 	uint32_t max_latency;
+	uint8_t bit_flag;
 	bool disconnect;
+	bool rsvd_attr0;
+	bool rsvd_attr1;
 };
 
 struct buffer_state {
@@ -76,9 +78,6 @@ int adt_add_monitor(struct adt_instance *this, const int channel_id);
 int adt_del_monitor(struct adt_instance *this, const int channel_id);
 
 int adt_send(struct adt_instance *this, struct msg_meta const *const meta);
-
-int adt_acquire(struct adt_instance **this,
-		struct adt_meta_s const *const adt_meta, void *arg);
 
 int adt_create(struct adt_instance **this,
 	       struct adt_meta_s const *const adt_meta, void *arg);

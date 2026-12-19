@@ -9,6 +9,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": [%s %d] " fmt, __func__, __LINE__
 
 #include <linux/kernel.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/version.h>
@@ -87,11 +89,20 @@ static int alloc_shared_mem(struct tee_context *ctx,
 			    u8 **pbuf,
 			    struct tee_shm **pshm)
 {
-	/* Avoid two shared memory blocks on the same page */
-	u32 roundup_size = roundup(size, PAGE_SIZE);
-	*pbuf = kzalloc(roundup_size, GFP_KERNEL);
+	/* Avoid two shared memory blocks on the same page and avoid SLUB folio get_page WARN */
+	u32 roundup_size;
+	unsigned int order;
+
+	if (!ctx || !pbuf || !pshm || size == 0 || size > (U32_MAX - PAGE_SIZE + 1)) {
+		pr_err("invalid shared mem parameter size=%u\n", size);
+		return -EINVAL;
+	}
+
+	roundup_size = roundup(size, PAGE_SIZE);
+	order = get_order(roundup_size);
+	*pbuf = (u8 *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
 	if (*pbuf == NULL) {
-		pr_err("kzalloc failed\n");
+		pr_err("__get_free_pages failed\n");
 		return -ENOMEM;
 	}
 
@@ -100,7 +111,9 @@ static int alloc_shared_mem(struct tee_context *ctx,
 				 roundup_size,
 				 TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
 	if (IS_ERR(*pshm)) {
-		kfree(*pbuf);
+		free_pages((unsigned long)*pbuf, order);
+		*pbuf = NULL;
+		*pshm = NULL;
 		pr_err("tee_shm_register failed\n");
 		return -EINVAL;
 	}
@@ -111,10 +124,12 @@ static int alloc_shared_mem(struct tee_context *ctx,
 	return 0;
 }
 
-static void free_shared_mem(u8 *buf, struct tee_shm *shm)
+static void free_shared_mem(u8 *buf, u32 size, struct tee_shm *shm)
 {
-	tee_shm_free(shm);
-	kfree(buf);
+	if (shm != NULL)
+		tee_shm_free(shm);
+	if (buf != NULL && size > 0 && size <= (U32_MAX - PAGE_SIZE + 1))
+		free_pages((unsigned long)buf, get_order(roundup(size, PAGE_SIZE)));
 }
 
 static void set_invoke_arg(struct tee_ioctl_invoke_arg *arg, enum xing_fbe_cmd_id cmd, u32 session)
@@ -223,7 +238,7 @@ retry:
 			      data_unit_size);
 
 	ret = tee_client_invoke_func(g_tee_ctx, &inv_arg, param);
-	free_shared_mem(key_buf, key_shm);
+	free_shared_mem(key_buf, wrapped_key_size, key_shm);
 
 	if ((ret != 0) || ((inv_arg.ret != 0))) {
 		pr_err("tee_client_invoke_func failed with code 0x%x origin 0x%x\n",
@@ -331,7 +346,7 @@ retry:
 
 	ret = alloc_shared_mem(g_tee_ctx, NULL, KEY_MAX_SIZE, &secret_buf, &secret_shm);
 	if (ret != 0) {
-		free_shared_mem(key_buf, key_shm);
+		free_shared_mem(key_buf, wrapped_key_size, key_shm);
 		close_session_and_context();
 		return ret;
 	}
@@ -349,8 +364,8 @@ retry:
 		}
 	}
 
-	free_shared_mem(secret_buf, secret_shm);
-	free_shared_mem(key_buf, key_shm);
+	free_shared_mem(secret_buf, KEY_MAX_SIZE, secret_shm);
+	free_shared_mem(key_buf, wrapped_key_size, key_shm);
 
 	if ((ret != 0) || ((inv_arg.ret != 0))) {
 		pr_err("tee_client_invoke_func failed with code 0x%x origin 0x%x\n",

@@ -22,7 +22,8 @@ enum adt_type {
 
 struct adt_packet {
 	uint8_t type : 4;
-	uint8_t magic : 4;
+	uint8_t is_wakeup : 1;
+	uint8_t magic : 3;
 	uint8_t bit_flag;
 	uint16_t data_len;
 	uint8_t data[0];

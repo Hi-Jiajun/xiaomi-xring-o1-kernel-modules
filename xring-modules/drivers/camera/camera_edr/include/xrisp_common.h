@@ -6,6 +6,9 @@
 #ifndef __XRING_EDR_COMMON_H__
 #define __XRING_EDR_COMMON_H__
 
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/wait.h>
 #include "xrisp_log.h"
 
 #define edr_err(fmt, ...) \
@@ -32,11 +35,13 @@ struct edr_event {
 	uint8_t    reset;
 	uint64_t   frame_id;
 	char       logpath[24];
+	struct list_head list;
 };
 
 struct edr_node {
-	struct edr_event *head;
-	spinlock_t lock;
+	struct list_head head;
+	struct mutex lock;
+	wait_queue_head_t wq;
 };
 
 //maintype
@@ -252,5 +257,7 @@ void edr_drv_submit_api(uint16_t type, uint16_t subtype, uint32_t loginfo, uint8
 
 //for subsystem
 int edr_drv_submit_api_sync(uint16_t type, uint16_t subtype, uint32_t loginfo, char *path);
+
+int edr_dump_log_complete(void);
 
 #endif

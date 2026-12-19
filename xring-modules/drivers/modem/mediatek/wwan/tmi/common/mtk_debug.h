@@ -7,6 +7,7 @@
 #define __MTK_DEBUG_H
 
 #include <linux/bitfield.h>
+#include <linux/bug.h>
 #include <linux/device.h>
 #include <linux/kobject.h>
 #include <linux/printk.h>
@@ -14,7 +15,7 @@
 #include "mtk_trace.h"
 #include "mtk_memlog.h"
 
-#define MTK_DBG_ASSERT
+/* MTK_DBG_ASSERT intentionally disabled for PANIC_ON_OOPS=y safety */
 
 enum mtk_debug_mask {
 	MTK_DBG_NONE = 0,
@@ -80,25 +81,36 @@ void __mtk_err_ratelimited(struct device *dev, const char *fmt, ...);
 	__mtk_regs_dump(mdev, dbg_mask, rg_id, msg, addr, len)
 
 #define MTK_BUG_ON() \
-do {\
-	char *str = NULL; \
-	*str = 1; \
+do { \
+	WARN_ON_ONCE(1); \
 } while (0)
 
 #ifdef MTK_DBG_ASSERT
 #define MTK_BUG(mdev) \
 do { \
-	struct mtk_md_dev *_mdev = mdev; \
-	dev_err((_mdev)->dev,\
-		"mtk assert, mdev data address: %llx, file: %s, function: %s, line %d\n",\
-		(u64)(_mdev), __FILE__, __func__, __LINE__); \
+	struct mtk_md_dev *_mdev = (mdev); \
+	if (_mdev && _mdev->dev) \
+		dev_err(_mdev->dev, \
+			"mtk assert, mdev data address: %llx, file: %s, function: %s, line %d\n", \
+			(u64)(_mdev), __FILE__, __func__, __LINE__); \
+	else \
+		pr_err("mtk assert, mdev data address: %llx, file: %s, function: %s, line %d\n", \
+		       (u64)(_mdev), __FILE__, __func__, __LINE__); \
 	MTK_BUG_ON(); \
 } while (0)
 #else
 #define MTK_BUG(mdev) \
-	dev_err((mdev)->dev,\
-		"mtk assert, mdev data address: %llx, file: %s, function: %s, line %d\n", \
-		(u64)(_mdev), __FILE__, __func__, __LINE__)
+do { \
+	struct mtk_md_dev *_mdev = (mdev); \
+	if (_mdev && _mdev->dev) \
+		dev_err(_mdev->dev, \
+			"mtk assert, mdev data address: %llx, file: %s, function: %s, line %d\n", \
+			(u64)(_mdev), __FILE__, __func__, __LINE__); \
+	else \
+		pr_err("mtk assert, mdev data address: %llx, file: %s, function: %s, line %d\n", \
+		       (u64)(_mdev), __FILE__, __func__, __LINE__); \
+	WARN_ON_ONCE(1); \
+} while (0)
 #endif
 
 #define MTK_DBG_RATELIMITED(mdev, dbg_mask, rg_id, fmt, args...) \

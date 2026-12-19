@@ -3221,7 +3221,12 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 {
-	return arm_smmu_domain_alloc(IOMMU_DOMAIN_UNMANAGED);
+	struct iommu_domain *domain;
+
+	domain = arm_smmu_domain_alloc(IOMMU_DOMAIN_UNMANAGED);
+	if (domain)
+		domain->pgsize_bitmap = -1UL;
+	return domain;
 }
 
 struct iommu_domain_ops arm_domain_ops = {

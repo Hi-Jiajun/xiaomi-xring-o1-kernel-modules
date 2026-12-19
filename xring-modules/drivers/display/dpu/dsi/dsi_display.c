@@ -56,7 +56,7 @@ int dsi_display_finish(struct dsi_display *display)
 {
 	struct dsi_panel *panel;
 
-	if (unlikely(!display)) {
+	if (unlikely(!display || !display->panel)) {
 		DSI_ERROR("invalid parameter\n");
 		return -EINVAL;
 	}
@@ -65,7 +65,8 @@ int dsi_display_finish(struct dsi_display *display)
 	panel->panel_info.old_mode = panel->panel_info.current_mode;
 	DSI_DEBUG("%s-display update old mode as %d\n",
 			dsi_display_type_name_get(display->display_type),
-			panel->panel_info.old_mode->timing.framerate);
+			panel->panel_info.old_mode ?
+			panel->panel_info.old_mode->timing.framerate : 0);
 	return 0;
 }
 
@@ -119,6 +120,7 @@ static int __dsi_display_enable(struct dsi_display *display, bool dsi_panel_need
 	struct dsi_ctrl_cfg ctrl_cfg = {0};
 	struct dsi_panel_info *panel_info;
 	struct dsi_ctrl *ctrl;
+	struct dsi_tmg *tmg;
 	int ret = 0;
 	int i;
 
@@ -126,17 +128,56 @@ static int __dsi_display_enable(struct dsi_display *display, bool dsi_panel_need
 		DSI_INFO("dsi display has already enabled by another thread, bypass\n");
 		return 0;
 	}
-	panel_info = &display->panel->panel_info;
-	dsi_display_ctrl_cfg_get(display, &ctrl_cfg);
-	/* Init phy ready */
-	display_for_each_active_port(i, display) {
-		ctrl = display->port[i].ctrl;
-		ret = dsi_ctrl_hw_init(ctrl, &ctrl_cfg);
-		if (ret)
-			DSI_ERROR("dsi ctrl-%d hw init failled\n", i);
-		else
-			DSI_INFO("dsi ctrl-%d hw init success\n", i);
+	if (!display->panel) {
+		DSI_ERROR("invalid display panel\n");
+		return -EINVAL;
 	}
+	panel_info = &display->panel->panel_info;
+	ret = dsi_display_ctrl_cfg_get(display, &ctrl_cfg);
+	if (ret) {
+		DSI_ERROR("failed to get dsi ctrl cfg, ret=%d\n", ret);
+		return ret;
+	}
+	/*
+	 * HW constraint: disable stale UEFI TMG before gating DSI SCTRL clocks
+	 * and asserting DSI resets via dsi_display_ctrl_deinit().
+	 */
+	if (dpu_cont_display_consume_hw_reset(DPU_CONT_DISPLAY_RESET_TMG_HW)) {
+		int tmg_ret;
+
+		display_for_each_active_port(i, display) {
+			tmg = display->port[i].tmg;
+			DSI_INFO("disable stale UEFI tmg-%d before cold init\n", i);
+			tmg_ret = dsi_tmg_disable(tmg);
+			if (tmg_ret)
+				DSI_WARN("failed to disable stale %d-th tmg, ret=%d\n", i, tmg_ret);
+		}
+	}
+	if (dpu_cont_display_consume_hw_reset(DPU_CONT_DISPLAY_RESET_DSI_HW)) {
+		int deinit_ret;
+
+		DSI_INFO("deinit stale UEFI DSI ctrl/phy before cold hw init\n");
+		deinit_ret = dsi_display_ctrl_deinit(display);
+		if (deinit_ret)
+			DSI_WARN("stale UEFI DSI ctrl deinit returned %d\n", deinit_ret);
+	}
+	/* Init phy ready */
+	ret = 0;
+	display_for_each_active_port(i, display) {
+		int port_ret;
+
+		ctrl = display->port[i].ctrl;
+		port_ret = dsi_ctrl_hw_init(ctrl, &ctrl_cfg);
+		if (port_ret) {
+			DSI_ERROR("dsi ctrl-%d hw init failed, ret=%d\n", i, port_ret);
+			if (!ret)
+				ret = port_ret;
+		} else {
+			DSI_INFO("dsi ctrl-%d hw init success\n", i);
+		}
+	}
+	if (ret)
+		goto error;
 
 	if (dsi_panel_need_power_on && panel_info->reset_ctrl.reset_after_lp11) {
 		ret = dsi_panel_reset(panel_info);
@@ -145,14 +186,22 @@ static int __dsi_display_enable(struct dsi_display *display, bool dsi_panel_need
 	}
 
 	/* Auto calculation */
+	ret = 0;
 	display_for_each_active_port(i, display) {
+		int port_ret;
+
 		ctrl = display->port[i].ctrl;
-		ret = dsi_ctrl_hw_wait_ready(ctrl, &ctrl_cfg);
-		if (ret)
-			DSI_ERROR("dsi ctrl-%d hw init failled\n", i);
-		else
+		port_ret = dsi_ctrl_hw_wait_ready(ctrl, &ctrl_cfg);
+		if (port_ret) {
+			DSI_ERROR("dsi ctrl-%d hw wait ready failed, ret=%d\n", i, port_ret);
+			if (!ret)
+				ret = port_ret;
+		} else {
 			DSI_INFO("dsi ctrl-%d hw init success\n", i);
+		}
 	}
+	if (ret)
+		goto error;
 
 	if (dsi_panel_need_power_on) {
 		ret = dsi_panel_enable(display->panel);
@@ -160,10 +209,16 @@ static int __dsi_display_enable(struct dsi_display *display, bool dsi_panel_need
 			DSI_ERROR("failed to disable cmd panel\n");
 			goto error;
 		}
-		dsi_display_esd_ctrl_locked(display, true);
 	}
 
-	dsi_display_tmg_init(display);
+	ret = dsi_display_tmg_init(display);
+	if (ret) {
+		DSI_ERROR("failed to init dsi tmg, ret=%d\n", ret);
+		goto error;
+	}
+
+	if (dsi_panel_need_power_on)
+		dsi_display_esd_ctrl_locked(display, true);
 
 	atomic_set(&display->mipi_dyn_freq.dyn_freq_state, DSI_MIPI_DYN_FREQ_POWERON);
 	dsi_display_initialized_set(display, true);
@@ -189,26 +244,37 @@ int dsi_display_cmd_transfer(struct dsi_display *display,
 	return ret;
 }
 
-static void dsi_display_cmd_power_prepare_locked(struct dsi_display *display)
+static int dsi_display_cmd_power_prepare_locked(struct dsi_display *display)
 {
-	struct dsi_connector *dsi_conn;
+	int ret = 0;
 
-	dsi_conn = to_dsi_connector(display->connector);
 	/* dsi power up */
 	dsi_power_get(display->connector);
+	if (!is_dsi_powered_on()) {
+		DSI_ERROR("dsi is not powered on after dsi_power_get\n");
+		return -EIO;
+	}
 	dpu_power_get_helper(BIT(DPU_PARTITION_0));
 	DSI_DEBUG("display init state: %d, panel init state: %d\n",
 			dsi_display_initialized_get(display), dsi_panel_initialized(display->panel));
-	if (!dsi_display_initialized_get(display) && dsi_panel_initialized(display->panel))
-		__dsi_display_enable(display, false);
+	if (!dsi_display_initialized_get(display) && dsi_panel_initialized(display->panel)) {
+		ret = __dsi_display_enable(display, false);
+		if (ret) {
+			DSI_ERROR("failed to enable dsi display for cmd, ret=%d\n", ret);
+			dpu_power_put_helper(BIT(DPU_PARTITION_0));
+			dsi_power_put(display->connector);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 static void dsi_display_cmd_power_unprepare_locked(struct dsi_display *display)
 {
-	/* unvote power on for dsi*/
+	/* unvote power on for dsi */
 	dpu_power_put_helper(BIT(DPU_PARTITION_0));
-	if (dsi_power_put(display->connector))
-		dsi_display_initialized_set(display, false);
+	dsi_power_put(display->connector);
 }
 
 int dsi_display_cmd_transfer_locked(struct dsi_display *display,
@@ -229,7 +295,11 @@ int dsi_display_cmd_transfer_locked(struct dsi_display *display,
 		return 0;
 	}
 
-	dsi_display_cmd_power_prepare_locked(display);
+	ret = dsi_display_cmd_power_prepare_locked(display);
+	if (ret) {
+		DSI_ERROR("failed to prepare cmd power, ret=%d\n", ret);
+		return ret;
+	}
 
 	ret = dsi_host_cmd_transfer(&display->host, cmd_desc, USE_CPU, transfer_flag);
 	if (ret)
@@ -291,7 +361,11 @@ int dsi_display_cmd_set_send_locked(struct dsi_display *display,
 		return -ENOTSUPP;
 	}
 
-	dsi_display_cmd_power_prepare_locked(display);
+	ret = dsi_display_cmd_power_prepare_locked(display);
+	if (ret) {
+		DSI_ERROR("failed to prepare cmd power for cmd set, ret=%d\n", ret);
+		return ret;
+	}
 
 	ret = dsi_panel_cmd_set_send(display->panel, type, cmd_set, transfer_type);
 	if (ret)
@@ -328,13 +402,34 @@ static irqreturn_t dsi_display_te_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static void dsi_display_te_pinctrl_select(
+		struct dsi_panel_pinctrl_info *pinctrl_info,
+		struct pinctrl_state *state, const char *state_name)
+{
+	if (!pinctrl_info || IS_ERR_OR_NULL(pinctrl_info->pinctrl_ptr) ||
+			IS_ERR_OR_NULL(state)) {
+		DSI_WARN("skip invalid te pinctrl state %s\n",
+				state_name ? state_name : "unknown");
+		return;
+	}
+
+	if (pinctrl_select_state(pinctrl_info->pinctrl_ptr, state))
+		DSI_ERROR("failed to set te gpio pinctrl to %s state\n",
+				state_name ? state_name : "unknown");
+}
+
 static int dsi_display_te_irq_register(struct dsi_display *display)
 {
-	struct dsi_panel *panel = display->panel;
+	struct dsi_panel *panel;
 	struct dsi_panel_esd_info *esd_info;
 	int te_irq, ret;
 
+	if (!display || !display->panel) {
+		DSI_ERROR("invalid display or panel parameter\n");
+		return -EINVAL;
+	}
 
+	panel = display->panel;
 	esd_info = &panel->panel_info.esd_info;
 	if (!gpio_is_valid(esd_info->te_gpio)) {
 		DSI_ERROR("invalid te_gpio %d\n", esd_info->te_gpio);
@@ -343,10 +438,15 @@ static int dsi_display_te_irq_register(struct dsi_display *display)
 
 	init_completion(&display->te_completion);
 	te_irq = gpio_to_irq(esd_info->te_gpio);
+	if (te_irq < 0) {
+		DSI_ERROR("failed to map te_gpio %d to irq, ret %d\n",
+				esd_info->te_gpio, te_irq);
+		return te_irq;
+	}
 
 	irq_set_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
 
-	ret = devm_request_irq(&display->pdev->dev, te_irq,
+	ret = request_irq(te_irq,
 			dsi_display_te_irq_handler,
 			IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 			"TE_GPIO", display);
@@ -366,28 +466,58 @@ static void dsi_display_te_irq_unregister(struct dsi_display *display)
 	struct dsi_panel_esd_info *esd_info;
 	int te_irq;
 
+	if (!display || !display->panel) {
+		DSI_ERROR("invalid display or panel parameter\n");
+		return;
+	}
+
 	esd_info = &display->panel->panel_info.esd_info;
+	if (!gpio_is_valid(esd_info->te_gpio)) {
+		DSI_ERROR("invalid te_gpio %d\n", esd_info->te_gpio);
+		return;
+	}
+
 	te_irq = gpio_to_irq(esd_info->te_gpio);
+	if (te_irq < 0) {
+		DSI_ERROR("failed to map te_gpio %d to irq, ret %d\n",
+				esd_info->te_gpio, te_irq);
+		return;
+	}
+
 	free_irq(te_irq, display);
+	irq_clear_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
 }
 
 static void dsi_display_te_irq_ctrl(struct dsi_display *display, bool enable)
 {
 	struct dsi_panel_esd_info *esd_info;
+	int te_irq;
 
-	if (!display) {
+	if (!display || !display->panel) {
 		DSI_ERROR("invalid parameter\n");
 		return;
 	}
 
 	esd_info = &display->panel->panel_info.esd_info;
+	if (!gpio_is_valid(esd_info->te_gpio)) {
+		DSI_ERROR("invalid te_gpio %d\n", esd_info->te_gpio);
+		return;
+	}
+
+	te_irq = gpio_to_irq(esd_info->te_gpio);
+	if (te_irq < 0) {
+		DSI_ERROR("failed to map te_gpio %d to irq, ret %d\n",
+				esd_info->te_gpio, te_irq);
+		return;
+	}
+
 	if (!display->esd_te_irq_enabled && enable) {
-		enable_irq(gpio_to_irq(esd_info->te_gpio));
+		enable_irq(te_irq);
 		display->esd_te_irq_enabled = true;
 	}
 
 	if (display->esd_te_irq_enabled && !enable) {
-		disable_irq(gpio_to_irq(esd_info->te_gpio));
+		disable_irq(te_irq);
 		display->esd_te_irq_enabled = false;
 	}
 
@@ -401,7 +531,7 @@ int dsi_display_te_check_timeout(struct dsi_display *display, u32 timeout_ms)
 	struct dsi_panel_pinctrl_info *pinctrl_info;
 	int ret = 0;
 
-	if (!display) {
+	if (!display || !display->panel) {
 		DSI_ERROR("invalid parameter\n");
 		return -EINVAL;
 	}
@@ -411,14 +541,15 @@ int dsi_display_te_check_timeout(struct dsi_display *display, u32 timeout_ms)
 
 	/* set pin function as gpio */
 	pinctrl_info = &display->panel->panel_info.pinctrl_info;
-	if (pinctrl_select_state(pinctrl_info->pinctrl_ptr,
-			pinctrl_info->te_gpio_state))
-		DSI_ERROR("failed to set te gpio pinctrl to work state\n");
+	dsi_display_te_pinctrl_select(pinctrl_info,
+			pinctrl_info->te_gpio_state, "gpio");
 
 	/* prepare */
 	ret = dsi_display_te_irq_register(display);
 	if (unlikely(ret)) {
 		DSI_ERROR("regist TE to irq failed, %d\n", ret);
+		dsi_display_te_pinctrl_select(pinctrl_info,
+				pinctrl_info->te_work_state, "work");
 		return ret;
 	}
 	dsi_display_te_irq_ctrl(display, true);
@@ -437,9 +568,8 @@ int dsi_display_te_check_timeout(struct dsi_display *display, u32 timeout_ms)
 	dsi_display_te_irq_ctrl(display, false);
 	dsi_display_te_irq_unregister(display);
 
-	if (pinctrl_select_state(pinctrl_info->pinctrl_ptr,
-			pinctrl_info->te_work_state))
-		DSI_ERROR("failed to set te gpio pinctrl to work state\n");
+	dsi_display_te_pinctrl_select(pinctrl_info,
+			pinctrl_info->te_work_state, "work");
 	DPU_DEBUG("-\n");
 	return ret;
 }
@@ -536,9 +666,14 @@ int dsi_display_status_check(struct dsi_display *display)
 	DSI_DEBUG("%s display esd check begin\n",
 			dsi_display_type_name_get(display->display_type));
 
-	dsi_display_cmd_power_prepare_locked(display);
-	ret = dsi_display_status_reg_check(display);
-	dsi_display_cmd_power_unprepare_locked(display);
+	ret = dsi_display_cmd_power_prepare_locked(display);
+	if (!ret) {
+		ret = dsi_display_status_reg_check(display);
+		dsi_display_cmd_power_unprepare_locked(display);
+	} else {
+		DSI_ERROR("%s display cmd power prepare failed, ret=%d\n",
+				dsi_display_type_name_get(display->display_type), ret);
+	}
 	if (!ret) {
 		DSI_DEBUG("%s display status reg check success\n",
 				dsi_display_type_name_get(display->display_type));
@@ -662,18 +797,19 @@ struct dsi_display *dsi_display_get(u8 index)
 	return disp_slots[index];
 }
 
-int dsi_display_post_init(void __iomem *dpu_iomem_ptr)
+int dsi_display_post_init(const struct dpu_iomem *dpu_mem)
 {
 	struct dsi_display *display;
 	struct dsi_ctrl *ctrl;
 	struct dsi_tmg *tmg;
-	int i, j;
+	int i, j, ret;
 
-	if (!dpu_iomem_ptr) {
-		DSI_ERROR("invalid parameter\n");
+	if (!dpu_mem || !dpu_mem->base || !dpu_mem->len) {
+		DSI_ERROR("invalid dpu_mem parameter\n");
 		return -EINVAL;
 	}
 
+	/* Pass 1: fail-closed aperture validation before wiring any iomem_base */
 	for (i = 0; i < DSI_DISPLAY_MAX; i++) {
 		display = dsi_display_get(i);
 		if (IS_ERR_OR_NULL(display))
@@ -682,9 +818,57 @@ int dsi_display_post_init(void __iomem *dpu_iomem_ptr)
 		display_for_each_port(j, display) {
 			tmg = display->port[j].tmg;
 			ctrl = display->port[j].ctrl;
-			tmg->tmg_hw.hw_blk.iomem_base = dpu_iomem_ptr;
-			ctrl->ctrl_hw.dctrl_blk.iomem_base = dpu_iomem_ptr;
-			ctrl->ctrl_hw.dsctrl_blk.iomem_base = dpu_iomem_ptr;
+			if (IS_ERR_OR_NULL(tmg) || IS_ERR_OR_NULL(ctrl)) {
+				DSI_ERROR("display-%d port-%d missing tmg/ctrl\n", i, j);
+				return -EINVAL;
+			}
+
+			ret = dsi_validate_dpu_blk_range(tmg->tmg_hw.hw_blk.blk_offset,
+					tmg->tmg_hw.hw_blk.blk_len, dpu_mem->len);
+			if (ret) {
+				DSI_ERROR("display-%d port-%d tmg out of dpu aperture: off=0x%x len=0x%x dpu_len=0x%x\n",
+						i, j, tmg->tmg_hw.hw_blk.blk_offset,
+						tmg->tmg_hw.hw_blk.blk_len, dpu_mem->len);
+				return ret;
+			}
+
+			ret = dsi_validate_dpu_blk_range(ctrl->ctrl_hw.dctrl_blk.blk_offset,
+					ctrl->ctrl_hw.dctrl_blk.blk_len, dpu_mem->len);
+			if (ret) {
+				DSI_ERROR("display-%d port-%d dctrl out of dpu aperture: off=0x%x len=0x%x dpu_len=0x%x\n",
+						i, j, ctrl->ctrl_hw.dctrl_blk.blk_offset,
+						ctrl->ctrl_hw.dctrl_blk.blk_len, dpu_mem->len);
+				return ret;
+			}
+
+			ret = dsi_validate_dpu_blk_range(ctrl->ctrl_hw.dsctrl_blk.blk_offset,
+					ctrl->ctrl_hw.dsctrl_blk.blk_len, dpu_mem->len);
+			if (ret) {
+				DSI_ERROR("display-%d port-%d dsctrl out of dpu aperture: off=0x%x len=0x%x dpu_len=0x%x\n",
+						i, j, ctrl->ctrl_hw.dsctrl_blk.blk_offset,
+						ctrl->ctrl_hw.dsctrl_blk.blk_len, dpu_mem->len);
+				return ret;
+			}
+		}
+	}
+
+	/* Pass 2: atomically bind DPU iomem_base and physical base_addr */
+	for (i = 0; i < DSI_DISPLAY_MAX; i++) {
+		display = dsi_display_get(i);
+		if (IS_ERR_OR_NULL(display))
+			continue;
+
+		display_for_each_port(j, display) {
+			tmg = display->port[j].tmg;
+			ctrl = display->port[j].ctrl;
+			tmg->tmg_hw.hw_blk.iomem_base = dpu_mem->base;
+			ctrl->ctrl_hw.dctrl_blk.iomem_base = dpu_mem->base;
+			ctrl->ctrl_hw.dsctrl_blk.iomem_base = dpu_mem->base;
+			if (dpu_mem->addr) {
+				tmg->tmg_hw.hw_blk.base_addr = dpu_mem->addr;
+				ctrl->ctrl_hw.dctrl_blk.base_addr = dpu_mem->addr;
+				ctrl->ctrl_hw.dsctrl_blk.base_addr = dpu_mem->addr;
+			}
 		}
 
 		DSI_DEBUG("post init display-%d success\n", i);
@@ -827,7 +1011,9 @@ int dsi_display_tmg_cfg_update(struct dsi_display *display, u8 transfer_type)
 	struct dsi_tmg_cfg *tmg_cfg;
 	int ret = 0;
 
-	if (!display) {
+	if (!display || !display->panel ||
+			!display->panel->panel_info.current_mode ||
+			!display->panel->panel_info.current_mode->cur_timing) {
 		DSI_ERROR("invalid parameter\n");
 		return -EINVAL;
 	}
@@ -867,17 +1053,18 @@ exit:
 	return ret;
 }
 
-static void dsi_display_get_obuf_depth_info(struct dsi_display *display,
+static int dsi_display_get_obuf_depth_info(struct dsi_display *display,
 		enum dsi_port_type port_id, struct obuf_depth_info *depth_info)
 {
 	struct dsi_panel_info *panel_info;
 	struct dsi_panel_timing *timing;
 	struct dsc_parms *dsc_cfg;
 
-	if (!display || !depth_info) {
+	if (!display || !display->panel ||
+			!display->panel->panel_info.current_mode || !depth_info) {
 		DSI_INFO("invalid parameters, display:%p, depth_info:%p\n",
 				display, depth_info);
-		return;
+		return -EINVAL;
 	}
 
 	panel_info = &display->panel->panel_info;
@@ -889,16 +1076,21 @@ static void dsi_display_get_obuf_depth_info(struct dsi_display *display,
 	depth_info->fps = timing->base_rate;
 	depth_info->bpp = dsc_cfg->dsc_en ? dsc_cfg->bits_per_pixel : panel_info->host_info.bpp;
 	depth_info->obufen = dpu_obuf_get_obufen((int)port_id);
+	return 0;
 }
 
 void dsi_display_line_buf_level_cfg(struct dsi_display *display, int port_id)
 {
-	struct obuf_depth_info depth_info;
+	struct obuf_depth_info depth_info = {0};
 	struct dpu_flow_ctrl *flow_ctrl;
+
+	if (!display)
+		return;
 
 	flow_ctrl = dpu_flow_ctrl_get(to_dsi_connector(display->connector)->drm_dev);
 
-	dsi_display_get_obuf_depth_info(display, port_id, &depth_info);
+	if (dsi_display_get_obuf_depth_info(display, port_id, &depth_info))
+		return;
 	/* configure obuf level threshold */
 	dpu_flow_line_buf_level_cfg(flow_ctrl,
 			&display->port[port_id].tmg->tmg_hw.hw_blk,
@@ -1057,6 +1249,10 @@ void dsi_display_cmd_flush(struct dsi_display *display)
 			!is_dpu_lp_enabled(DPU_LP_HW_ULPS))
 		return;
 
+	if (!display->panel || !display->panel->panel_info.current_mode ||
+			!display->panel->panel_info.current_mode->cur_timing)
+		return;
+
 	panel_timing = display->panel->panel_info.current_mode->cur_timing;
 	if (panel_timing->framerate <= display->display_info.hw_ulps_max_refresh_rate) {
 		dpu_force_refresh_event_notify(crtc->dev);
@@ -1190,6 +1386,10 @@ int dsi_display_ctrl_cfg_get(struct dsi_display *display,
 	}
 
 	panel_info = &display->panel->panel_info;
+	if (!panel_info->max_fps_mode || !panel_info->max_fps_mode->cur_timing) {
+		DSI_ERROR("invalid max_fps_mode or cur_timing\n");
+		return -EINVAL;
+	}
 	/* Initialize DSI with the highest speed timing. */
 	max_fps_timing = panel_info->max_fps_mode->cur_timing;
 	phy = display->port[master_port_index].phy;
@@ -1433,6 +1633,11 @@ int dsi_display_damage_area_update(struct dsi_display *display)
 	u8 tx_x[5] = {0};
 	u8 tx_y[5] = {0};
 	int ret = 0;
+
+	if (!display || !display->panel || !display->panel->panel_info.current_mode) {
+		DSI_ERROR("invalid parameter\n");
+		return -EINVAL;
+	}
 
 	par.xs = display->tmg_cfg.partial.xs;
 	par.ys = display->tmg_cfg.partial.ys;
@@ -1809,12 +2014,38 @@ power_off:
 int dsi_display_tmg_init(struct dsi_display *display)
 {
 	struct dsi_tmg *tmg;
+	bool reset_stale_tmg;
 	int ret;
 	int i;
 
-	dsi_display_tmg_cfg_update(display, USE_CPU);
+	if (!display) {
+		DSI_ERROR("invalid parameter\n");
+		return -EINVAL;
+	}
 
+	reset_stale_tmg = dpu_cont_display_consume_hw_reset(
+			DPU_CONT_DISPLAY_RESET_TMG_HW);
+
+	if (reset_stale_tmg) {
+		display_for_each_active_port(i, display) {
+			tmg = display->port[i].tmg;
+			DSI_INFO("disable stale UEFI tmg-%d before cold init\n", i);
+			ret = dsi_tmg_disable(tmg);
+			if (ret)
+				DSI_WARN("failed to disable stale %d-th tmg, ret=%d\n", i, ret);
+		}
+	}
+
+	ret = dsi_display_tmg_cfg_update(display, USE_CPU);
+	if (ret) {
+		DSI_ERROR("failed to update tmg cfg, ret=%d\n", ret);
+		return ret;
+	}
+
+	ret = 0;
 	display_for_each_active_port(i, display) {
+		int port_ret;
+
 		tmg = display->port[i].tmg;
 		/* config obufen */
 		dsi_hw_tmg_obufen_config(&tmg->tmg_hw.hw_blk, dpu_obuf_get_obufen(i));
@@ -1822,12 +2053,15 @@ int dsi_display_tmg_init(struct dsi_display *display)
 		/* config obuffer level threshold */
 		dsi_display_line_buf_level_cfg(display, i);
 
-		ret = dsi_tmg_hw_init(tmg, &display->tmg_cfg);
-		if (ret)
-			DSI_ERROR("failed to init %d-th tmg\n", i);
+		port_ret = dsi_tmg_hw_init(tmg, &display->tmg_cfg);
+		if (port_ret) {
+			DSI_ERROR("failed to init %d-th tmg, ret=%d\n", i, port_ret);
+			if (!ret)
+				ret = port_ret;
+		}
 	}
 
-	return 0;
+	return ret;
 }
 
 int dsi_display_enable(struct dsi_display *display)
@@ -1864,13 +2098,23 @@ static int dsi_display_ctrl_enable(struct dsi_display *display)
 		return -EINVAL;
 	}
 
-	dsi_display_ctrl_cfg_get(display, &ctrl_cfg);
+	ret = dsi_display_ctrl_cfg_get(display, &ctrl_cfg);
+	if (ret) {
+		DSI_ERROR("failed to get dsi ctrl cfg, ret=%d\n", ret);
+		return ret;
+	}
 	display_for_each_active_port(i, display) {
 		ctrl = display->port[i].ctrl;
 
 		ret = dsi_ctrl_hw_init(ctrl, &ctrl_cfg);
 		if (ret) {
 			DSI_ERROR("dsi ctrl-%d hw init failled\n", i);
+			return ret;
+		}
+
+		ret = dsi_ctrl_hw_wait_ready(ctrl, &ctrl_cfg);
+		if (ret) {
+			DSI_ERROR("dsi ctrl-%d hw wait ready failed\n", i);
 			return ret;
 		}
 
@@ -1881,6 +2125,7 @@ static int dsi_display_ctrl_enable(struct dsi_display *display)
 		}
 	}
 
+	dsi_display_initialized_set(display, true);
 	return 0;
 }
 
@@ -1902,6 +2147,84 @@ int dsi_display_tmg_deinit(struct dsi_display *display)
 		}
 	}
 	return 0;
+}
+
+int dsi_display_ctrl_deinit(struct dsi_display *display)
+{
+	struct dsi_ctrl *ctrl;
+	int port_ret;
+	int ret = 0;
+	int i;
+
+	if (!display) {
+		DSI_ERROR("invalid parameter\n");
+		return -EINVAL;
+	}
+
+	display_for_each_active_port(i, display) {
+		ctrl = display->port[i].ctrl;
+		port_ret = dsi_ctrl_hw_deinit(ctrl);
+		if (port_ret) {
+			DSI_ERROR("dsi ctrl-%d hw deinit failed\n", i);
+			if (!ret)
+				ret = port_ret;
+		} else {
+			DSI_DEBUG("dsi ctrl-%d hw deinit success\n", i);
+		}
+	}
+
+	return ret;
+}
+
+int dsi_display_ctrl_reinit(struct dsi_display *display)
+{
+	struct dsi_ctrl_cfg ctrl_cfg = {0};
+	struct dsi_ctrl *ctrl;
+	int port_ret;
+	int ret = 0;
+	int i;
+
+	if (!display || !display->panel) {
+		DSI_ERROR("invalid parameter\n");
+		return -EINVAL;
+	}
+
+	if (dsi_display_initialized_get(display))
+		return 0;
+
+	ret = dsi_display_ctrl_cfg_get(display, &ctrl_cfg);
+	if (ret) {
+		DSI_ERROR("failed to get dsi ctrl cfg, ret=%d\n", ret);
+		return ret;
+	}
+
+	display_for_each_active_port(i, display) {
+		ctrl = display->port[i].ctrl;
+		port_ret = dsi_ctrl_hw_init(ctrl, &ctrl_cfg);
+		if (port_ret) {
+			DSI_ERROR("dsi ctrl-%d hw reinit failed, ret=%d\n", i, port_ret);
+			if (!ret)
+				ret = port_ret;
+		}
+	}
+
+	if (ret)
+		return ret;
+
+	display_for_each_active_port(i, display) {
+		ctrl = display->port[i].ctrl;
+		port_ret = dsi_ctrl_hw_wait_ready(ctrl, &ctrl_cfg);
+		if (port_ret) {
+			DSI_ERROR("dsi ctrl-%d hw wait ready failed, ret=%d\n", i, port_ret);
+			if (!ret)
+				ret = port_ret;
+		}
+	}
+
+	if (!ret)
+		dsi_display_initialized_set(display, true);
+
+	return ret;
 }
 
 int dsi_display_ctrl_mode_init(struct dsi_display *display)
@@ -2044,14 +2367,15 @@ int dsi_display_set_power_mode_prepare(struct dsi_display *display, int new_powe
 		break;
 	}
 
-exit:
 	dsi_connector->current_power_mode = new_power_mode;
 	dsi_connector_state->pm_changed = false;
+
+exit:
 	dsi_display_unlock(display);
-	DSI_INFO("display (%u), power mode transition from (%s) to (%s): %s\n",
+	DSI_INFO("display (%u), power mode transition from (%s) to (%s): %s (ret=%d)\n",
 			display->display_type, get_dpu_power_mode_name(current_power_mode),
 			get_dpu_power_mode_name(new_power_mode),
-			ret ? "failed" : "successful");
+			ret ? "failed" : "successful", ret);
 
 	return ret;
 }
@@ -2354,8 +2678,10 @@ static int dsi_display_port_create(struct dsi_display *display,
 	return ret;
 
 error_release_tmg:
-	for (; i >= 0; i--)
+	for (; i >= 0; i--) {
 		dsi_tmg_destroy(display->port[i].tmg);
+		display->port[i].tmg = NULL;
+	}
 
 	return ret;
 }
@@ -2720,17 +3046,17 @@ static int dsi_display_bind(struct device *dev,
 	dpu_kms = dpu_drm_dev->dpu_kms;
 	display->is_asic = dpu_kms->is_asic;
 
-	if (is_cont_display_enabled())
-		dsi_display_initialized_set(display, true);
-	else
-		dsi_display_initialized_set(display, false);
-
 	dev_node = display->pdev->dev.of_node;
 	ret = dsi_display_panel_create(display, dev_node);
 	if (ret) {
 		DSI_ERROR("create panel failed, ret =%d\n", ret);
 		return ret;
 	}
+
+	if (is_cont_display_enabled())
+		dsi_display_initialized_set(display, true);
+	else
+		dsi_display_initialized_set(display, false);
 
 	dsi_display_info_init(display, &display->display_info);
 	dsi_display_tmg_cfg_init(display, &display->tmg_cfg);
@@ -2783,7 +3109,7 @@ static int dsi_display_bind(struct device *dev,
 		goto error_release_dsi_power_mgr;
 	}
 
-	ret = dsi_display_post_init(dpu_kms->res_mgr_ctx->dpu_cap.dpu_mem.base);
+	ret = dsi_display_post_init(&dpu_kms->res_mgr_ctx->dpu_cap.dpu_mem);
 	if (ret) {
 		DPU_ERROR("failed to post init dsi display, ret %d\n", ret);
 		goto error_release_panel_power_mgr;

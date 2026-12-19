@@ -131,6 +131,14 @@ int dsi_ctrl_phy_init(struct dsi_ctrl *ctrl, struct dsi_ctrl_cfg *cfg);
 int dsi_ctrl_hw_init(struct dsi_ctrl *ctrl, struct dsi_ctrl_cfg *cfg);
 
 /**
+ * dsi_ctrl_hw_deinit - deinit the dsi ctrl sctrl and phy
+ * @ctrl: dsi ctrl phandle
+ *
+ * Return: 0 on success or a negative number on failure.
+ */
+int dsi_ctrl_hw_deinit(struct dsi_ctrl *ctrl);
+
+/**
  * dsi_ctrl_hw_wait_ready - init the dsi ctrl and phy
  * @ctrl: dsi ctrl phandle
  * @cfg: the pointer of dsi ctrl configure
