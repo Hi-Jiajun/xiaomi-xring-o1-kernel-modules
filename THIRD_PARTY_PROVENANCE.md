@@ -40,5 +40,5 @@ Every retained embedded array header in this repository is byte-for-byte identic
 
 ## 4. Redistribution Policy
 
-- All retained upstream files preserve their original copyright notices and upstream directory structure unmodified, consistent with GPL-2.0 redistribution under `MiCode/Xiaomi_Kernel_OpenSource`.
+- All retained upstream files preserve their original copyright notices and upstream directory structure unmodified, consistent with `GPL-2.0-only` redistribution under `MiCode/Xiaomi_Kernel_OpenSource`.
 - No proprietary binary artifacts (`.ko`, `.bin`, `.fw`, `.img`, `.ta`, `.wmfw`) are stored in this repository.

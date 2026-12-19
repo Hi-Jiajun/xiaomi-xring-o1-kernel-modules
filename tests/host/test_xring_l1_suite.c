@@ -2435,6 +2435,8 @@ static void test_k6_display_shub_usb_tail_cores(void)
 		CHECK(tctx != NULL, "k6 shub tsan ctx alloc");
 		if (tctx) {
 			pthread_t th[4];
+			u8 drain_out[64];
+			int drain_rc;
 			int k;
 
 			CHECK(xring_shub_ring_init(&tctx->ring, tctx->shm, sizeof(tctx->shm), true) == 0,
@@ -2452,10 +2454,14 @@ static void test_k6_display_shub_usb_tail_cores(void)
 			atomic_store(&tctx->stop, 1);
 			for (k = 2; k < 4; k++)
 				pthread_join(th[k], NULL);
-			/* Drain any straggler packets */
-			while (xring_shub_ring_pop(&tctx->ring, p_out, sizeof(p_out), &olen, &oseq) == 0)
+			/* Drain any straggler packets (producer max packet is 48B; match consumer 64B buffer) */
+			while ((drain_rc = xring_shub_ring_pop(&tctx->ring, drain_out, sizeof(drain_out), &olen, &oseq)) == 0) {
+				if (olen < 16U || olen > 48U || oseq == 0U)
+					atomic_fetch_add(&tctx->errors, 1);
 				atomic_fetch_add(&tctx->popped, 1);
-			CHECK(atomic_load(&tctx->errors) == 0 &&
+			}
+			CHECK(drain_rc == -ENODATA &&
+			      atomic_load(&tctx->errors) == 0 &&
 			      atomic_load(&tctx->pushed) > 0 &&
 			      atomic_load(&tctx->pushed) == atomic_load(&tctx->popped),
 			      "k6 shub 32 KiB 4-thread TSan push==pop zero corruption");

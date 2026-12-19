@@ -20,6 +20,7 @@ typedef uint32_t u32;
 typedef int irqreturn_t;
 
 #define __maybe_unused __attribute__((unused))
+#define IRQ_NONE 0
 #define IRQ_HANDLED 1
 #define HZ 250UL
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
@@ -111,10 +112,11 @@ static struct ext_pd_protocol *g_ext_pd_protocol;
 #define XM_CHARGER_TYPE_FLOAT 1
 #define XM_CHARGER_TYPE_DCP 2
 #define SUBPMIC_STATUS_PLUGIN 1
+#define SUBPMIC_REG_CHG_FLT_STAT 0x50
 #define SUBPMIC_REG_CHG_FLT_FLG 0x52
 #define SUBPMIC_REG_CHG_INT_STAT 0x41
-#define SUBPMIC_BUCK_FLAG_BOOST_GOOD 0x04
-#define SUBPMIC_BUCK_GET_CHG_STATE(s) (((s) >> 8) & 0x7)
+#define SUBPMIC_BUCK_FLAG_BOOST_GOOD (1U << 12)
+#define SUBPMIC_BUCK_GET_CHG_STATE(s) (((s) >> 13) & 0x7)
 
 struct work_struct { int dummy; };
 struct delayed_work { struct work_struct work; };
@@ -150,16 +152,33 @@ static int sc6601_force_dpdm(struct subpmic_chg_device *sc, bool en) { (void)sc;
 static void sc6601_qc_identify(struct subpmic_chg_device *sc) { (void)sc; }
 
 static _Thread_local u32 tls_flt;
-static _Thread_local u32 tls_stat = 0x000304;
+static _Thread_local u32 tls_flt_stat;
+static _Thread_local u32 tls_stat = 0x008401;
+static _Thread_local int tls_flg_ret;
+static _Thread_local int tls_flt_stat_ret;
+static _Thread_local int tls_int_stat_ret;
+static _Atomic int g_flt_stat_reads;
 static int subpmic_chg_bulk_read(struct subpmic_chg_device *sc, u8 reg, u8 *val, int len)
 {
 	(void)sc;
 	if (reg == SUBPMIC_REG_CHG_FLT_FLG && len == 2) {
+		if (tls_flg_ret < 0)
+			return tls_flg_ret;
 		val[0] = (u8)(tls_flt & 0xff);
 		val[1] = (u8)((tls_flt >> 8) & 0xff);
 		return 0;
 	}
+	if (reg == SUBPMIC_REG_CHG_FLT_STAT && len == 2) {
+		atomic_fetch_add(&g_flt_stat_reads, 1);
+		if (tls_flt_stat_ret < 0)
+			return tls_flt_stat_ret;
+		val[0] = (u8)(tls_flt_stat & 0xff);
+		val[1] = (u8)((tls_flt_stat >> 8) & 0xff);
+		return 0;
+	}
 	if (reg == SUBPMIC_REG_CHG_INT_STAT && len == 3) {
+		if (tls_int_stat_ret < 0)
+			return tls_int_stat_ret;
 		val[0] = (u8)(tls_stat & 0xff);
 		val[1] = (u8)((tls_stat >> 8) & 0xff);
 		val[2] = (u8)((tls_stat >> 16) & 0xff);
@@ -217,64 +236,108 @@ int main(void)
 	CHECK(g_err_cnt == 0 && g_dbg_cnt == 1 && strstr(g_last_dbg, "after qc identify") != NULL,
 	      "power_irq_workfunc logs debug for after qc identify, 0 err");
 
-	/* 4. subpmic_chg_buck_alert_handler: first, suppress, expire, mask change, clear->reappear */
+	/* 4. subpmic_chg_buck_alert_handler: first, suppress, RC-flap, expire, mask change, clear->reappear */
 	log_reset();
+	atomic_store(&g_flt_stat_reads, 0);
 	atomic_store(&g_jiffies, 10000UL);
 	tls_flt = 0x10;
-	tls_stat = 0x000504;
+	tls_flt_stat = 0x00;
+	tls_stat = 0x019401; /* bit 16 VINDPM, bit 12 BOOST_GOOD, chg_state=4 (CV) */
 	CHECK(subpmic_chg_buck_alert_handler(158, &sc) == IRQ_HANDLED, "buck alert 1 ok");
-	CHECK(g_err_cnt == 1 && strstr(g_last_err, "0x10") != NULL && strstr(g_last_err, "suppressed") == NULL,
-	      "first 0x10 prints immediately without suppressed");
-	CHECK(atomic_load(&sc.state.boost_good) == true && atomic_load(&sc.state.chg_state) == 5,
+	CHECK(g_err_cnt == 1 && strstr(g_last_err, "0x10 stat=0x0 state=0x19401") != NULL &&
+	      strstr(g_last_err, "suppressed") == NULL,
+	      "first 0x10 prints immediately with stat/state and without suppressed");
+	CHECK(atomic_load(&g_flt_stat_reads) == 1, "FLT_STAT read once when logging");
+	CHECK(atomic_load(&sc.state.boost_good) == true && atomic_load(&sc.state.chg_state) == 4,
 	      "buck alert still updates state");
 
-	/* 3 repeats within 10s window */
+	/* 3 repeats within 10s window -> zero extra FLT_STAT reads */
 	atomic_store(&g_jiffies, 10000UL + 1 * HZ);
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	atomic_store(&g_jiffies, 10000UL + 5 * HZ);
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	atomic_store(&g_jiffies, 10000UL + 9 * HZ);
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
-	CHECK(g_err_cnt == 1, "3 repeats within 10s are suppressed");
+	CHECK(g_err_cnt == 1 && atomic_load(&g_flt_stat_reads) == 1,
+	      "3 repeats within 10s are suppressed without extra FLT_STAT reads");
 
 	/* Expire at +10s */
 	atomic_store(&g_jiffies, 10000UL + 10 * HZ);
+	tls_flt_stat = 0x10;
+	tls_stat = 0x006401; /* chg_state=3 (CC), boost_good=0 */
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
-	CHECK(g_err_cnt == 2 && strstr(g_last_err, "0x10 (suppressed 3)") != NULL,
-	      "window expiry prints suppressed count 3");
+	CHECK(g_err_cnt == 2 && strstr(g_last_err, "0x10 (suppressed 3) stat=0x10 state=0x6401") != NULL,
+	      "window expiry prints suppressed count 3 with live stat and state");
+	CHECK(atomic_load(&sc.state.boost_good) == false && atomic_load(&sc.state.chg_state) == 3,
+	      "state updated on expiry");
 
-	/* 2 repeats of 0x10 then mask change to 0x20: flush 0x10 prior, never attribute to 0x20 */
+	/* PlanC-5: RC-flap 0x10 <-> 0x00 inside 10s window (104 repeats simulating b000019 storm) */
 	log_reset();
-	atomic_store(&g_jiffies, 10000UL + 11 * HZ);
+	atomic_store(&g_flt_stat_reads, 0);
+	atomic_store(&g_jiffies, 10000UL + 20 * HZ);
+	tls_flt = 0x10;
+	tls_flt_stat = 0x00;
+	tls_stat = 0x016401;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	for (int k = 1; k <= 104; k++) {
+		unsigned long t = 10000UL + 20 * HZ + (unsigned long)k * 20UL; /* 80ms step (<10s) */
+		atomic_store(&g_jiffies, t);
+		tls_flt = 0x00; /* non-fault IRQ or RC clear reads 0 */
+		(void)subpmic_chg_buck_alert_handler(158, &sc);
+		atomic_store(&g_jiffies, t + 10UL);
+		tls_flt = 0x10; /* VINDPM exit pulses 0x10 again */
+		(void)subpmic_chg_buck_alert_handler(158, &sc);
+	}
+	CHECK(g_err_cnt == 1 && atomic_load(&g_flt_stat_reads) == 1,
+	      "PlanC-5: 104 RC-flap 0x10<->0x00 cycles within 10s stay ratelimited to 1 log");
+	atomic_store(&g_jiffies, 10000UL + 30 * HZ);
+	tls_flt = 0x10;
+	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	CHECK(g_err_cnt == 2 && strstr(g_last_err, "0x10 (suppressed 104)") != NULL,
+	      "PlanC-5: expiry after RC-flap reports exact suppressed 104");
+
+	/* 2 repeats of 0x10 then transient 0x00 then mask change to 0x20 inside 10s:
+	 * flush 0x10 prior, print distinct 0x20 immediately with zero misattribution */
+	log_reset();
+	atomic_store(&g_jiffies, 10000UL + 31 * HZ);
+	tls_flt = 0x10;
+	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	tls_flt = 0x00;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	tls_flt = 0x20;
+	tls_flt_stat = 0x20;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	CHECK(g_err_cnt == 2 && g_err_lines_n == 2 &&
 	      strstr(g_err_lines[0], "0x10 (suppressed 2 prior)") != NULL &&
-	      strstr(g_err_lines[1], "0x20") != NULL &&
+	      strstr(g_err_lines[1], "0x20 stat=0x20 state=0x16401") != NULL &&
 	      strstr(g_err_lines[1], "suppressed") == NULL,
-	      "P2-7: 0x10->0x20 flushes suppressed 2 to 0x10 and prints clean 0x20");
+	      "P2-7+PlanC-5: 0x10->0x00->0x20 inside window flushes 2 to 0x10 and prints 0x20 immediately");
 
-	/* Clear 0x20 with 0 suppressed -> no err; reappear 0x20 -> clean print */
+	/* Clear 0x20 inside window keeps cooldown; after window expires closes cleanly -> reappear prints cleanly */
 	log_reset();
 	tls_flt = 0x00;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
-	CHECK(g_err_cnt == 0, "clear 0x00 with 0 suppressed emits no err");
+	CHECK(g_err_cnt == 0, "clear 0x00 inside window with 0 suppressed emits no err");
+	atomic_store(&g_jiffies, 10000UL + 41 * HZ); /* +10s after 0x20 logged at +31s */
+	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	CHECK(g_err_cnt == 0, "clear 0x00 after window expiry with 0 suppressed emits no err");
 	tls_flt = 0x20;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	CHECK(g_err_cnt == 1 && strstr(g_last_err, "0x20") != NULL && strstr(g_last_err, "suppressed") == NULL,
-	      "reappear after clear prints immediately");
+	      "reappear after expired clear prints immediately");
 
-	/* 0x10 -> repeats -> 0x00 -> 0x30: flush 0x10 before clear, zero attribution to 0x30 */
-	tls_flt = 0x00;
-	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	/* 0x10 -> 2 repeats -> 0x00 (inside window: stays held) -> 0x00 (expired: flushes before clear) -> 0x30 */
 	log_reset();
+	atomic_store(&g_jiffies, 10000UL + 52 * HZ);
 	tls_flt = 0x10;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	tls_flt = 0x00;
+	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	CHECK(g_err_cnt == 1, "PlanC-5: 0x00 inside window does not prematurely flush");
+	atomic_store(&g_jiffies, 10000UL + 62 * HZ);
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	tls_flt = 0x30;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
@@ -282,7 +345,32 @@ int main(void)
 	      strstr(g_err_lines[0], "0x10") != NULL && strstr(g_err_lines[0], "suppressed") == NULL &&
 	      strstr(g_err_lines[1], "0x10 (suppressed 2 before clear)") != NULL &&
 	      strstr(g_err_lines[2], "0x30") != NULL && strstr(g_err_lines[2], "suppressed") == NULL,
-	      "P2-7: 0x10->0->0x30 flushes suppressed 2 before clear and prints clean 0x30");
+	      "P2-7+PlanC-5: expired 0x00 flushes suppressed 2 before clear and prints clean 0x30");
+
+	/* I2C error paths: return IRQ_NONE, never drop fault log on stat/state read error, never corrupt state */
+	log_reset();
+	atomic_store(&g_jiffies, 10000UL + 75 * HZ);
+	tls_flg_ret = -EIO;
+	CHECK(subpmic_chg_buck_alert_handler(158, &sc) == IRQ_NONE && g_err_cnt == 0,
+	      "PlanC-5: FLT_FLG read error returns IRQ_NONE");
+	tls_flg_ret = 0;
+
+	tls_flt = 0x40;
+	tls_flt_stat_ret = -EIO;
+	CHECK(subpmic_chg_buck_alert_handler(158, &sc) == IRQ_HANDLED && g_err_cnt == 1 &&
+	      strstr(g_last_err, "0x40 stat_ret=-5") != NULL,
+	      "PlanC-5: FLT_STAT read error still logs fault with stat_ret");
+	tls_flt_stat_ret = 0;
+
+	atomic_store(&sc.state.boost_good, true);
+	atomic_store(&sc.state.chg_state, 5);
+	tls_flt = 0x50;
+	tls_int_stat_ret = -EIO;
+	CHECK(subpmic_chg_buck_alert_handler(158, &sc) == IRQ_NONE && g_err_cnt == 2 &&
+	      strstr(g_last_err, "0x50") != NULL && strstr(g_last_err, "state_ret=-5") != NULL &&
+	      atomic_load(&sc.state.boost_good) == true && atomic_load(&sc.state.chg_state) == 5,
+	      "PlanC-5: INT_STAT read error still logs fault, keeps state, returns IRQ_NONE");
+	tls_int_stat_ret = 0;
 
 	/* UINT_MAX saturation check (seeded UINT_MAX - 1 via real extracted copy) */
 	log_reset();
@@ -294,12 +382,15 @@ int main(void)
 	CHECK(g_err_cnt == 0, "P2-7: saturated repeats stay suppressed");
 	tls_flt = 0x00;
 	(void)subpmic_chg_buck_alert_handler_sat(158, &sc);
+	CHECK(g_err_cnt == 0, "PlanC-5: sat clear inside window stays held");
+	atomic_store(&g_jiffies, 10000UL + 10 * HZ);
+	(void)subpmic_chg_buck_alert_handler_sat(158, &sc);
 	CHECK(g_err_cnt == 1 && strstr(g_last_err, "0x10 (suppressed 4294967295 before clear)") != NULL &&
 	      g_total_suppressed == (uint64_t)UINT_MAX,
 	      "P2-7: buck_flt_suppressed saturates at UINT_MAX without wraparound");
 
-	/* 5. TSan concurrency: exact accounting of new_err + suppressed */
-	atomic_store(&g_jiffies, 10000UL + 11 * HZ);
+	/* 5. TSan concurrency: exact accounting of new_err + suppressed across RC clears */
+	atomic_store(&g_jiffies, 10000UL + 85 * HZ);
 	tls_flt = 0x00;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
 	log_reset();
@@ -314,9 +405,11 @@ int main(void)
 		pthread_join(th[i], NULL);
 		expected_nz += wa[i].nonzero;
 	}
-	/* Flush any remaining suppressed via clear */
+	/* Flush any remaining suppressed via expired clear */
+	atomic_store(&g_jiffies, 10000UL + 96 * HZ);
 	tls_flt = 0x00;
 	(void)subpmic_chg_buck_alert_handler(158, &sc);
+	CHECK(g_new_err_cnt == 1, "TSan: flapping 0x10 across 4 threads emits exactly 1 new err in window");
 	CHECK((uint64_t)g_new_err_cnt + g_total_suppressed == (uint64_t)expected_nz,
 	      "TSan: new_err_cnt + total_suppressed == exact nonzero fault count");
 

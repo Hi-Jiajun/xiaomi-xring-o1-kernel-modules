@@ -16,6 +16,8 @@
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
 #include <soc/xring/xr_timestamp.h>
@@ -83,15 +85,31 @@
 #define TORCH_MODE     2
 #define FLASH_MODE     3
 
+#define FLASH_HWEN_READY_MIN_US   2000
+#define FLASH_HWEN_READY_MAX_US   3000
+#define FLASH_I2C_MAX_RETRIES     3
+#define FLASH_I2C_RETRY_MIN_US    1000
+#define FLASH_I2C_RETRY_MAX_US    1500
+
+static DEFINE_MUTEX(flash_power_lock);
+
 static struct regmap_config xrisp_i2c_regmap_cfg = {
 	.reg_bits = 8,
 	.val_bits = 8,
 	.max_register = 0xFF,
 };
 
+static bool flash_reg_is_transient_err(int ret)
+{
+	return ret == -EREMOTEIO || ret == -ENXIO || ret == -EAGAIN ||
+	       ret == -ETIMEDOUT || ret == -EIO || ret == -EBUSY;
+}
+
 static int flash_reg_read(struct device *dev, int addr, int *val)
 {
 	int ret = 0;
+	int attempts;
+	unsigned int reg_val = 0;
 	struct xrisp_flash_data *flash_data;
 
 	if ((!val) || (!dev)) {
@@ -99,43 +117,72 @@ static int flash_reg_read(struct device *dev, int addr, int *val)
 		return -EINVAL;
 	}
 	flash_data = dev_get_drvdata(dev);
-	if (!flash_data) {
+	if (!flash_data || !flash_data->regm) {
 		XRISP_PR_ERROR("flash_data is null\n");
 		return -EINVAL;
 	}
-	ret = regmap_read(flash_data->regm, addr, val);
-	if (ret < 0) {
-		XRISP_PR_ERROR("read reg fail\n");
-		return -EINVAL;
-	}
 
-	return ret;
+	for (attempts = 1; attempts <= FLASH_I2C_MAX_RETRIES; attempts++) {
+		ret = regmap_read(flash_data->regm, addr, &reg_val);
+		if (ret >= 0) {
+			*val = (int)reg_val;
+			return ret;
+		}
+		if (attempts >= FLASH_I2C_MAX_RETRIES ||
+		    !flash_reg_is_transient_err(ret))
+			break;
+		usleep_range(FLASH_I2C_RETRY_MIN_US, FLASH_I2C_RETRY_MAX_US);
+	}
+	XRISP_PR_ERROR("read reg 0x%x fail after %d attempt(s), ret=%d\n",
+		       addr, attempts, ret);
+	return -EINVAL;
 }
 
 static int flash_reg_write(struct device *dev, int addr, int val)
 {
 	int ret = 0;
+	int attempts;
 	struct xrisp_flash_data *flash_data;
 
 	if (!dev)
 		return -EINVAL;
 	flash_data = dev_get_drvdata(dev);
-	if (!flash_data) {
+	if (!flash_data || !flash_data->regm) {
 		XRISP_PR_ERROR("flash_data is null\n");
 		return -EINVAL;
 	}
-	ret = regmap_write(flash_data->regm, addr, val);
-	if (ret < 0) {
-		XRISP_PR_ERROR("write reg fail\n");
-		return -EINVAL;
-	}
 
-	return ret;
+	for (attempts = 1; attempts <= FLASH_I2C_MAX_RETRIES; attempts++) {
+		ret = regmap_write(flash_data->regm, addr, val);
+		if (ret >= 0)
+			return ret;
+		if (attempts >= FLASH_I2C_MAX_RETRIES ||
+		    !flash_reg_is_transient_err(ret))
+			break;
+		usleep_range(FLASH_I2C_RETRY_MIN_US, FLASH_I2C_RETRY_MAX_US);
+	}
+	XRISP_PR_ERROR("write reg 0x%x fail after %d attempt(s), ret=%d\n",
+		       addr, attempts, ret);
+	return -EINVAL;
+}
+
+static bool xrisp_flash_is_powered(struct device *dev)
+{
+	struct xrisp_flash_data *flash_data;
+
+	if (!dev)
+		return false;
+	flash_data = dev_get_drvdata(dev);
+	if (!flash_data)
+		return false;
+
+	return atomic_read(&flash_data->power_cnt) > 0;
 }
 
 static int xrisp_flash_power_up(struct device *dev)
 {
 	int ret = 0;
+	int cnt;
 	struct xrisp_flash_data *flash_data;
 
 	if (!dev)
@@ -144,23 +191,34 @@ static int xrisp_flash_power_up(struct device *dev)
 	flash_data = dev_get_drvdata(dev);
 	if (!flash_data)
 		return -EINVAL;
-	if (atomic_inc_return(&flash_data->power_cnt) == 1) {
+
+	mutex_lock(&flash_power_lock);
+	if (atomic_read(&flash_data->power_cnt) < 0)
+		atomic_set(&flash_data->power_cnt, 0);
+	cnt = atomic_inc_return(&flash_data->power_cnt);
+	if (cnt == 1) {
 		ret = xrisp_pinctrl_state_set(flash_data->pinctrl, "default");
 		if (ret < 0) {
+			atomic_dec(&flash_data->power_cnt);
 			XRISP_PR_ERROR("pinctrl set default state failed\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			goto unlock;
 		}
+		usleep_range(FLASH_HWEN_READY_MIN_US, FLASH_HWEN_READY_MAX_US);
 		XRISP_PR_INFO("power up success");
 	} else {
-		XRISP_PR_INFO("flash already power up, power_cnt = %d", atomic_read(&flash_data->power_cnt));
+		XRISP_PR_INFO("flash already power up, power_cnt = %d", cnt);
 	}
 
+unlock:
+	mutex_unlock(&flash_power_lock);
 	return ret;
 }
 
 static int xrisp_flash_power_down(struct device *dev, bool force_power_down_flag)
 {
 	int ret = 0;
+	int cnt;
 	struct xrisp_flash_data *flash_data;
 
 	if (!dev)
@@ -170,23 +228,34 @@ static int xrisp_flash_power_down(struct device *dev, bool force_power_down_flag
 	if (!flash_data)
 		return -EINVAL;
 
-	if (atomic_dec_return(&flash_data->power_cnt) == 0 || force_power_down_flag) {
-		ret = xrisp_pinctrl_state_set(flash_data->pinctrl, "sleep");
-		if (ret < 0) {
-			XRISP_PR_ERROR("pinctrl set sleep state failed\n");
-			return -EINVAL;
-		}
-		XRISP_PR_INFO("power down success");
-		if (force_power_down_flag)
+	mutex_lock(&flash_power_lock);
+	cnt = atomic_read(&flash_data->power_cnt);
+	if (cnt <= 0 && !force_power_down_flag) {
+		if (cnt < 0)
 			atomic_set(&flash_data->power_cnt, 0);
-	} else {
-		XRISP_PR_INFO("There's still business to be done with the flash, power_cnt = %d",
-			atomic_read(&flash_data->power_cnt));
+		XRISP_PR_INFO("flash already power down, power_cnt = 0");
+		goto unlock;
 	}
 
-	if (atomic_read(&flash_data->power_cnt) < 0)
+	if (cnt == 1 || force_power_down_flag) {
+		ret = xrisp_pinctrl_state_set(flash_data->pinctrl, "sleep");
+		if (ret < 0) {
+			if (cnt < 0)
+				atomic_set(&flash_data->power_cnt, 0);
+			XRISP_PR_ERROR("pinctrl set sleep state failed\n");
+			ret = -EINVAL;
+			goto unlock;
+		}
 		atomic_set(&flash_data->power_cnt, 0);
+		XRISP_PR_INFO("power down success");
+	} else {
+		cnt = atomic_dec_return(&flash_data->power_cnt);
+		XRISP_PR_INFO("There's still business to be done with the flash, power_cnt = %d",
+			cnt);
+	}
 
+unlock:
+	mutex_unlock(&flash_power_lock);
 	return ret;
 }
 
@@ -676,7 +745,9 @@ static int debug_torch_enable(struct device *dev, int val)
 
 	if (!dev)
 		return -EINVAL;
-	val |= FIELD_PREP(MODE_MASK, TORCH_MODE);
+	val &= ~MODE_MASK;
+	if (val & (LED1_ENABLE | LED2_ENABLE))
+		val |= FIELD_PREP(MODE_MASK, TORCH_MODE);
 	ret = flash_reg_write(dev, FLASH_ENABLE_ADDR, val);
 	if (ret < 0)
 		return -EINVAL;
@@ -799,6 +870,7 @@ static struct xrisp_flash_core_ops flash_ops = {
 	.debug_leds_determ_led_num = xrisp_determ_led_num,
 	.debug_leds_power_up = xrisp_flash_power_up,
 	.debug_leds_power_down = xrisp_flash_power_down,
+	.debug_leds_is_powered = xrisp_flash_is_powered,
 	.debug_leds_get_use_num = xrisp_get_use_led_num,
 	.debug_leds_flash_enable = debug_led_flash_enable,
 	.debug_get_leds_torch_enable_num = debug_get_torch_enable_num,

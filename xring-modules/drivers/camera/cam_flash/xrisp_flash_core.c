@@ -327,9 +327,12 @@ static ssize_t store_torch_enable(struct kobject *kobj, struct kobj_attribute *a
 	char *p_args = NULL;
 	int arry[DEBUG_DOUBLE_LED] = {0};
 	int id = 0;
-	int reg = 0;
+	int reg = -EINVAL;
 	int temp;
 	int val = 0;
+	bool use_led1;
+	bool use_led2;
+	bool is_all_off = false;
 	ssize_t ret = 0;
 	struct device *dev;
 	struct xrisp_flash_core *flash_core = xrisp_get_flash_core();
@@ -341,8 +344,9 @@ static ssize_t store_torch_enable(struct kobject *kobj, struct kobj_attribute *a
 	dev = flash_core->dev;
 	if (flash_core->ops->debug_leds_determ_led_num(dev) < 0)
 		return -EINVAL;
-	if (flash_core->ops->debug_leds_read(dev, &val) < 0)
-		return -EINVAL;
+
+	use_led1 = flash_core->ops->debug_leds_get_use_num(dev, XRISP_FLASH_LED1) > 0;
+	use_led2 = flash_core->ops->debug_leds_get_use_num(dev, XRISP_FLASH_LED2) > 0;
 
 	p_args = kstrndup(buf, count, GFP_KERNEL);
 	if (!p_args)
@@ -357,43 +361,75 @@ static ssize_t store_torch_enable(struct kobject *kobj, struct kobj_attribute *a
 			goto free_m;
 		}
 
-		if (id < DEBUG_DOUBLE_LED)
+		if (id < DEBUG_DOUBLE_LED) {
 			arry[id++] = temp;
-		else
-			break;
+		} else {
+			XRISP_PR_ERROR("too many input parameters\n");
+			ret = -EINVAL;
+			goto free_m;
+		}
 	}
 
-	if (id < DEBUG_SINGLE_LED) {
+	if (id == DEBUG_SINGLE_LED) {
+		if (!((arry[0] == DEBUG_LED1_FLAG && use_led1) ||
+		      (arry[0] == DEBUG_LED2_FLAG && use_led2))) {
+			XRISP_PR_ERROR("invalid single led parameter: %d\n", arry[0]);
+			ret = -EINVAL;
+			goto free_m;
+		}
+		is_all_off = (arry[1] == 0);
+	} else if (id == DEBUG_DOUBLE_LED) {
+		if (!(arry[0] == DEBUG_LED1_FLAG && arry[2] == DEBUG_LED2_FLAG &&
+		      (use_led1 || use_led2))) {
+			XRISP_PR_ERROR("invalid double led parameters: %d %d\n",
+				       arry[0], arry[2]);
+			ret = -EINVAL;
+			goto free_m;
+		}
+		is_all_off = (arry[1] == 0 && arry[3] == 0);
+	} else {
 		XRISP_PR_ERROR("invalid input parameters");
+		ret = -EINVAL;
+		goto free_m;
+	}
+
+	if (flash_core->ops->debug_leds_read(dev, &val) < 0) {
+		if (is_all_off && flash_core->ops->debug_leds_is_powered &&
+		    !flash_core->ops->debug_leds_is_powered(dev)) {
+			XRISP_PR_INFO("flash already powered down, ignore torch off\n");
+			goto free_m;
+		}
 		ret = -EINVAL;
 		goto free_m;
 	}
 
 	switch (id) {
 	case DEBUG_SINGLE_LED:
-		if (arry[0] == DEBUG_LED1_FLAG
-			&& flash_core->ops->debug_leds_get_use_num(dev, XRISP_FLASH_LED1)) {
+		if (arry[0] == DEBUG_LED1_FLAG && use_led1)
 			reg = flash_core->ops->debug_get_leds_torch_enable_num(arry[1], val, XRISP_FLASH_LED1);
-		} else if (arry[0] == DEBUG_LED2_FLAG
-			&& flash_core->ops->debug_leds_get_use_num(dev, XRISP_FLASH_LED2)) {
+		else if (arry[0] == DEBUG_LED2_FLAG && use_led2)
 			reg = flash_core->ops->debug_get_leds_torch_enable_num(arry[1], val, XRISP_FLASH_LED2);
-		}
 		break;
 	case DEBUG_DOUBLE_LED:
-		if (arry[0] == DEBUG_LED1_FLAG
-			&& flash_core->ops->debug_leds_get_use_num(dev, XRISP_FLASH_LED1)) {
-			reg = flash_core->ops->debug_get_leds_torch_enable_num(arry[1], val, XRISP_FLASH_LED1);
+		reg = val;
+		if (use_led1) {
+			reg = flash_core->ops->debug_get_leds_torch_enable_num(arry[1], reg, XRISP_FLASH_LED1);
+			if (reg < 0) {
+				ret = -EINVAL;
+				goto free_m;
+			}
 		}
-		if (arry[2] == DEBUG_LED2_FLAG
-			&& flash_core->ops->debug_leds_get_use_num(dev, XRISP_FLASH_LED2)) {
+		if (use_led2)
 			reg = flash_core->ops->debug_get_leds_torch_enable_num(arry[3], reg, XRISP_FLASH_LED2);
-		}
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		goto free_m;
 	}
-	if (reg < 0)
-		return -EINVAL;
+	if (reg < 0) {
+		ret = -EINVAL;
+		goto free_m;
+	}
 	if (flash_core->ops->debug_leds_torch_enable(dev, reg) < 0) {
 		XRISP_PR_ERROR("torch enable fail\n");
 		ret = -EINVAL;
