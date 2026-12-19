@@ -50,6 +50,7 @@ struct xrisp_flash_core_ops {
 	int (*debug_leds_read)(struct device *dev, int *val);
 	int (*debug_leds_power_up)(struct device *dev);
 	int (*debug_leds_power_down)(struct device *dev, bool force_power_down_flag);
+	bool (*debug_leds_is_powered)(struct device *dev);
 	int (*debug_leds_determ_led_num)(struct device *dev);
 	int (*debug_leds_get_use_num)(struct device *dev, enum flash_led_flag led_num);
 	int (*debug_leds_flash_enable)(struct device *dev, const int en, enum flash_led_flag led_flag);

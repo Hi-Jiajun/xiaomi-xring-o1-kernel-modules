@@ -3975,14 +3975,25 @@ static irqreturn_t subpmic_chg_buck_alert_handler(int irq, void *data)
 	static unsigned long last_buck_log_jiffies;
 	struct subpmic_chg_device *sc = data;
 	int ret;
+	int state_ret;
 	u8 val[3];
-	u32 flt, state;
+	u8 stat_val[2] = { 0 };
+	u32 flt, state = 0;
 
 	ret = subpmic_chg_bulk_read(sc, SUBPMIC_REG_CHG_FLT_FLG, val, 2);
 	if (ret < 0)
-		return ret;
+		return IRQ_NONE;
 
 	flt = val[0] + (val[1] << 8);
+
+	state_ret = subpmic_chg_bulk_read(sc, SUBPMIC_REG_CHG_INT_STAT, val, 3);
+	if (state_ret == 0) {
+		state = val[0] + (val[1] << 8) + (val[2] << 16);
+		mca_log_info("Buck State : 0x%x\n", state);
+
+		sc->state.boost_good = !!(state & SUBPMIC_BUCK_FLAG_BOOST_GOOD);
+		sc->state.chg_state = SUBPMIC_BUCK_GET_CHG_STATE(state);
+	}
 
 	if (flt != 0) {
 		unsigned long flags;
@@ -4016,24 +4027,52 @@ static irqreturn_t subpmic_chg_buck_alert_handler(int irq, void *data)
 			mca_log_err("Buck FAULT : 0x%x (suppressed %u prior)\n",
 				    flush_flt, flush_suppressed);
 		if (should_log) {
-			if (suppressed)
-				mca_log_err("Buck FAULT : 0x%x (suppressed %u)\n",
-					    flt, suppressed);
-			else
-				mca_log_err("Buck FAULT : 0x%x\n", flt);
+			u32 flt_stat = 0;
+			int stat_ret = subpmic_chg_bulk_read(sc, SUBPMIC_REG_CHG_FLT_STAT,
+							     stat_val, 2);
+
+			if (stat_ret == 0)
+				flt_stat = stat_val[0] + (stat_val[1] << 8);
+			if (suppressed) {
+				if (stat_ret == 0 && state_ret == 0)
+					mca_log_err("Buck FAULT : 0x%x (suppressed %u) stat=0x%x state=0x%x\n",
+						    flt, suppressed, flt_stat, state);
+				else
+					mca_log_err("Buck FAULT : 0x%x (suppressed %u) stat_ret=%d flt_stat=0x%x state_ret=%d state=0x%x\n",
+						    flt, suppressed, stat_ret, flt_stat, state_ret, state);
+			} else {
+				if (stat_ret == 0 && state_ret == 0)
+					mca_log_err("Buck FAULT : 0x%x stat=0x%x state=0x%x\n",
+						    flt, flt_stat, state);
+				else
+					mca_log_err("Buck FAULT : 0x%x stat_ret=%d flt_stat=0x%x state_ret=%d state=0x%x\n",
+						    flt, stat_ret, flt_stat, state_ret, state);
+			}
 		}
 	} else {
 		unsigned long flags;
+		unsigned long now = jiffies;
 		u32 flush_flt = 0;
 		u32 flush_suppressed = 0;
 
 		spin_lock_irqsave(&buck_flt_log_lock, flags);
-		if (last_buck_flt != 0 && buck_flt_suppressed > 0) {
-			flush_flt = last_buck_flt;
-			flush_suppressed = buck_flt_suppressed;
+		/*
+		 * SUBPMIC_REG_CHG_FLT_FLG (0x52..0x53) is read-to-clear: a
+		 * non-fault buck IRQ (e.g. VINDPM rising edge) reads flt == 0
+		 * between repeated RC pulses and previously reset
+		 * last_buck_flt, bypassing the 10 s ratelimit window. Keep the
+		 * active window until 10 * HZ elapses so flapping identical
+		 * masks stay ratelimited while distinct masks still log now.
+		 */
+		if (last_buck_flt != 0 &&
+		    time_after_eq(now, last_buck_log_jiffies + 10 * HZ)) {
+			if (buck_flt_suppressed > 0) {
+				flush_flt = last_buck_flt;
+				flush_suppressed = buck_flt_suppressed;
+			}
+			last_buck_flt = 0;
+			buck_flt_suppressed = 0;
 		}
-		last_buck_flt = 0;
-		buck_flt_suppressed = 0;
 		spin_unlock_irqrestore(&buck_flt_log_lock, flags);
 
 		if (flush_suppressed)
@@ -4041,16 +4080,8 @@ static irqreturn_t subpmic_chg_buck_alert_handler(int irq, void *data)
 				    flush_flt, flush_suppressed);
 	}
 
-	ret = subpmic_chg_bulk_read(sc, SUBPMIC_REG_CHG_INT_STAT, val, 3);
-	if (ret < 0)
-		return ret;
-
-	state = val[0] + (val[1] << 8) + (val[2] << 16);
-	mca_log_info("Buck State : 0x%x\n", state);
-
-	sc->state.boost_good = !!(state & SUBPMIC_BUCK_FLAG_BOOST_GOOD);
-
-	sc->state.chg_state = SUBPMIC_BUCK_GET_CHG_STATE(state);
+	if (state_ret < 0)
+		return IRQ_NONE;
 
 	return IRQ_HANDLED;
 }

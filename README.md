@@ -21,8 +21,8 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 | `platform/` | XRING O1 VPU/IP platform UAPI and register headers (`platform/O1/`). |
 | `xring-uapi/` | XRING kernel/userspace UAPI headers. |
 | `configs/` | Pure-text module lists and defconfig fragments (zero sepolicy/prebuilt binaries). |
-| `sibling-recovered/` | 15 verified MiCode sibling-branch GPL-2.0 modules plus `violin-v-oss` `x_sys_pm.c` with full SHA-256 provenance (`MANIFEST.json`; vendor UFS firmware hex arrays excluded). |
-| `kernel-patches/` | Zero-KMI-drift Linux `6.18.32-4k` patches (`6.18.32/` BBML2/BBML3 silicon-errata-safe allowlist, `rodata=noalias`, container KABI stack; `mt6639-r2/` coex/netns/unload patches). |
+| `sibling-recovered/` | 15 verified MiCode sibling-branch `GPL-2.0-only` modules plus `violin-v-oss` `x_sys_pm.c` with full SHA-256 provenance (`MANIFEST.json`; vendor UFS firmware hex arrays excluded). |
+| `kernel-patches/` | Zero-KMI-drift Linux `6.18.32-4k / 6.18.67-4k LTS` patches (`6.18.32/` BBML2/BBML3 silicon-errata-safe allowlist, `rodata=noalias`, container KABI stack; `mt6639-r2/` coex/netns/unload patches). |
 | `scripts/` | Symlink repair, sibling provenance fetcher, hygiene/DCO gate, isolated `6.18.32-4k` kbuild bootstrap, domain builder, Linux 7.x K7 readiness auditor, and L1-L3 gate runner. |
 | `tests/` | L1 host 4-mode unit tests (`Normal`/`ASan+UBSan+LSan`/`TSan`/`Fortify3`, incl. `tests/host/` suites `dp_link_status_618`, `r8r8_lane_e`, and `wave_h1b_hw_native`) + native Linux KUnit suite (`tests/kunit/xring_o1_kunit_suite.c`) and in-kernel self-test module, L2 compile-time `_Static_assert` ABI layout assertions, and L3 golden protocol vector replay + 4-core SMP QEMU `6.18.32-4k` stress harness. |
 
@@ -36,7 +36,7 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 
 ---
 
-## 3. Quick Start (30-Second Offline Gates)
+## 3. Quick Start (Offline Gates)
 
 ```bash
 # 1. Symlink self-test and zero-broken-symlink check
@@ -55,7 +55,7 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 
 ---
 
-## 4. Upstream & Downstream Ecosystem
+## 4. Related Repositories
 
 - **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 - **DeviceTree & KMI Baseline**: [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
