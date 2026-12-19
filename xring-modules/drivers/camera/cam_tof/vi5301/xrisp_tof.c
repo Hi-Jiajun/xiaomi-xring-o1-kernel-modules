@@ -36,29 +36,36 @@
 #include "xrisp_log.h"
 
 #define XRISP_TOF_DRIVER_NAME "vi530x"
+#define XRISP_TOF_AVDD_UV                3300000
+#define XRISP_TOF_IOVDD_UV               1200000
 #define XRISP_TOF_INPUT_DISTANCE         ABS_HAT0X
 #define XRISP_TOF_INPUT_CONFIDENCE       ABS_HAT0Y
 #define XRISP_TOF_INPUT_PEAK             ABS_HAT1X
 #define XRISP_TOF_INPUT_NOISE            ABS_HAT1Y
 #define XRISP_TOF_INPUT_INTEGRAL_TIMES   ABS_HAT2X
 
-static int tof_regulator_power(struct regulator *dev_reg, bool enable)
+static int tof_regulator_power(struct regulator *dev_reg, int voltage_uv,
+			       const char *name, bool enable)
 {
 	int ret = 0;
 
 	if (dev_reg == NULL) {
-		XRISP_PR_WARN("regulator 'avdd' is not found.");
+		XRISP_PR_WARN("regulator '%s' is not found.", name);
 		return ret;
 	}
 
-	ret = regulator_set_voltage(dev_reg, 3000000, 3000000);
-	if (ret) {
-		XRISP_PR_ERROR("set regulator 'avdd' voltage failed.");
-		return ret;
+	if (enable) {
+		ret = regulator_set_voltage(dev_reg, voltage_uv, voltage_uv);
+		if (ret) {
+			XRISP_PR_ERROR("set regulator '%s' voltage %d uV failed, ret=%d.",
+				       name, voltage_uv, ret);
+			return ret;
+		}
 	}
 	ret = enable ? regulator_enable(dev_reg) : regulator_disable(dev_reg);
 	if (ret) {
-		XRISP_PR_ERROR("regulator 'avdd' %s failed.", enable ? "enable" : "disable");
+		XRISP_PR_ERROR("regulator '%s' %s failed, ret=%d.",
+			       name, enable ? "enable" : "disable", ret);
 		return ret;
 	}
 
@@ -74,37 +81,52 @@ static int __power_on(struct xrisp_tof_data *dev)
 		return -1;
 	}
 
-	ret = tof_regulator_power(dev->dev_regulator, true);
+	ret = tof_regulator_power(dev->dev_regulator, XRISP_TOF_AVDD_UV, "avdd", true);
 	if (ret)
 		return ret;
+	ret = tof_regulator_power(dev->iovdd_regulator, XRISP_TOF_IOVDD_UV, "iovdd", true);
+	if (ret)
+		goto err_iovdd;
 	ret = gpio_direction_output(dev->xshut_gpio, 0);
 	if (ret)
-		return ret;
+		goto err_xshut;
 	mdelay(5);
 	ret = gpio_direction_output(dev->xshut_gpio, 1);
 	if (ret)
-		return ret;
+		goto err_xshut_high;
 	mdelay(5);
 	if (dev->irq > 0)
 		enable_irq(dev->irq);
+	return ret;
+
+err_xshut_high:
+	(void)gpio_direction_output(dev->xshut_gpio, 0);
+err_xshut:
+	(void)tof_regulator_power(dev->iovdd_regulator, XRISP_TOF_IOVDD_UV, "iovdd", false);
+err_iovdd:
+	(void)tof_regulator_power(dev->dev_regulator, XRISP_TOF_AVDD_UV, "avdd", false);
 	return ret;
 }
 
 static int __power_off(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
+	int err;
 
 	if (!dev) {
 		XRISP_PR_ERROR("dev is null.");
 		return -1;
 	}
 
-	ret = gpio_direction_output(dev->xshut_gpio, 0);
-	if (ret)
-		return ret;
-	ret = tof_regulator_power(dev->dev_regulator, false);
-	if (ret)
-		return ret;
+	err = gpio_direction_output(dev->xshut_gpio, 0);
+	if (err && !ret)
+		ret = err;
+	err = tof_regulator_power(dev->iovdd_regulator, XRISP_TOF_IOVDD_UV, "iovdd", false);
+	if (err && !ret)
+		ret = err;
+	err = tof_regulator_power(dev->dev_regulator, XRISP_TOF_AVDD_UV, "avdd", false);
+	if (err && !ret)
+		ret = err;
 	if (dev->irq > 0) {
 		disable_irq(dev->irq);
 		cancel_work_sync(&dev->tof_work);
@@ -978,6 +1000,7 @@ static const struct file_operations tof_fops = {
 static int tof_parse_dt(struct  xrisp_tof_data *data)
 {
 	struct device_node *node = NULL;
+	struct device_node *supply_np = NULL;
 
 	if (!data || !data->client->dev.of_node)
 		return -EINVAL;
@@ -997,16 +1020,38 @@ static int tof_parse_dt(struct  xrisp_tof_data *data)
 	}
 	XRISP_PR_DEBUG("xshut gpio: %d", data->xshut_gpio);
 
-	if (of_parse_phandle(node, "avdd-supply", 0)) {
+	supply_np = of_parse_phandle(node, "avdd-supply", 0);
+	if (supply_np) {
+		of_node_put(supply_np);
 		data->dev_regulator = devm_regulator_get(&data->client->dev, "avdd");
 		if (IS_ERR_OR_NULL(data->dev_regulator)) {
-			XRISP_PR_ERROR("regulator get 'avdd' failed.");
-			return -ENODEV;
+			int err = PTR_ERR_OR_ZERO(data->dev_regulator);
+
+			data->dev_regulator = NULL;
+			XRISP_PR_ERROR("regulator get 'avdd' failed, ret=%d.", err);
+			return err == -EPROBE_DEFER ? -EPROBE_DEFER : -ENODEV;
 		}
 		XRISP_PR_DEBUG("regulator get 'avdd' success.");
 	} else {
 		XRISP_PR_INFO("regulator 'avdd' is not found.");
 		data->dev_regulator = NULL;
+	}
+
+	supply_np = of_parse_phandle(node, "iovdd-supply", 0);
+	if (supply_np) {
+		of_node_put(supply_np);
+		data->iovdd_regulator = devm_regulator_get(&data->client->dev, "iovdd");
+		if (IS_ERR_OR_NULL(data->iovdd_regulator)) {
+			int err = PTR_ERR_OR_ZERO(data->iovdd_regulator);
+
+			data->iovdd_regulator = NULL;
+			XRISP_PR_ERROR("regulator get 'iovdd' failed, ret=%d.", err);
+			return err == -EPROBE_DEFER ? -EPROBE_DEFER : -ENODEV;
+		}
+		XRISP_PR_DEBUG("regulator get 'iovdd' success.");
+	} else {
+		XRISP_PR_INFO("regulator 'iovdd' is not found.");
+		data->iovdd_regulator = NULL;
 	}
 
 	return  0;

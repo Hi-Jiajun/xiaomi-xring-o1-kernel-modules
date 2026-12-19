@@ -1552,6 +1552,28 @@ void pd_dpm_drs_change_role(struct pd_port *pd_port, uint8_t role)
 	dpm_reaction_clear(pd_port, DPM_REACTION_DFP_FLOW_DELAY);
 #endif	/* CONFIG_USB_PD_DFP_FLOW_DELAY_DRSWAP */
 
+#if defined(CONFIG_USB_PD_ATTEMPT_ENTER_MODE) && \
+	defined(CONFIG_USB_PD_ALT_MODE) && defined(CONFIG_USB_PD_ALT_MODE_DFP)
+	/* Recover DP Alt Mode discovery if a PD 3.0 dock NAKed/timed out Discover ID/SVID
+	 * while the phone was still UFP before DR_SWAP completed. */
+	if (role == PD_ROLE_DFP && !pd_port->pe_data.modal_operation) {
+		struct dp_data *dp_data = pd_get_dp_data(pd_port);
+
+		if ((dp_data->dfp_u_state == DP_DFP_U_ERR_DISCOVER_ID_NAK_TIMEOUT ||
+		     dp_data->dfp_u_state == DP_DFP_U_ERR_DISCOVER_SVID_NAK_TIMEOUT) &&
+		    pd_port->pe_data.dpm_svdm_retry_cnt < CONFIG_USB_PD_DPM_SVDM_RETRY) {
+			uint8_t saved_policy = pd_port->dpm_charging_policy;
+
+			pd_port->pe_data.dpm_svdm_retry_cnt++;
+			svdm_reset_state(pd_port);
+			pd_port->dpm_charging_policy = saved_policy;
+			svdm_notify_pe_startup(pd_port);
+			dpm_reaction_set(pd_port, DPM_REACTION_DISCOVER_ID |
+				DPM_REACTION_DISCOVER_SVID);
+		}
+	}
+#endif
+
 	PE_STATE_DPM_INFORMED(pd_port);
 }
 

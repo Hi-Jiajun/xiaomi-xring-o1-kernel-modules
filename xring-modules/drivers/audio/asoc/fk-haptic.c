@@ -41,7 +41,7 @@
 #include "../common/fk-audio-log.h"
 #include "fk-dai-fe.h"
 #include "fk-haptic.h"
-#define DRV_NAME "fk-haptic"
+#define DRV_NAME "xr-haptic"
 
 static struct snd_pcm_hardware fk_haptic_hardware_playback = {
 	.info =                 (SNDRV_PCM_INFO_MMAP |
@@ -326,7 +326,7 @@ MODULE_DEVICE_TABLE(of, fk_haptic_dt_match);
 
 static struct platform_driver fk_haptic_driver = {
 	.driver = {
-		.name = "fk-haptic",
+		.name = "xr-haptic",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_haptic_dt_match,
 		.suppress_bind_attrs = true,

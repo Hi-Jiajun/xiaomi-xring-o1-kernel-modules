@@ -43,7 +43,7 @@
 #include "fk-pcm.h"
 #include "../common/audio-trace.h"
 
-#define DRV_NAME "fk-pcm"
+#define DRV_NAME "xr-pcm"
 
 static struct snd_pcm_hardware fk_pcm_hardware_capture = {
 	.info =                 (SNDRV_PCM_INFO_MMAP |
@@ -96,12 +96,45 @@ static struct snd_pcm_hardware fk_pcm_hardware_playback = {
 static void event_handler(uint16_t session_id, void *priv, struct rsp_payload payload)
 {
 	struct fk_audio *prtd = priv;
-	struct snd_pcm_substream *substream = prtd->substream;
+	struct snd_pcm_substream *substream;
 	struct rsp_payload ptrmem = payload;
+
+	if (!prtd || !prtd->substream)
+		return;
+	substream = prtd->substream;
 
 	AUD_LOG_DBG_LIM(AUD_SOC, "opcode=%d,payload result=%d,buf_info result=%d",
 		ptrmem.opCode, ptrmem.payload.result, ptrmem.payload.buf_info.result);
-	if ((payload.opCode == OP_PLAYBACK_COPY) || (payload.opCode == OP_CAPTURE_COPY)) {
+	if (payload.opCode == OP_PLAYBACK_COPY) {
+		struct snd_pcm_runtime *runtime = substream->runtime;
+		ssize_t period_bytes;
+		unsigned int periods;
+		unsigned int i;
+
+		if (!runtime)
+			return;
+		period_bytes = snd_pcm_lib_period_bytes(substream);
+		if (period_bytes <= 0 ||
+		    (uint64_t)payload.payload.buf_info.size < (uint64_t)period_bytes)
+			return;
+		periods = payload.payload.buf_info.size / (unsigned int)period_bytes;
+		{
+			unsigned int max_periods = min_t(unsigned int, runtime->periods,
+							 PLAYBACK_MAX_NUM_PERIODS);
+
+			if (periods > max_periods) {
+				pr_err_ratelimited("xr-pcm: clamp playback periods %u->%u (size=%u period_bytes=%zd rt_periods=%u)\n",
+						   periods, max_periods,
+						   payload.payload.buf_info.size,
+						   period_bytes, runtime->periods);
+				periods = max_periods;
+			}
+		}
+		for (i = 0; i < periods; i++) {
+			prtd->pcm_irq_pos += prtd->pcm_count;
+			snd_pcm_period_elapsed(substream);
+		}
+	} else if (payload.opCode == OP_CAPTURE_COPY) {
 		prtd->pcm_irq_pos += prtd->pcm_count;
 		snd_pcm_period_elapsed(substream);
 	}
@@ -504,7 +537,7 @@ MODULE_DEVICE_TABLE(of, fk_pcm_dt_match);
 
 static struct platform_driver fk_pcm_driver = {
 	.driver = {
-		.name = "fk-pcm-dsp",
+		.name = "xr-pcm-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_pcm_dt_match,
 		.suppress_bind_attrs = true,

@@ -154,6 +154,10 @@ static int pmic_regulator_is_enabled(struct regulator_dev *rdev)
 	if (!rdev)
 		return -ENODEV;
 
+	if (rdev->desc && rdev->desc->name &&
+	    strcmp(rdev->desc->name, "ulldo5") == 0 && rdev->use_count == 0)
+		return 0;
+
 	if (xr_regulator_is_sec(rdev->desc->id)) {
 		ret = xr_regulator_ffa_direct_message(&rdev->dev, FID_BL31_PMIC_REGULATOR_IS_EN,
 				rdev->desc->id, 0, &data);
@@ -183,6 +187,9 @@ static int pmic_regulator_enable(struct regulator_dev *rdev)
 	if (!rdev)
 		return -ENODEV;
 
+	if (pmic_regulator_is_enabled(rdev) > 0)
+		return 0;
+
 	/*
 	 * regulator hook need this event, regulator core do not support this event,
 	 * so send this event in driver
@@ -204,12 +211,17 @@ static int pmic_regulator_enable(struct regulator_dev *rdev)
 	if (xr_regulator_is_sec(rdev->desc->id)) {
 		ret = xr_regulator_ffa_direct_message(&rdev->dev, FID_BL31_PMIC_REGULATOR_ENABLE,
 				rdev->desc->id, 0, NULL);
-		if (ret)
+		if (ret) {
+			blocking_notifier_call_chain(&rdev->notifier,
+					REGULATOR_EVENT_ABORT_ENABLE, NULL);
 			return ret;
+		}
 	} else {
 		ret = xr_regulator_enable(rdev->regmap, rdev->desc->id, 1);
 		if (ret < 0) {
 			dev_err(&rdev->dev, "power on fail (ret=%d)\n", ret);
+			blocking_notifier_call_chain(&rdev->notifier,
+					REGULATOR_EVENT_ABORT_ENABLE, NULL);
 			return ret;
 		}
 	}

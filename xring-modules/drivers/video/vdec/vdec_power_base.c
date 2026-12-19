@@ -193,15 +193,16 @@ int vdec_power_on(vdec_power_mgr *power_mgr, vdec_power_domain_e pd) {
 			if (ret) {
 				vdec_pm_klog(LOGLVL_ERROR, "Failed to enable vdec_rg regulator: %d\n", ret);
 				vdec_clk_disable(power_mgr);
-				BUG_ON(1);
 				goto out;
 			}
 			vdec_clk_rate_config(power_mgr, vdec_get_work_rate(power_mgr->vdec_clk));
 
 			ret = vdec_core_hw_config(power_mgr);
 			if (ret) {
-				vdec_pm_klog(LOGLVL_ERROR, "vdec_core_hw_config failed:%d\n", ret);
-				BUG_ON(1);
+				vdec_pm_klog(LOGLVL_ERROR, "vdec_core_hw_config failed:%d, rolling back vdec_core\n", ret);
+				vdec_clk_rate_config(power_mgr, vdec_get_default_rate(power_mgr->vdec_clk));
+				WARN_ON(regulator_disable(power_mgr->vdec_rg));
+				vdec_clk_disable(power_mgr);
 				goto out;
 			}
 			atomic_inc(&power_mgr->power_count[pd]);
@@ -214,7 +215,6 @@ int vdec_power_on(vdec_power_mgr *power_mgr, vdec_power_domain_e pd) {
 			ret = regulator_enable(power_mgr->subsys_rg);
 			if (ret) {
 				vdec_pm_klog(LOGLVL_ERROR, "Failed to enable vdec_subsys_rg regulator: %d\n", ret);
-				BUG_ON(1);
 				goto out;
 			}
 			ret = vdec_subsys_hw_init(power_mgr);
@@ -268,7 +268,11 @@ void vdec_power_off(vdec_power_mgr *power_mgr, vdec_power_domain_e pd)
 	int ret;
 	vcmd_mgr_t *vcmd_mgr = NULL;
 	struct hantrovcmd_dev *dev = NULL;
-	WARN_ON(!power_mgr->dev);
+	if (!power_mgr || !power_mgr->dev) {
+		WARN_ON(!power_mgr || !power_mgr->dev);
+		vdec_pm_klog(LOGLVL_ERROR, "power_mgr or dev is NULL!\n");
+		return;
+	}
 	struct hantrodec_dev *dec_dev =  dev_get_drvdata(power_mgr->dev);
 	if (dec_dev == NULL) {
 		vdec_pm_klog(LOGLVL_ERROR, "dev get drvdata is NULL!\n");
@@ -357,15 +361,16 @@ int vdec_force_power_on(vdec_power_mgr *power_mgr, vdec_power_domain_e pd)
 			if (ret) {
 				vdec_pm_klog(LOGLVL_ERROR, "Failed to enable vdec_rg regulator: %d\n", ret);
 				vdec_clk_disable(power_mgr);
-				BUG_ON(1);
 				goto out;
 			}
 			vdec_clk_rate_config(power_mgr, vdec_get_work_rate(power_mgr->vdec_clk));
 
 			ret = vdec_core_hw_config(power_mgr);
 			if (ret) {
-				vdec_pm_klog(LOGLVL_ERROR, "vdec_core_hw_config failed:%d\n", ret);
-				BUG_ON(1);
+				vdec_pm_klog(LOGLVL_ERROR, "vdec_core_hw_config failed:%d, rolling back force vdec_core\n", ret);
+				vdec_clk_rate_config(power_mgr, vdec_get_default_rate(power_mgr->vdec_clk));
+				WARN_ON(regulator_disable(power_mgr->vdec_rg));
+				vdec_clk_disable(power_mgr);
 				goto out;
 			}
 		}
@@ -375,7 +380,6 @@ int vdec_force_power_on(vdec_power_mgr *power_mgr, vdec_power_domain_e pd)
 		ret = regulator_enable(power_mgr->subsys_rg);
 		if (ret) {
 			vdec_pm_klog(LOGLVL_ERROR, "Failed to enable vdec_subsys_rg regulator: %d\n", ret);
-			BUG_ON(1);
 			goto out;
 		}
 		ret = vdec_subsys_hw_init(power_mgr);
@@ -425,7 +429,11 @@ void vdec_force_power_off(vdec_power_mgr *power_mgr, vdec_power_domain_e pd)
 		return;
 	}
 
-	WARN_ON(!power_mgr->dev);
+	if (!power_mgr->dev) {
+		WARN_ON(!power_mgr->dev);
+		vdec_pm_klog(LOGLVL_ERROR, "power_mgr->dev is NULL!\n");
+		return;
+	}
 	dec_dev =  dev_get_drvdata(power_mgr->dev);
 	if (dec_dev == NULL) {
 		vdec_pm_klog(LOGLVL_ERROR, "dev_get_drvdata is NULL\n");

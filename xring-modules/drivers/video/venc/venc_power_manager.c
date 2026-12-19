@@ -227,18 +227,21 @@ void venc_power_off(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 
 	ret = hantroenc_get_vcmdmgr(power_mgr->dev, &vcmd_mgr);
 	if (ret) {
-		venc_pm_klog(LOGLVL_ERROR, "Failed to get venc vcmdmgr\n");
-		return;
+		venc_pm_klog(LOGLVL_WARNING,
+			"venc vcmdmgr unavailable during power off (early probe rollback), continuing regulator/clk teardown\n");
+		vcmd_mgr = NULL;
 	}
 
 	if (pd == POWER_VENC_SUBSYS &&
 		(atomic_read(&power_mgr->power_count[POWER_VENC_SUBSYS]) == 1) &&
 		!power_mgr->is_suspended) {
-		for (i = 0; i < vcmd_mgr->subsys_num; i++) {
-			vdev = &vcmd_mgr->dev_ctx[i];
-			spin_lock_irqsave(vdev->spinlock, flags);
-			vdev->state = VCMD_STATE_POWER_OFF;
-			spin_unlock_irqrestore(vdev->spinlock, flags);
+		if (vcmd_mgr) {
+			for (i = 0; i < vcmd_mgr->subsys_num; i++) {
+				vdev = &vcmd_mgr->dev_ctx[i];
+				spin_lock_irqsave(vdev->spinlock, flags);
+				vdev->state = VCMD_STATE_POWER_OFF;
+				spin_unlock_irqrestore(vdev->spinlock, flags);
+			}
 		}
 		venc_clk_rate_config(power_mgr, venc_get_default_rate(power_mgr->venc_clk));
 		hantroenc_disable_tbu(power_mgr->dev);
@@ -275,17 +278,20 @@ void venc_force_power_off(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 
 	ret = hantroenc_get_vcmdmgr(power_mgr->dev, &vcmd_mgr);
 	if (ret) {
-		venc_pm_klog(LOGLVL_ERROR, "Failed to get venc vcmdmgr\n");
-		return;
+		venc_pm_klog(LOGLVL_WARNING,
+			"venc vcmdmgr unavailable during force power off, continuing regulator/clk teardown\n");
+		vcmd_mgr = NULL;
 	}
 
 	if (pd == POWER_VENC_SUBSYS) {
 		if(regulator_is_enabled(power_mgr->venc_rg)) {
-			for (i = 0; i < vcmd_mgr->subsys_num; i++) {
-				vdev = &vcmd_mgr->dev_ctx[i];
-				spin_lock_irqsave(vdev->spinlock, flags);
-				vdev->state = VCMD_STATE_POWER_OFF;
-				spin_unlock_irqrestore(vdev->spinlock, flags);
+			if (vcmd_mgr) {
+				for (i = 0; i < vcmd_mgr->subsys_num; i++) {
+					vdev = &vcmd_mgr->dev_ctx[i];
+					spin_lock_irqsave(vdev->spinlock, flags);
+					vdev->state = VCMD_STATE_POWER_OFF;
+					spin_unlock_irqrestore(vdev->spinlock, flags);
+				}
 			}
 			venc_clk_rate_config(power_mgr, venc_get_default_rate(power_mgr->venc_clk));
 			hantroenc_disable_tbu(power_mgr->dev);
@@ -348,8 +354,7 @@ int venc_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 		ret = regulator_enable(power_mgr->venc_rg);
 		if (ret) {
 			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc_rg regulator: %d\n", ret);
-			BUG_ON(ret);
-			goto enable_venc_subsys_fail;
+			goto enable_venc_rg_fail;
 		}
 		venc_clk_rate_config(power_mgr, venc_get_work_rate(power_mgr->venc_clk));
 
@@ -360,9 +365,8 @@ int venc_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 		}
 		ret = hantroenc_pm_hw_init(power_mgr->dev);
 		if (ret) {
-			venc_pm_klog(LOGLVL_ERROR, "resume_hw_init failed\n");
-			BUG_ON(ret);
-			goto enable_tbu_fail;
+			venc_pm_klog(LOGLVL_ERROR, "resume_hw_init failed: %d\n", ret);
+			goto hw_init_fail;
 		}
 		for (i = 0; i < vcmd_mgr->subsys_num; i++) {
 			vdev = &vcmd_mgr->dev_ctx[i];
@@ -377,12 +381,11 @@ int venc_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 		ret = regulator_enable(power_mgr->media2_rg);
 		if (ret) {
 			venc_pm_klog(LOGLVL_ERROR, "Failed to enable media2_rg regulator: %d\n", ret);
-			BUG_ON(ret);
 			return ret;
 		}
 		ret = hantroenc_enable_tcu(power_mgr->dev);
 		if (ret) {
-			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc tbu: %d\n", ret);
+			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc tcu: %d\n", ret);
 			goto enable_tcu_fail;
 		}
 	}
@@ -394,12 +397,15 @@ int venc_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 
 	return 0;
 
+hw_init_fail:
+	hantroenc_disable_tbu(power_mgr->dev);
 enable_tbu_fail:
 	venc_clk_rate_config(power_mgr, venc_get_default_rate(power_mgr->venc_clk));
 	regulator_disable(power_mgr->venc_rg);
-enable_venc_subsys_fail:
+enable_venc_rg_fail:
 	venc_clk_disable(power_mgr);
-	hantroenc_disable_tcu(power_mgr->dev);
+	return ret;
+
 enable_tcu_fail:
 	regulator_disable(power_mgr->media2_rg);
 	return ret;
@@ -440,8 +446,7 @@ int venc_force_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 			ret = regulator_enable(power_mgr->venc_rg);
 			if (ret) {
 				venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc_rg regulator: %d\n", ret);
-				BUG_ON(ret);
-				goto enable_venc_subsys_fail;
+				goto enable_venc_rg_fail;
 			}
 			venc_clk_rate_config(power_mgr, venc_get_work_rate(power_mgr->venc_clk));
 			ret = hantroenc_enable_tbu(power_mgr->dev);
@@ -451,9 +456,8 @@ int venc_force_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 			}
 			ret = hantroenc_pm_hw_init(power_mgr->dev);
 			if (ret) {
-				venc_pm_klog(LOGLVL_ERROR, "resume_hw_init failed\n");
-				BUG_ON(ret);
-				goto enable_tbu_fail;
+				venc_pm_klog(LOGLVL_ERROR, "resume_hw_init failed: %d\n", ret);
+				goto hw_init_fail;
 			}
 			for (i = 0; i < vcmd_mgr->subsys_num; i++) {
 				vdev = &vcmd_mgr->dev_ctx[i];
@@ -467,12 +471,11 @@ int venc_force_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 		ret = regulator_enable(power_mgr->media2_rg);
 		if (ret) {
 			venc_pm_klog(LOGLVL_ERROR, "Failed to enable media2_rg regulator: %d\n", ret);
-			BUG_ON(ret);
 			return ret;
 		}
 		ret = hantroenc_enable_tcu(power_mgr->dev);
 		if (ret) {
-			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc tbu: %d\n", ret);
+			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc tcu: %d\n", ret);
 			goto enable_tcu_fail;
 		}
 	}
@@ -483,12 +486,15 @@ int venc_force_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 
 	return 0;
 
+hw_init_fail:
+	hantroenc_disable_tbu(power_mgr->dev);
 enable_tbu_fail:
 	venc_clk_rate_config(power_mgr, venc_get_default_rate(power_mgr->venc_clk));
 	regulator_disable(power_mgr->venc_rg);
-enable_venc_subsys_fail:
+enable_venc_rg_fail:
 	venc_clk_disable(power_mgr);
-	hantroenc_disable_tcu(power_mgr->dev);
+	return ret;
+
 enable_tcu_fail:
 	regulator_disable(power_mgr->media2_rg);
 	return ret;
@@ -519,8 +525,7 @@ int venc_probe_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 		ret = regulator_enable(power_mgr->venc_rg);
 		if (ret) {
 			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc_rg regulator: %d\n", ret);
-			BUG_ON(ret);
-			goto enable_venc_subsys_fail;
+			goto enable_venc_rg_fail;
 		}
 		venc_clk_rate_config(power_mgr, venc_get_work_rate(power_mgr->venc_clk));
 
@@ -536,12 +541,11 @@ int venc_probe_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 		ret = regulator_enable(power_mgr->media2_rg);
 		if (ret) {
 			venc_pm_klog(LOGLVL_ERROR, "Failed to enable media2_rg regulator: %d\n", ret);
-			BUG_ON(ret);
 			return ret;
 		}
 		ret = hantroenc_enable_tcu(power_mgr->dev);
 		if (ret) {
-			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc tbu: %d\n", ret);
+			venc_pm_klog(LOGLVL_ERROR, "Failed to enable venc tcu: %d\n", ret);
 			goto enable_tcu_fail;
 		}
 	}
@@ -553,12 +557,14 @@ int venc_probe_power_on(venc_power_mgr *power_mgr, venc_power_domain_e pd) {
 			atomic_read(&power_mgr->power_count[POWER_VENC_SUBSYS]));
 
 	return 0;
+
 enable_tbu_fail:
 	venc_clk_rate_config(power_mgr, venc_get_default_rate(power_mgr->venc_clk));
 	regulator_disable(power_mgr->venc_rg);
-enable_venc_subsys_fail:
+enable_venc_rg_fail:
 	venc_clk_disable(power_mgr);
-	hantroenc_disable_tcu(power_mgr->dev);
+	return ret;
+
 enable_tcu_fail:
 	regulator_disable(power_mgr->media2_rg);
 	return ret;
@@ -573,6 +579,7 @@ int hantroenc_power_on(venc_power_mgr *pm) {
 	ret = venc_probe_power_on(pm, POWER_MEDIA2_SUBSYS);
 	if (ret) {
 		venc_pm_klog(LOGLVL_ERROR, "Failed to power on media2_subsys: %d\n", ret);
+		mutex_unlock(&pm->pm_lock);
 		return ret;
 	}
 

@@ -7,6 +7,7 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
+#include <linux/kthread.h>
 #include <linux/list.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
@@ -747,7 +748,7 @@ static int mtk_port_open_trb_complete(struct sk_buff *skb)
 	}
 
 out:
-	wake_up_interruptible_all(&port->trb_wq);
+	wake_up_all(&port->trb_wq);
 
 	MTK_INFO(port->port_mngr->ctrl_blk->mdev,
 		 "Open VQ TRB:status:%d, vq:%d, port:%s, tx_mtu:%d, rx_mtu:%d, tx:0x%x, rx:0x%x\n",
@@ -762,7 +763,7 @@ static int mtk_port_close_trb_complete(struct sk_buff *skb)
 	struct trb *trb = (struct trb *)skb->cb;
 	struct mtk_port *port = trb->priv;
 
-	wake_up_interruptible_all(&port->trb_wq);
+	wake_up_all(&port->trb_wq);
 	MTK_INFO(port->port_mngr->ctrl_blk->mdev,
 		 "Close VQ TRB: trb->status:%d, vq:%d, port:%s\n",
 		 trb->status, trb->vqno, port->info.name);
@@ -784,13 +785,14 @@ static int mtk_port_tx_complete(struct sk_buff *skb)
 		port->tx_err_cnt++;
 	}
 
-	wake_up_interruptible_all(&port->trb_wq);
+	wake_up_all(&port->trb_wq);
 	if (kref_read(&trb->kref) == 0) {
 		ccci_h = (struct mtk_ccci_header *)skb->data;
 		MTK_ERR(port->port_mngr->ctrl_blk->mdev, "port %s trb ref count is zero TX header:%08x %08x ",
 			port->info.name, ccci_h->packet_len, ccci_h->status);
 		mtk_ctrl_dump(port->port_mngr->ctrl_blk->mdev);
 		MTK_BUG(port->port_mngr->ctrl_blk->mdev);
+		return 0;
 	}
 
 	kref_put(&trb->kref, mtk_port_trb_free);
@@ -1359,7 +1361,7 @@ int mtk_port_mngr_vq_status_check(struct sk_buff *skb)
 			break;
 		}
 
-		trb->status = -EBUSY;
+		WRITE_ONCE(trb->status, -EBUSY);
 		trb->trb_complete(skb);
 		ret = -EBUSY;
 		break;
@@ -1372,7 +1374,7 @@ int mtk_port_mngr_vq_status_check(struct sk_buff *skb)
 		MTK_INFO(port_mngr->ctrl_blk->mdev,
 			 "VQ(%d) still has %d port, skip to handle close skb\n",
 		trb->vqno, port_mngr->vq_info[trb->vqno].port_cnt);
-		trb->status = -EBUSY;
+		WRITE_ONCE(trb->status, -EBUSY);
 		trb->trb_complete(skb);
 		ret = -EBUSY;
 		break;
@@ -1382,6 +1384,11 @@ int mtk_port_mngr_vq_status_check(struct sk_buff *skb)
 		break;
 	}
 	return ret;
+}
+
+static inline bool mtk_port_kthread_stopping(void)
+{
+	return (current->flags & PF_KTHREAD) && kthread_should_stop();
 }
 
 /**
@@ -1421,16 +1428,22 @@ int mtk_port_vq_enable(struct mtk_port *port)
 		goto end;
 	}
 
-start_wait:
 	/* wait trb done */
-	ret = wait_event_interruptible_timeout(port->trb_wq, trb->status <= 0,
-					       MTK_DFLT_TRB_TIMEOUT);
-	if (ret == -ERESTARTSYS)
-		goto start_wait;
-	else if (!ret)
-		ret = -ETIMEDOUT;
-	else
-		ret = trb->status;
+	{
+		int status;
+
+		ret = wait_event_timeout(port->trb_wq,
+					 READ_ONCE(trb->status) <= 0 ||
+					 mtk_port_kthread_stopping(),
+					 MTK_DFLT_TRB_TIMEOUT);
+		status = READ_ONCE(trb->status);
+		if (status <= 0)
+			ret = status;
+		else if (!ret)
+			ret = -ETIMEDOUT;
+		else
+			ret = -ESHUTDOWN;
+	}
 
 	kref_put(&trb->kref, mtk_port_trb_free);
 
@@ -1477,13 +1490,22 @@ int mtk_port_vq_disable(struct mtk_port *port)
 		goto end;
 	}
 
-start_wait:
-	/* wait trb done (must wait until close vq done) */
-	ret = wait_event_interruptible(port->trb_wq, trb->status <= 0);
-	if (ret == -ERESTARTSYS)
-		goto start_wait;
+	/* wait trb done (bounded to avoid teardown deadlock) */
+	{
+		int status;
 
-	ret = trb->status;
+		ret = wait_event_timeout(port->trb_wq,
+					 READ_ONCE(trb->status) <= 0 ||
+					 mtk_port_kthread_stopping(),
+					 MTK_DFLT_TRB_TIMEOUT);
+		status = READ_ONCE(trb->status);
+		if (status <= 0)
+			ret = status;
+		else if (!ret)
+			ret = -ETIMEDOUT;
+		else
+			ret = -ESHUTDOWN;
+	}
 	kref_put(&trb->kref, mtk_port_trb_free);
 
 end:

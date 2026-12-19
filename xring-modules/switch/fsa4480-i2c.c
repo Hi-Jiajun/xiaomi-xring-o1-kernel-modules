@@ -109,8 +109,10 @@ struct fsa4480_priv {
 	int gpio_irq;
 	int lpd_irq;
 	struct delayed_work lpd_irq_work;
+	struct mutex lpd_lock;
 	int start_det_flag;
 	bool support_lpd;
+	bool lpd_active;
 };
 
 struct fsa4480_reg_val {
@@ -881,29 +883,35 @@ static int audio_sw_switch_mode(enum SWITCH_STATUS val)
 	return 0;
 }
 
-static int mca_set_lpd_enable(bool en)
+static int mca_set_lpd_enable(struct fsa4480_priv *fsa_priv, bool en)
 {
 	int ret = 0;
-	u32 lpd_enable;
+	u32 lpd_enable = 0;
+
+	if (!fsa_priv || !fsa_priv->regmap)
+		return -ENODEV;
 
 	if (en)
-		ret |= regmap_write(globol_priv_data->regmap, FSA4480_FUNC_CTL0, 0x4A); //0x12 write 0x4A
+		ret |= regmap_write(fsa_priv->regmap, FSA4480_FUNC_CTL0, 0x4A); //0x12 write 0x4A
 	else
-		ret |= regmap_write(globol_priv_data->regmap, FSA4480_FUNC_CTL0, 0x48); //0x12 write 0x48
+		ret |= regmap_write(fsa_priv->regmap, FSA4480_FUNC_CTL0, 0x48); //0x12 write 0x48
 	if (ret)
 		mca_log_err("%s:failed", __func__);
 
-	ret = regmap_read(globol_priv_data->regmap, FSA4480_FUNC_CTL0, &lpd_enable);
+	ret = regmap_read(fsa_priv->regmap, FSA4480_FUNC_CTL0, &lpd_enable);
 	mca_log_info("%s:is %d, 0x12 reg = 0x%x\n", __func__, en, lpd_enable);
 	return ret;
 }
 
-static int mca_get_lpd_enable(int *lpd_en_status)
+static int mca_get_lpd_enable(struct fsa4480_priv *fsa_priv, int *lpd_en_status)
 {
 	int ret = 0;
-	u32 lpd_en_reg;
+	u32 lpd_en_reg = 0;
 
-	ret = regmap_read(globol_priv_data->regmap, FSA4480_FUNC_CTL0, &lpd_en_reg);
+	if (!fsa_priv || !fsa_priv->regmap || !lpd_en_status)
+		return -ENODEV;
+
+	ret = regmap_read(fsa_priv->regmap, FSA4480_FUNC_CTL0, &lpd_en_reg);
 	if (!ret) {
 		*lpd_en_status = lpd_en_reg & BIT(1);
 		mca_log_info("%s:get 0x12 reg = 0x%x, lpd_en = %d\n", __func__, lpd_en_reg, *lpd_en_status);
@@ -913,12 +921,15 @@ static int mca_get_lpd_enable(int *lpd_en_status)
 	return ret;
 }
 
-static int mca_get_lpd_trigger_status(int *lpd_tirgger_status)
+static int mca_get_lpd_trigger_status(struct fsa4480_priv *fsa_priv, int *lpd_tirgger_status)
 {
 	int ret = 0;
-	u32 lpd_trigger_reg;
+	u32 lpd_trigger_reg = 0;
 
-	ret = regmap_read(globol_priv_data->regmap, FSA4480_SYS_FLG, &lpd_trigger_reg);
+	if (!fsa_priv || !fsa_priv->regmap || !lpd_tirgger_status)
+		return -ENODEV;
+
+	ret = regmap_read(fsa_priv->regmap, FSA4480_SYS_FLG, &lpd_trigger_reg);
 	if (!ret) {
 		*lpd_tirgger_status = lpd_trigger_reg & BIT(1);
 		mca_log_info("%s:get 0x18 reg = 0x%x, lpd trigger = %d\n", __func__, lpd_trigger_reg, *lpd_tirgger_status);
@@ -929,12 +940,15 @@ static int mca_get_lpd_trigger_status(int *lpd_tirgger_status)
 	return ret;
 }
 
-static int mca_check_lpd_ovp(void)
+static int mca_check_lpd_ovp(struct fsa4480_priv *fsa_priv)
 {
 	int ret = 0;
-	u32 lpd_ovp_flg;
+	u32 lpd_ovp_flg = 0;
 
-	ret = regmap_read(globol_priv_data->regmap, FSA4480_OVP_FLG, &lpd_ovp_flg);
+	if (!fsa_priv || !fsa_priv->regmap)
+		return -ENODEV;
+
+	ret = regmap_read(fsa_priv->regmap, FSA4480_OVP_FLG, &lpd_ovp_flg);
 	if (!ret)
 		mca_log_info("get lpd ovp flag = 0x%x\n", lpd_ovp_flg);
 	else
@@ -942,43 +956,83 @@ static int mca_check_lpd_ovp(void)
 	return ret;
 }
 
+static void fsa4480_report_lpd_uevent(int lpd_status)
+{
+	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
+	struct mca_event_notify_data event_data = { 0 };
+	int len;
+
+	len = snprintf(event, sizeof(event), "LPD_STATUS=%d", lpd_status ? 1 : 0);
+	event_data.event = event;
+	event_data.event_len = len;
+	mca_event_report_uevent(&event_data);
+}
+
 int mca_lpd_get_reg(enum lpd_attr_list LPD, int *reg)
 {
+	struct fsa4480_priv *fsa_priv = READ_ONCE(globol_priv_data);
 	int ret = 0;
 
-	if (!globol_priv_data || !reg)
+	if (!fsa_priv || !reg)
 		return -ENODEV;
 
 	switch (LPD) {
 	case LPD_PROP_SBU1:
-		regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_SBU1, reg);
+		regmap_read(fsa_priv->regmap, FSA4480_DETM_V_SBU1, reg);
 		mca_log_info("get sbu1 = %d\n", *reg);
 		break;
 	case LPD_PROP_SBU2:
-		regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_SBU2, reg);
+		regmap_read(fsa_priv->regmap, FSA4480_DETM_V_SBU2, reg);
 		mca_log_info("get sbu2 = %d\n", *reg);
 		break;
 	case LPD_PROP_DP:
-		regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_DPR, reg);
+		regmap_read(fsa_priv->regmap, FSA4480_DETM_V_DPR, reg);
 		mca_log_info("get dp = %d\n", *reg);
 		break;
 	case LPD_PROP_DM:
-		regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_DNL, reg);
+		regmap_read(fsa_priv->regmap, FSA4480_DETM_V_DNL, reg);
 		mca_log_info("get dm = %d\n", *reg);
 		break;
 	case LPD_PROP_CC1:
 	case LPD_PROP_CC2:
-		regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_CCIN, reg);
+		regmap_read(fsa_priv->regmap, FSA4480_DETM_V_CCIN, reg);
 		mca_log_info("get cc = %d\n", *reg);
 		break;
 	case LPD_PROP_EN:
-		mca_get_lpd_enable(reg);
+		ret = mca_get_lpd_enable(fsa_priv, reg);
 		mca_log_info("get lpd en = %d\n", *reg);
 		break;
-	case LPD_PROP_STATUS:
-		mca_get_lpd_trigger_status(reg);
-		mca_log_info("get lpd status = %d\n", *reg);
+	case LPD_PROP_STATUS: {
+		bool newly_latched = false;
+		int raw_trig = 0;
+
+		mutex_lock(&fsa_priv->lpd_lock);
+		if (fsa_priv->lpd_active) {
+			*reg = 1;
+		} else if (fsa_priv->start_det_flag) {
+			ret = mca_get_lpd_trigger_status(fsa_priv, &raw_trig);
+			if (!ret && raw_trig) {
+				fsa_priv->lpd_active = true;
+				newly_latched = true;
+				*reg = 1;
+			} else {
+				*reg = 0;
+			}
+		} else {
+			*reg = 0;
+		}
+		mutex_unlock(&fsa_priv->lpd_lock);
+		if (newly_latched) {
+			int lpd_status = 1;
+
+			mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+				MCA_EVENT_LPD_STATUS_CHANGE, &lpd_status);
+			fsa4480_report_lpd_uevent(1);
+		}
+		mca_log_info("get lpd status = %d (latched=%d)\n", *reg,
+			newly_latched || (*reg != 0));
 		break;
+	}
 	default:
 		break;
 	}
@@ -986,33 +1040,36 @@ int mca_lpd_get_reg(enum lpd_attr_list LPD, int *reg)
 }
 EXPORT_SYMBOL(mca_lpd_get_reg);
 
-static int mca_get_pin_val(void)
+static int mca_get_pin_val(struct fsa4480_priv *fsa_priv)
 {
 	int ret = 0;
-	u32 sbu1_reg;
-	u32 sbu2_reg;
-	u32 dpr_reg;
-	u32 dpl_reg;
-	u32 cc_reg;
-	u32 en_reg;
-	u32 mult_pin_det;
-	u32 inter_time;
-	u32 current_source_en;
-	u32 lpd_en_status;
-	u32 volt_th;
+	u32 sbu1_reg = 0;
+	u32 sbu2_reg = 0;
+	u32 dpr_reg = 0;
+	u32 dpl_reg = 0;
+	u32 cc_reg = 0;
+	u32 en_reg = 0;
+	u32 mult_pin_det = 0;
+	u32 inter_time = 0;
+	u32 current_source_en = 0;
+	u32 lpd_en_status = 0;
+	u32 volt_th = 0;
 
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_SBU1, &sbu1_reg);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_SBU2, &sbu2_reg);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_DPR, &dpr_reg);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_DNL, &dpl_reg);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DETM_V_CCIN, &cc_reg);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_FUNC_CTL0, &en_reg);
+	if (!fsa_priv || !fsa_priv->regmap)
+		return -ENODEV;
 
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_FUNC_CTL1, &mult_pin_det);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DET_CTL1, &inter_time);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DET_CTL0, &current_source_en);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_FUNC_CTL0, &lpd_en_status);
-	ret |= regmap_read(globol_priv_data->regmap, FSA4480_DET_V_TH, &volt_th);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DETM_V_SBU1, &sbu1_reg);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DETM_V_SBU2, &sbu2_reg);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DETM_V_DPR, &dpr_reg);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DETM_V_DNL, &dpl_reg);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DETM_V_CCIN, &cc_reg);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_FUNC_CTL0, &en_reg);
+
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_FUNC_CTL1, &mult_pin_det);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DET_CTL1, &inter_time);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DET_CTL0, &current_source_en);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_FUNC_CTL0, &lpd_en_status);
+	ret |= regmap_read(fsa_priv->regmap, FSA4480_DET_V_TH, &volt_th);
 
 	if (ret) {
 		mca_log_err("get reg failed\n");
@@ -1057,10 +1114,28 @@ static int mca_get_lpd_event_cb(struct notifier_block *nb,
 		mca_queue_delayed_work(&fsa_priv->lpd_irq_work, msecs_to_jiffies(2000));
 		break;
 	case MCA_EVENT_USB_DISCONNECT:
-		globol_priv_data->start_det_flag = false;
+		/* Cancel pending/in-flight lpd_irq_work BEFORE clearing start_det_flag
+		 * and lpd_active so a late work tick cannot re-arm detection after unplug.
+		 */
 		cancel_delayed_work_sync(&fsa_priv->lpd_irq_work);
-		mca_set_lpd_enable(false);
-		mca_get_pin_val();
+		if (READ_ONCE(globol_priv_data)) {
+			bool was_active;
+
+			mutex_lock(&fsa_priv->lpd_lock);
+			was_active = fsa_priv->lpd_active;
+			fsa_priv->start_det_flag = false;
+			fsa_priv->lpd_active = false;
+			mca_set_lpd_enable(fsa_priv, false);
+			mca_get_pin_val(fsa_priv);
+			mutex_unlock(&fsa_priv->lpd_lock);
+			if (was_active) {
+				int lpd_status = 0;
+
+				mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+					MCA_EVENT_LPD_STATUS_CHANGE, &lpd_status);
+				fsa4480_report_lpd_uevent(0);
+			}
+		}
 		mca_log_info("end lpd\n");
 		break;
 	default:
@@ -1071,18 +1146,41 @@ static int mca_get_lpd_event_cb(struct notifier_block *nb,
 
 static irqreturn_t fsa4480_irq_handler(int irq, void *dev_id)
 {
-	int int_status_reg_18;
-	int lpd_status;
+	struct fsa4480_priv *fsa_priv = READ_ONCE(globol_priv_data);
+	int int_status_reg_18 = 0;
+	bool notify_lpd = false;
 
 	mca_log_info("%s: trigger\n", __func__);
-	mca_check_lpd_ovp();
-	mca_get_lpd_trigger_status(&int_status_reg_18);
-
-	if (!globol_priv_data->start_det_flag)
+	if (!fsa_priv)
 		return IRQ_HANDLED;
-	mca_get_pin_val();
-	lpd_status = 1;
-	mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, MCA_EVENT_LPD_STATUS_CHANGE, &lpd_status);
+
+	mutex_lock(&fsa_priv->lpd_lock);
+	mca_check_lpd_ovp(fsa_priv);
+	mca_get_lpd_trigger_status(fsa_priv, &int_status_reg_18);
+
+	if (!fsa_priv->start_det_flag) {
+		mutex_unlock(&fsa_priv->lpd_lock);
+		return IRQ_HANDLED;
+	}
+	if (!int_status_reg_18) {
+		mutex_unlock(&fsa_priv->lpd_lock);
+		mca_log_info("%s: non-LPD irq ignored\n", __func__);
+		return IRQ_HANDLED;
+	}
+	mca_get_pin_val(fsa_priv);
+	if (!fsa_priv->lpd_active) {
+		fsa_priv->lpd_active = true;
+		notify_lpd = true;
+	}
+	mutex_unlock(&fsa_priv->lpd_lock);
+
+	if (notify_lpd) {
+		int lpd_status = 1;
+
+		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+			MCA_EVENT_LPD_STATUS_CHANGE, &lpd_status);
+		fsa4480_report_lpd_uevent(1);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -1104,8 +1202,8 @@ static int mca_init_gpio_irq(struct fsa4480_priv *fsa_priv)
 	}
 
 	fsa_priv->lpd_irq = gpio_to_irq(fsa_priv->gpio_irq);
-	if (fsa_priv->lpd_irq < 0) {
-		mca_log_err("%s:lpd get gpio irq failed\n", __func__);
+	if (fsa_priv->lpd_irq <= 0) {
+		mca_log_err("%s:lpd get gpio irq failed (%d)\n", __func__, fsa_priv->lpd_irq);
 		return -EINVAL;
 	}
 
@@ -1121,26 +1219,37 @@ static int mca_init_gpio_irq(struct fsa4480_priv *fsa_priv)
 
 static void mca_lpd_irq_workfunc(struct work_struct *work)
 {
+	struct fsa4480_priv *fsa_priv =
+		container_of(to_delayed_work(work), struct fsa4480_priv, lpd_irq_work);
 	static int real_type = XM_CHARGER_TYPE_UNKNOW;
 	int lpd_status_reg;
+
+	if (!READ_ONCE(globol_priv_data) || !fsa_priv)
+		return;
 
 	platform_class_buckchg_ops_get_real_type(MAIN_BUCK_CHARGER, &real_type);
 	mca_log_info("lpd get charge type = %d\n", real_type);
 
 	if ((real_type == XM_CHARGER_TYPE_PD) || (real_type == XM_CHARGER_TYPE_PPS)
 		|| (real_type == XM_CHARGER_TYPE_DCP) || (real_type == XM_CHARGER_TYPE_HVDCP2)) {
-		globol_priv_data->start_det_flag = false;
-		mca_check_lpd_ovp();
-		mca_get_lpd_trigger_status(&lpd_status_reg);
-		mca_set_lpd_enable(true);
+		mutex_lock(&fsa_priv->lpd_lock);
+		fsa_priv->start_det_flag = false;
+		mca_check_lpd_ovp(fsa_priv);
+		mca_get_lpd_trigger_status(fsa_priv, &lpd_status_reg);
+		mca_set_lpd_enable(fsa_priv, true);
+		mutex_unlock(&fsa_priv->lpd_lock);
 		msleep(1000);
-		mca_set_lpd_enable(false);
-		globol_priv_data->start_det_flag = true;
-		mca_check_lpd_ovp();
-		mca_get_lpd_trigger_status(&lpd_status_reg);
-		mca_set_lpd_enable(true);
+		mutex_lock(&fsa_priv->lpd_lock);
+		mca_set_lpd_enable(fsa_priv, false);
+		fsa_priv->start_det_flag = true;
+		mca_check_lpd_ovp(fsa_priv);
+		mca_get_lpd_trigger_status(fsa_priv, &lpd_status_reg);
+		mca_set_lpd_enable(fsa_priv, true);
+		mutex_unlock(&fsa_priv->lpd_lock);
 		msleep(1000);
-		mca_get_pin_val();
+		mutex_lock(&fsa_priv->lpd_lock);
+		mca_get_pin_val(fsa_priv);
+		mutex_unlock(&fsa_priv->lpd_lock);
 		mca_log_info("start lpd detect\n");
 	} else
 		mca_log_info("charge type don't match can't start lpd\n");
@@ -1297,6 +1406,7 @@ static int fsa4480_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	memset(fsa_priv, 0, sizeof(struct fsa4480_priv));
+	mutex_init(&fsa_priv->lpd_lock);
 	globol_priv_data = fsa_priv;
 	fsa_priv->dev = &i2c->dev;
 	fsa_priv->regmap = devm_regmap_init_i2c(i2c, &fsa4480_regmap_config);
@@ -1374,14 +1484,16 @@ static int fsa4480_probe(struct i2c_client *i2c)
 	ret = mca_init_gpio_irq(fsa_priv);
 	if (ret) {
 		mca_log_err("request lpd irq gpio failed\n");
+		rc = ret;
 		goto err_data;
 	}
 
-	enable_irq_wake(fsa_priv->lpd_irq);
-	if (!fsa_priv->lpd_irq) {
+	if (fsa_priv->lpd_irq <= 0) {
 		mca_log_err("get lpd irq: failed %d\n", fsa_priv->lpd_irq);
+		rc = -EINVAL;
 		goto err_data;
 	}
+	enable_irq_wake(fsa_priv->lpd_irq);
 
 	ret = mca_lpd_init_reg(fsa_priv);
 	if (ret)
@@ -1389,13 +1501,13 @@ static int fsa4480_probe(struct i2c_client *i2c)
 	else
 		mca_log_info("init reg successful\n");
 
+	INIT_DELAYED_WORK(&fsa_priv->lpd_irq_work, mca_lpd_irq_workfunc);
 	fsa_priv->lpd_nb.notifier_call = mca_get_lpd_event_cb;
 	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT, &fsa_priv->lpd_nb);
 	if (ret)
 		mca_log_err("register lpd notify failed\n");
 	else
 		mca_log_info("register lpd notify successful\n");
-	INIT_DELAYED_WORK(&fsa_priv->lpd_irq_work, mca_lpd_irq_workfunc);
 	/*end*/
 
 EXIT_LPD_INIT:
@@ -1419,6 +1531,9 @@ EXIT_LPD_INIT:
 	return 0;
 
 err_data:
+	if (globol_priv_data == fsa_priv)
+		WRITE_ONCE(globol_priv_data, NULL);
+	mutex_destroy(&fsa_priv->lpd_lock);
 	return rc;
 }
 
@@ -1434,6 +1549,10 @@ static void fsa4480_remove(struct i2c_client *i2c)
 	timer_shutdown_sync(&delay_init_timer);
 	cancel_work_sync(&fsa_priv->delay_init_work);
 	if (fsa_priv->support_lpd) {
+		if (fsa_priv->lpd_irq > 0) {
+			disable_irq_wake(fsa_priv->lpd_irq);
+			disable_irq(fsa_priv->lpd_irq);
+		}
 		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT, &fsa_priv->lpd_nb);
 		cancel_delayed_work_sync(&fsa_priv->lpd_irq_work);
 	}
@@ -1444,6 +1563,7 @@ static void fsa4480_remove(struct i2c_client *i2c)
 	cancel_work_sync(&fsa_priv->usbc_analog_work);
 	pm_relax(fsa_priv->dev);
 	mutex_destroy(&fsa_priv->notification_lock);
+	mutex_destroy(&fsa_priv->lpd_lock);
 	dev_set_drvdata(&i2c->dev, NULL);
 
 }

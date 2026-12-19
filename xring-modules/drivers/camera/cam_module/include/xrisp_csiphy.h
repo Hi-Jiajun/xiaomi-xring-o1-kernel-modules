@@ -17,6 +17,8 @@ struct csiphy_dev {
 	struct cam_hw_info   *hw_info;
 	struct mutex         mlock;
 	atomic_t             power_cnt;
+	phys_addr_t          aoc_reg_base;
+	size_t               aoc_reg_size;
 };
 
 #endif /* XRISP_CSIPHY_H */

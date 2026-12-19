@@ -226,6 +226,9 @@ static int xrisp_csiphy_probe(struct platform_device *pdev)
 	int ret;
 	struct csiphy_dev *csiphy;
 
+	if (pdev->num_resources == 0 || !pdev->resource)
+		return -ENODEV;
+
 	csiphy = devm_kzalloc(&pdev->dev, sizeof(struct csiphy_dev), GFP_KERNEL);
 	if (XRISP_CHECK_NULL_RETURN_INT(csiphy)) {
 		XRISP_PR_ERROR("csiphy is null");
@@ -233,6 +236,8 @@ static int xrisp_csiphy_probe(struct platform_device *pdev)
 	}
 
 	csiphy->dev = &pdev->dev;
+	csiphy->aoc_reg_base = pdev->resource[0].start;
+	csiphy->aoc_reg_size = resource_size(&pdev->resource[0]);
 
 	ret = xrisp_csiphy_dts_parse(csiphy);
 	if (ret) {
@@ -257,7 +262,7 @@ static int xrisp_csiphy_probe(struct platform_device *pdev)
 
 	if (csiphy->hw_info != NULL) {
 		if (csiphy->hw_info->has_aoc)
-			xrisp_power_sync_init(csiphy->dev);
+			xrisp_power_sync_init(csiphy);
 	}
 	platform_set_drvdata(pdev, csiphy);
 	g_csiphy = csiphy;

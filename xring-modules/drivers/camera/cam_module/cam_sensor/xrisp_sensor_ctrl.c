@@ -147,6 +147,7 @@ static int xrisp_gpio_request_array(const struct xrisp_gpio_entry *array, size_t
 	for (i = 0; i < num; i++) {
 		err = gpio_request_one(array[i].gpio, array[i].flags, array[i].label);
 		if (err) {
+			XRISP_PR_ERROR("gpio request %d fail ret = %d.", array[i].gpio, err);
 			while (i--)
 				gpio_free(array[i].gpio);
 			return err;
@@ -1108,18 +1109,20 @@ int xrisp_sensor_power_down(struct xrisp_sensor_power_ctrl *ctrl)
 		if (ret)
 			XRISP_PR_ERROR("disable csiphy failed.");
 	}
-	if (ret == PARKLENS_RETURN)
+	if (ret == PARKLENS_RETURN) {
 		ret = 0;
+	} else {
+		if (xrisp_sensor_get_has_aoc_status()) {
+			if (hw_info->is_aoc_cam)
+				xrisp_power_sync_clear(XRISP_AOC_AP_FRONT_MASKBIT);
+			xrisp_power_sync_clear(XRISP_AOC_AP_POWER_MASKBIT);
+		}
+	}
 	XRISP_PR_INFO("camid:%d type:%d aon flag:%d is_probe_event:%d power down success.",
 		ctrl->sensor_id, type, ctrl->aon_boot_scene, ctrl->is_probe_event);
 
 	if (type == POWER_TYPE_SENSOR && (!ctrl->aon_boot_scene && !ctrl->is_probe_event))
 		xrisp_privacy_reminder_led_disable();
-	if (xrisp_sensor_get_has_aoc_status()) {
-		if (hw_info->is_aoc_cam)
-			xrisp_power_sync_clear(XRISP_AOC_AP_FRONT_MASKBIT);
-		xrisp_power_sync_clear(XRISP_AOC_AP_POWER_MASKBIT);
-	}
 
 	return ret;
 }
@@ -1159,8 +1162,10 @@ int xrisp_sensor_power_down_force(uint32_t sensor_id, enum cam_power_type type)
 	gpio_seq = &cam_pm->power_info.gpio_seq;
 	power_record = &cam_pm->power_info.power_record[type];
 
+	mutex_lock(&cam_pm->mlock);
 	if (atomic_read(&power_record->power_cnt) == 0) {
 		ret = 0;
+		mutex_unlock(&cam_pm->mlock);
 		goto power_settings_free;
 	} else {
 		XRISP_PR_DEBUG("cam id:%d type:%d power count:%d.",
@@ -1168,7 +1173,6 @@ int xrisp_sensor_power_down_force(uint32_t sensor_id, enum cam_power_type type)
 		atomic_set(&power_record->power_cnt, 0);
 	}
 
-	mutex_lock(&cam_pm->mlock);
 	ret = xrisp_sensor_core_power_down(hw_info, gpio_seq,
 		power_record->count, power_record->power_settings, 1);
 	if (ret)

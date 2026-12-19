@@ -13,6 +13,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/regulator/consumer.h>
 #include "dp_power.h"
 #include "dp_display.h"
 #include "dpu_hw_common.h"
@@ -22,11 +23,24 @@ static int dp_power_on(struct dp_power *power)
 	struct dp_hw_sctrl *hw_sctrl = power->hw_sctrl;
 	struct dp_hw_ctrl *hw_ctrl = power->hw_ctrl;
 	struct arm_smccc_res res = {0};
+	int ret;
+
+	if (power->state == DP_POWER_STATE_ON) {
+		DP_INFO("dptx hardware module is already powered-on\n");
+		return 0;
+	}
+
+	ret = regulator_enable(power->media1_supply);
+	if (ret) {
+		DP_ERROR("failed to enable media1 regulator, ret %d\n", ret);
+		return ret;
+	}
 
 	arm_smccc_smc(FID_BL31_DPU_DP_POWER_ENABLE,
 			SMC_ID_POWER_ON, 0, 0, 0, 0, 0, 0, &res);
 	if (res.a0) {
-		DP_ERROR("failed to power on dptx controller\n");
+		DP_ERROR("failed to power on dptx controller, smc ret %ld\n", res.a0);
+		regulator_disable(power->media1_supply);
 		return -EBUSY;
 	}
 
@@ -49,11 +63,17 @@ static void dp_power_off(struct dp_power *power)
 {
 	struct arm_smccc_res res = {0};
 
+	if (power->state == DP_POWER_STATE_OFF) {
+		DP_INFO("dptx hardware module is already powered-off\n");
+		return;
+	}
+
 	arm_smccc_smc(FID_BL31_DPU_DP_POWER_ENABLE,
 			SMC_ID_POWER_OFF, 0, 0, 0, 0, 0, 0, &res);
 	if (res.a0)
-		DP_ERROR("failed to power off dptx controller\n");
+		DP_ERROR("failed to power off dptx controller, smc ret %ld\n", res.a0);
 
+	regulator_disable(power->media1_supply);
 	power->state = DP_POWER_STATE_OFF;
 	DP_INFO("dptx hardware module is powered-off\n");
 }
@@ -89,16 +109,26 @@ static struct dp_power_funcs dp_power_funcs = {
 	.lpm_disable    = dp_power_lpm_disable,
 };
 
-int dp_power_init(struct dp_display *display, struct dp_power **power)
+int dp_power_init(struct dp_display *display, struct device *dev,
+		struct dp_power **power)
 {
 	struct dp_power *power_priv;
+	struct regulator *media1;
 
 	power_priv = kzalloc(sizeof(*power_priv), GFP_KERNEL);
 	if (ZERO_OR_NULL_PTR(power_priv))
 		return -ENOMEM;
 
-	power_priv->display    = display;
-	power_priv->hw_sctrl   = display->hw_modules.hw_sctrl;
+	media1 = devm_regulator_get(dev, "media1");
+	if (IS_ERR(media1)) {
+		DP_ERROR("failed to get supply media1, ret %ld\n", PTR_ERR(media1));
+		kfree(power_priv);
+		return -EBUSY;
+	}
+
+	power_priv->display       = display;
+	power_priv->media1_supply = media1;
+	power_priv->hw_sctrl      = display->hw_modules.hw_sctrl;
 	power_priv->hw_ctrl    = display->hw_modules.hw_ctrl;
 	power_priv->funcs      = &dp_power_funcs;
 	power_priv->hw_hss1    = dp_hw_hss1_init();

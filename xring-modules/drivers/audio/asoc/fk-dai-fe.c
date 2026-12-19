@@ -764,7 +764,7 @@ const struct snd_soc_dai_ops fk_fe_hf_dai_ops = {
 };
 
 static const struct snd_soc_component_driver fk_fe_dai_component = {
-	.name		= "fk-dai-fe",
+	.name		= "xr-dai-fe",
 };
 
 static struct snd_soc_dai_driver fk_fe_dais[] = {
@@ -1256,7 +1256,7 @@ static struct platform_driver fk_fe_dai_driver = {
 	.probe  = fk_fe_dai_dev_probe,
 	.remove = fk_fe_dai_dev_remove,
 	.driver = {
-		.name = "fk-dai-fe",
+		.name = "xr-dai-fe",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_dai_fe_dt_match,
 		.suppress_bind_attrs = true,

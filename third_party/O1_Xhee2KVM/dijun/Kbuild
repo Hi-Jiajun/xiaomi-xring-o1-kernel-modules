@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# xhee2kvm (dijun minimal safe port): KVM user ABI on top of XRING XHEE.
+#
+# Compile-time cropped subsystems (excluded from link and symbol table):
+#   - hwtick.o : SoC dw_timer0..3 probing/reset/clk/IRQ takeover
+#   - gic.o    : host GICD mapping, SPI priority & active-IRQ mending
+#   - idle.o   : host Perf counters, AMU reads (ERRATUM_3821522), PM QoS
+#   - pmu.o    : guest PMUv3 / host PMU register switching
+# Also compiled out inside main.c / mem.c / timer.c / cpu.c:
+#   - hyplog   : DFX reserved memory MEMREMAP_WB overlap & /proc/xhee_kvm_hyplog
+#   - udmabuf  : global /sys/module/udmabuf/parameters/list_limit mutation
+#   - thp/mlock: VMA VM_HUGEPAGE/VM_LOCKED & mm->locked_vm mutation
+#   - stand_aside & debug hardware callbacks (aside_test/gap_test/call_test)
+#   - beyond_cpuset: forcing vCPU affinity outside task's cpuset
+
+obj-m := xhee2kvm.o
+
+xhee2kvm-y := main.o boot.o mem.o fdt.o vcpu.o cpu.o irq.o sgic.o timer.o stub.o sve.o
+
+ccflags-y += -DXK_DIJUN_MINIMAL=1 -DXK_DIJUN_PORT_REV='"dijun-minimal-r1"'
+ccflags-y += -fmacro-prefix-map=$(src)/= -fmacro-prefix-map=$(srctree)/= -fno-ident
+
+ifneq ($(XK_ABI),)
+xhee2kvm-y += abi-check.o
+CFLAGS_abi-check.o += -DXK_ABI_HEADER='"$(XK_ABI)"'
+endif

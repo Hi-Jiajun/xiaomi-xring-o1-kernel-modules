@@ -988,12 +988,12 @@ void halSetFWOwn(struct ADAPTER *prAdapter, u_int8_t fgEnableGlobalInt)
 #endif /* CFG_MTK_WIFI_PCIE_SUPPORT */
 #endif /* CFG_MTK_WIFI_PCIE_CONFIG_SPACE_ACCESS_DBG */
 
-		/* call from ICS log not print in default */
-		if (prHifInfo->u4WakeupIntSta & BIT(15))
+		/* Routine FW OWN success logs at TRACE; retain failures as rate-limited WARN */
+		if (fgResult || (prHifInfo->u4WakeupIntSta & BIT(15)))
 			DBGLOG(INIT, TRACE, "FW OWN:%u, IntSta:0x%08x\n",
 			fgResult, prHifInfo->u4WakeupIntSta);
 		else
-			DBGLOG(INIT, INFO, "FW OWN:%u, IntSta:0x%08x\n",
+			DBGLOG_LIMITED(INIT, WARN, "FW OWN:%u, IntSta:0x%08x\n",
 			fgResult, prHifInfo->u4WakeupIntSta);
 		prHifInfo->u4WakeupIntSta = 0;
 	}
@@ -6566,7 +6566,7 @@ static void halDumpMsduReportStats(struct ADAPTER *prAdapter)
 	pos += kalSnprintf(buf + pos, u4BufferSize - pos, "Txfail:%u",
 			report->u4TxFail);
 
-	DBGLOG(HAL, INFO, "%s", buf);
+	DBGLOG(HAL, TRACE, "%s", buf);
 	kalMemFree(buf, VIR_MEM_TYPE, u4BufferSize);
 #endif
 }
@@ -7005,7 +7005,7 @@ void halDumpHifStats(struct ADAPTER *prAdapter)
 		GLUE_GET_REF_CNT(prHifInfo->rNapiDev.u4DrvOwnCnt));
 #endif /* CFG_SUPPORT_HIF_RX_NAPI */
 
-	DBGLOG(HAL, INFO, "%s\n", buf);
+	DBGLOG(HAL, TRACE, "%s\n", buf);
 	kalMemFree(buf, VIR_MEM_TYPE, u4BufferSize);
 
 #if (CFG_WFD_SCC_BALANCE_SUPPORT == 1)

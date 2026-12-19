@@ -915,7 +915,7 @@ static int pd_get_pd_active(int *pd_active, void *data)
 		return -EINVAL;
 
 	*pd_active = info->pd_active;
-    mca_log_err("[%s] get pd active vaule = %d\n", __func__, *pd_active);
+    mca_log_debug("[%s] get pd active vaule = %d\n", __func__, *pd_active);
 	return ret;
 }
 

@@ -55,13 +55,13 @@ static ssize_t lpd_sysfs_store(struct device *dev,
 
 struct mca_sysfs_attr_info lpd_sysfs_field_tbl[] = {
 	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_EN, enable),
-	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_STATUS, lpd_status),
+	mca_sysfs_attr_ro(lpd_sysfs, 0444, LPD_PROP_STATUS, lpd_status),
 	mca_sysfs_attr_rw(lpd_sysfs, 0664, LPD_PROP_SBU1, sbu1),
 	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_SBU2, sbu2),
 	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_CC1, cc1),
 	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_CC2, cc2),
 	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_DP, dp),
-	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_DP, dm),
+	mca_sysfs_attr_ro(lpd_sysfs, 0440, LPD_PROP_DM, dm),
 	mca_sysfs_attr_rw(lpd_sysfs, 0664, LPD_PROP_CHARGING, lpd_charging),
 	mca_sysfs_attr_rw(lpd_sysfs, 0664, LPD_PROP_CONTROL, lpd_control),
 	mca_sysfs_attr_rw(lpd_sysfs, 0664, LPD_PROP_UART_CONTROL, uart_control),
@@ -82,61 +82,64 @@ static ssize_t lpd_sysfs_show(struct device *dev,
 	ssize_t count = 0;
 	struct mca_lpd_dev *lpd = dev_get_drvdata(dev);
 	int temp = 0;
+	int ret = 0;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		lpd_sysfs_field_tbl, LPD_SYSFS_ATTRS_SIZE);
 	if (!attr_info)
-		return -1;
+		return -EINVAL;
+
+	if (!lpd) {
+		mca_log_err("%s dev_driverdata is null\n", __func__);
+		return -ENODEV;
+	}
 
 	switch (attr_info->sysfs_attr_name) {
 	case LPD_PROP_EN:
-		(void)platform_class_buckchg_ops_get_lpd_enable(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_enable(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_STATUS:
-		(void)platform_class_buckchg_ops_get_lpd_status(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_status(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_SBU1:
-		(void)platform_class_buckchg_ops_get_lpd_sbu1(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_sbu1(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_SBU2:
-		(void)platform_class_buckchg_ops_get_lpd_sbu2(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_sbu2(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_CC1:
-		(void)platform_class_buckchg_ops_get_lpd_cc1(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_cc1(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_CC2:
-		(void)platform_class_buckchg_ops_get_lpd_cc2(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_cc2(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_DP:
-		(void)platform_class_buckchg_ops_get_lpd_dp(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_dp(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_DM:
-		(void)platform_class_buckchg_ops_get_lpd_dm(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_dm(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_CHARGING:
 		temp = lpd->lpd_charging;
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = 0;
 		break;
 	case LPD_PROP_CONTROL:
-		(void)platform_class_buckchg_ops_get_lpd_control(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_control(MAIN_BUCK_CHARGER, &temp);
 		break;
 	case LPD_PROP_UART_CONTROL:
-		(void)platform_class_buckchg_ops_get_lpd_uart_control(MAIN_BUCK_CHARGER, &temp);
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		ret = platform_class_buckchg_ops_get_lpd_uart_control(MAIN_BUCK_CHARGER, &temp);
 		break;
 	default:
-		break;
+		return -EINVAL;
 	}
 
+	if (ret < 0) {
+		mca_log_err("lpd sysfs read attr %d failed: %d\n",
+			attr_info->sysfs_attr_name, ret);
+		return ret;
+	}
+
+	count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
 	return count;
 }
 
@@ -146,15 +149,16 @@ static ssize_t lpd_sysfs_store(struct device *dev,
 	struct mca_sysfs_attr_info *attr_info;
 	struct mca_lpd_dev *lpd = dev_get_drvdata(dev);
 	int val;
+	int ret = 0;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		lpd_sysfs_field_tbl, LPD_SYSFS_ATTRS_SIZE);
 	if (!attr_info)
-		return -1;
+		return -EINVAL;
 
 	if (!lpd) {
 		mca_log_err("%s dev_driverdata is null\n", __func__);
-		return -1;
+		return -ENODEV;
 	}
 
 	if (kstrtoint(buf, 10, &val))
@@ -162,19 +166,25 @@ static ssize_t lpd_sysfs_store(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case LPD_PROP_SBU1:
-		(void)platform_class_buckchg_ops_set_lpd_sbu1(MAIN_BUCK_CHARGER, val);
+		ret = platform_class_buckchg_ops_set_lpd_sbu1(MAIN_BUCK_CHARGER, val);
 		break;
 	case LPD_PROP_CHARGING:
 		lpd->lpd_charging = val;
 		break;
 	case LPD_PROP_CONTROL:
-		(void)platform_class_buckchg_ops_set_lpd_control(MAIN_BUCK_CHARGER, val);
+		ret = platform_class_buckchg_ops_set_lpd_control(MAIN_BUCK_CHARGER, val);
 		break;
 	case LPD_PROP_UART_CONTROL:
-		(void)platform_class_buckchg_ops_set_lpd_uart_control(MAIN_BUCK_CHARGER, val);
+		ret = platform_class_buckchg_ops_set_lpd_uart_control(MAIN_BUCK_CHARGER, val);
 		break;
 	default:
-		break;
+		return -EINVAL;
+	}
+
+	if (ret < 0) {
+		mca_log_err("lpd sysfs write attr %d val %d failed: %d\n",
+			attr_info->sysfs_attr_name, val, ret);
+		return ret;
 	}
 
 	mca_log_info("set the %d ntc = %d\n", attr_info->sysfs_attr_name, val);
@@ -207,7 +217,7 @@ static int mca_lpd_detect_probe(struct platform_device *pdev)
 	lpd->dev = &pdev->dev;
 	platform_set_drvdata(pdev, lpd);
 
-	lpd->lpd_charging = 0;
+	lpd->lpd_charging = 1;
 	g_lpd = lpd;
 	lpd_sysfs_create_group(lpd->dev);
 	mca_log_err("%s success\n", __func__);
@@ -217,6 +227,7 @@ static int mca_lpd_detect_probe(struct platform_device *pdev)
 static void mca_lpd_detect_remove(struct platform_device *pdev)
 {
 	lpd_sysfs_remove_group(&pdev->dev);
+	g_lpd = NULL;
 }
 
 static void mca_lpd_detect_shutdown(struct platform_device *pdev)

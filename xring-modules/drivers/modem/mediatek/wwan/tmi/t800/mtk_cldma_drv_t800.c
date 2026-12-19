@@ -460,6 +460,7 @@ static void mtk_cldma_tx_done_work(struct work_struct *work)
 	struct tx_req *req;
 	unsigned int state;
 	struct trb *trb;
+	bool skb_missing = false;
 	int i;
 
 	pm_runtime_get(mdev->dev);
@@ -476,12 +477,14 @@ again:
 			MTK_ERR(mdev, "No skb for CLDMA%d txq %d", txq->hw->hif_id, txq->txqno);
 			txq->hw->cd->hw_ops->dump(txq->hw);
 			MTK_BUG(mdev);
+			skb_missing = true;
+			break;
 		}
 
 		dma_unmap_single(mdev->dev, req->data_dma_addr, req->data_len, DMA_TO_DEVICE);
 
 		trb = (struct trb *)req->skb->cb;
-		trb->status = 0;
+		WRITE_ONCE(trb->status, 0);
 		trb->trb_complete(req->skb);
 
 		req->data_vm_addr = NULL;
@@ -490,12 +493,19 @@ again:
 		req->skb = NULL;
 
 		txq->free_idx = (txq->free_idx + 1) % txq->req_pool_size;
-		mutex_lock(&txq->lock);
-		txq->req_budget++;
-		mutex_unlock(&txq->lock);
+		if (atomic_fetch_inc(&txq->req_budget) == 0 &&
+		    txq->vq && txq->vq->grp >= 0 && txq->vq->grp < TRB_SRV_NUM &&
+		    txq->hw->cd && txq->hw->cd->trans &&
+		    txq->hw->cd->trans->trb_srv[txq->vq->grp])
+			wake_up(&txq->hw->cd->trans->trb_srv[txq->vq->grp]->trb_waitq);
 	}
 	MTK_DBG(mdev, MTK_DBG_CLDMA, MTK_MEMLOG_RG_10, "CLDMA%d txq%d wr:%d free:%d cnt:%d\n",
 		txq->hw->hif_id, txq->txqno, txq->wr_idx, txq->free_idx, i);
+	if (unlikely(skb_missing)) {
+		mtk_pm_ds_unlock(mdev, MTK_USER_CTRL, false);
+		pm_runtime_put(mdev->dev);
+		return;
+	}
 	state = mtk_cldma_check_intr_status(mdev, txq->hw->base_addr,
 					    DIR_TX, txq->txqno, QUEUE_XFER_DONE);
 	if (state) {
@@ -979,9 +989,8 @@ static struct txq *mtk_cldma_txq_alloc_t800(struct cldma_hw *hw, struct sk_buff 
 	txq->vq = hw->cd->trans->vq_tbl + trb->vqno;
 	txq->txqno = txq->vq->txqno;
 	txq->req_pool_size = txq->vq->tx_req_num;
-	txq->req_budget = txq->vq->tx_req_num;
+	atomic_set(&txq->req_budget, txq->vq->tx_req_num);
 	txq->is_stopping = false;
-	mutex_init(&txq->lock);
 	if (unlikely(txq->txqno < 0 || txq->txqno >= HW_QUEUE_NUM))
 		goto free_txq;
 
@@ -1067,7 +1076,7 @@ static int mtk_cldma_txq_free_t800(struct cldma_hw *hw, int vqno)
 			dma_unmap_single(hw->mdev->dev,
 					 req->data_dma_addr, req->data_len, DMA_TO_DEVICE);
 			trb = (struct trb *)req->skb->cb;
-			trb->status = -EPIPE;
+			WRITE_ONCE(trb->status, -EPIPE);
 			trb->trb_complete(req->skb);
 		}
 		dma_pool_free(hw->dma_pool, req->gpd, req->gpd_dma_addr);
@@ -1335,7 +1344,7 @@ static void mtk_cldma_resume_t800(struct cldma_hw *hw, bool is_runtime)
 		}
 		txq = hw->txq[i];
 		if (txq) {
-			if (txq->req_budget < 16)
+			if (atomic_read(&txq->req_budget) < txq->req_pool_size)
 				mtk_cldma_start_xfer_t800(hw, i);
 		}
 	}

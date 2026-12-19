@@ -367,16 +367,70 @@ static void business_charger_report_wired_quick_charge_type(struct business_char
 	mca_event_report_uevent(&event_data);
 }
 
+static void business_charger_update_pd_power_max(struct business_charger *charger)
+{
+	struct adapter_power_cap_info *pwr_cap;
+	unsigned int best_w = 0;
+	unsigned int protos[2];
+	int n_protos = 0;
+	int real_type;
+	int p;
+	int i;
+
+	if (!charger || !READ_ONCE(charger->bc12_active) || READ_ONCE(charger->wired_power_max) > 0)
+		return;
+	real_type = READ_ONCE(charger->real_type);
+	if (real_type != XM_CHARGER_TYPE_PD &&
+	    real_type != XM_CHARGER_TYPE_PPS)
+		return;
+
+	pwr_cap = kzalloc(sizeof(*pwr_cap), GFP_KERNEL);
+	if (!pwr_cap)
+		return;
+
+	if (real_type == XM_CHARGER_TYPE_PPS)
+		protos[n_protos++] = ADAPTER_PROTOCOL_PPS;
+	protos[n_protos++] = ADAPTER_PROTOCOL_PD;
+
+	for (p = 0; p < n_protos; p++) {
+		memset(pwr_cap, 0, sizeof(*pwr_cap));
+		if (protocol_class_get_adapter_power_cap(protos[p], pwr_cap) == 0) {
+			int cnt = pwr_cap->nums;
+
+			if (cnt < 0)
+				cnt = 0;
+			else if (cnt > ADAPTER_CAP_MAX_NR)
+				cnt = ADAPTER_CAP_MAX_NR;
+			for (i = 0; i < cnt; i++) {
+				int mp_mw = pwr_cap->cap[i].max_power;
+				unsigned int cap_w;
+
+				if (mp_mw <= 0)
+					continue;
+				cap_w = (unsigned int)(mp_mw / 1000);
+				if (cap_w > best_w && cap_w <= 240)
+					best_w = cap_w;
+			}
+		}
+	}
+	kfree(pwr_cap);
+
+	if (best_w > 0 && READ_ONCE(charger->bc12_active))
+		WRITE_ONCE(charger->wired_power_max, (int)best_w);
+}
+
 static void business_charger_report_quick_charge_type_work(struct work_struct *work)
 {
 	struct business_charger *charger = container_of(work,
 		struct business_charger, report_quick_charge_type_work.work);
-	int power_max;
+	int power_max = 0;
 	int icon_type;
 
-	if (charger->real_type == XM_CHARGER_TYPE_PD_VERIFY) {
+	if (READ_ONCE(charger->real_type) == XM_CHARGER_TYPE_PD_VERIFY) {
 		protocol_class_get_adapter_max_power(ADAPTER_PROTOCOL_PPS, (unsigned int *)(&power_max));
-		charger->wired_power_max = power_max;
+		if (!READ_ONCE(charger->bc12_active))
+			return;
+		WRITE_ONCE(charger->wired_power_max, power_max);
 		if (power_max >= QUICK_CHG_TYPE_SUPER_CHG_POWER)
 			icon_type = ADP_ICON_TYPE_SUPER;
 		else if (power_max >= QUICK_CHG_TYPE_TURBO_CHG_POWER)
@@ -388,10 +442,13 @@ static void business_charger_report_quick_charge_type_work(struct work_struct *w
 
 		mca_log_info("power_max: %d, icon_type: %d\n", power_max, icon_type);
 		business_charger_report_wired_quick_charge_type(charger, icon_type);
-	} else if (charger->lost_type_flag < 11) {
-		charger->lost_type_flag++;
-		mca_log_info("retry report_quick_charge_type_work\n");
-		schedule_delayed_work(&charger->report_quick_charge_type_work, msecs_to_jiffies(500));
+	} else {
+		business_charger_update_pd_power_max(charger);
+		if (charger->bc12_active && charger->lost_type_flag < 11) {
+			charger->lost_type_flag++;
+			mca_log_info("retry report_quick_charge_type_work\n");
+			schedule_delayed_work(&charger->report_quick_charge_type_work, msecs_to_jiffies(500));
+		}
 	}
 }
 
@@ -453,8 +510,13 @@ static void business_charger_process_type_change(struct business_charger *charge
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_FG, event, charger->real_type);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_THERMAL, event, charger->real_type);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_JEITA, event, charger->real_type);
-	if (charger->real_type != XM_CHARGER_TYPE_PD_VERIFY)
+	if (charger->real_type != XM_CHARGER_TYPE_PD_VERIFY) {
 		business_charger_update_wired_quick_charge_type(charger);
+		if (charger->bc12_active && charger->wired_power_max == 0 &&
+		    (charger->real_type == XM_CHARGER_TYPE_PD ||
+		     charger->real_type == XM_CHARGER_TYPE_PPS))
+			schedule_delayed_work(&charger->report_quick_charge_type_work, 0);
+	}
 }
 
 static void business_charger_process_wireless_online_change(struct business_charger *charger,
@@ -497,6 +559,8 @@ static void business_charger_process_wireless_online_change(struct business_char
 
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_REV_WIRELESS, event, wls_active_flag);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS, event, wls_active_flag);
+	if (wls_active_flag)
+		business_charger_update_wireless_psy(charger->wls_psy_info);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS, event, wls_active_flag);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_JEITA, event, wls_active_flag);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_FG, event, wls_active_flag);
@@ -548,13 +612,15 @@ static void business_charger_process_online_change(struct business_charger *char
 			STRATEGY_STATUS_TYPE_ONLINE, &charger->bc12_active);
 	mca_log_info("online %d\n", charger->bc12_active);
 
-	active_flag = charger->bc12_active;
+	active_flag = READ_ONCE(charger->bc12_active);
 	if (!active_flag) {
+		WRITE_ONCE(charger->bc12_active, 0);
+		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
 		charger->pd_type = 0;
-		charger->real_type = 0;
+		WRITE_ONCE(charger->real_type, 0);
 		charger->dam_test_flag = 0;
 		charger->wired_qucik_charge_type = 0;
-		charger->wired_power_max = 0;
+		WRITE_ONCE(charger->wired_power_max, 0);
 		charger->lost_type_flag = 0;
 		event = MCA_EVENT_USB_DISCONNECT;
 		__pm_relax(charger->online_wake_lock);
@@ -1056,17 +1122,36 @@ static const struct attribute_group bussiness_charger_sysfs_attr_group = {
 	.attrs = bussiness_charger_sysfs_attrs,
 };
 
+static bool business_charger_wired_is_stale_for_wls(struct business_charger *charger)
+{
+	int usb_online = 1;
+
+	if (!charger || !READ_ONCE(charger->wls_active))
+		return false;
+	if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+			STRATEGY_STATUS_TYPE_ONLINE, &usb_online) != 0)
+		return false;
+	return usb_online <= 0;
+}
+
 static int business_charger_get_power_max(struct business_charger *charger, int *pdata)
 {
 	union power_supply_propval pval = {0,};
 
-	if (charger->bc12_active) {
-		*pdata = charger->wired_power_max;
+	if (!pdata)
+		return -EINVAL;
+	*pdata = 0;
+	if (!charger)
+		return 0;
+
+	if (READ_ONCE(charger->bc12_active) && !business_charger_wired_is_stale_for_wls(charger)) {
+		*pdata = READ_ONCE(charger->wired_power_max);
 		return 0;
 	}
 
-	power_supply_get_property(charger->wls_psy_info->wireless_psy,
-		POWER_SUPPLY_PROP_ONLINE, &pval);
+	if (charger->wls_psy_info && charger->wls_psy_info->wireless_psy)
+		(void)power_supply_get_property(charger->wls_psy_info->wireless_psy,
+			POWER_SUPPLY_PROP_ONLINE, &pval);
 	if (pval.intval)
 		(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 			STRATEGY_STATUS_TYPE_POWER_MAX, pdata);
@@ -1077,7 +1162,13 @@ static int  business_charger_get_quick_charge_type(struct business_charger *char
 {
 	int online = 0;
 
-	if (charger->bc12_active) {
+	if (!pdata)
+		return -EINVAL;
+	*pdata = 0;
+	if (!charger)
+		return 0;
+
+	if (READ_ONCE(charger->bc12_active) && !business_charger_wired_is_stale_for_wls(charger)) {
 		*pdata = charger->wired_qucik_charge_type;
 		return 0;
 	}
@@ -1171,7 +1262,7 @@ static ssize_t bussiness_charger_sysfs_show(struct device *dev,
 	struct mca_sysfs_attr_info *attr_info;
 	struct business_charger *charger = (struct business_charger *)dev_get_drvdata(dev);
 	ssize_t count = 0;
-	int value;
+	int value = 0;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		bussiness_charger_sysfs_field_tbl, BUSSINESS_CHARGER_SYSFS_ATTRS_SIZE);

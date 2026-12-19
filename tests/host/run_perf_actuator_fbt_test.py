@@ -42,7 +42,7 @@ def _resolve_tmp_parent(explicit: str) -> Path:
             raise SystemExit(f"Refusing to use RAM disk for test scratch dir: {ps}")
         p.mkdir(parents=True, exist_ok=True)
         return p
-    fallback = Path.home().resolve() / ".cache/uniohos-tmp"
+    fallback = Path.home().resolve() / ".cache/paeonia-tmp"
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 

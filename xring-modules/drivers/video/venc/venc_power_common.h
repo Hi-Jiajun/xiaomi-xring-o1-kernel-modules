@@ -14,6 +14,7 @@
 #ifndef _VENC_POWER_COMMON_H_
 #define _VENC_POWER_COMMON_H_
 
+#include <linux/cdev.h>
 #include <linux/regulator/consumer.h>
 #include "venc_clk_manager.h"
 #ifndef _XRING_K5_STANDALONE_TYPES_
@@ -64,6 +65,11 @@ struct hantroenc_dev {
 	void *priv_data;
 	venc_power_mgr *pm;
 	venc_clk_mgr *cm;
+	struct cdev cdev;
+	dev_t devt;
+	struct class *cls;
+	struct device *chrdev;
+	bool chrdev_ready;
 };
 
 #endif

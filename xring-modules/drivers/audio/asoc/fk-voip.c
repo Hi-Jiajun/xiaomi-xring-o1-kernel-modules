@@ -41,7 +41,7 @@
 #include "../acore/fk-acore-api.h"
 #include "../common/fk-audio-cma.h"
 #include "fk-voip.h"
-#define DRV_NAME "fk-voip"
+#define DRV_NAME "xr-voip"
 static struct fk_voip voip_info[2];
 
 
@@ -459,7 +459,7 @@ MODULE_DEVICE_TABLE(of, fk_voip_dt_match);
 
 static struct platform_driver fk_voip_driver = {
 	.driver = {
-		.name = "fk-voip-dsp",
+		.name = "xr-voip-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_voip_dt_match,
 		.suppress_bind_attrs = true,

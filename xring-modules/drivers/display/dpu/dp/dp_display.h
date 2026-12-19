@@ -101,6 +101,7 @@ struct dp_module_ctrl {
  * @is_training_done: flag for checking training state
  * @is_connector_enabled: flag for checking connector state
  * @is_dsc_enabled: flag for checking dsc state
+ * @is_video_stream_on: flag for checking active video stream power/clock state
  * @timing: current display timing
  * @maxpclk_khz: the max pclk of the display timing in unit of kHz
  * @tmg_underflow_count: timing underflow frame count
@@ -118,6 +119,7 @@ struct dp_display_status {
 
 	bool is_connector_enabled;
 	bool is_dsc_enabled;
+	bool is_video_stream_on;
 	struct dp_display_timing *timing;
 	u64 maxpclk_khz;
 
@@ -253,8 +255,10 @@ void dp_display_video_stream_self_test(struct dp_display *display);
 /**
  * dp_display_video_stream_on - enable dp video stream
  * @display: the pointer of display
+ *
+ * Return: zero on success or -errno on failure
  */
-void dp_display_video_stream_on(struct dp_display *display);
+int dp_display_video_stream_on(struct dp_display *display);
 
 /**
  * dp_display_video_stream_off - disable dp video stream
@@ -317,7 +321,9 @@ void dp_display_prepare_link_param(struct dp_display *display);
 /**
  * dp_display_lp_exit - exit low-power state and resume video playing
  * @display: the pointer of dp display
+ *
+ * Return: zero on success or -errno on failure
  */
-void dp_display_lp_exit(struct dp_display *display);
+int dp_display_lp_exit(struct dp_display *display);
 
 #endif /* _DP_DISPLAY_H_ */

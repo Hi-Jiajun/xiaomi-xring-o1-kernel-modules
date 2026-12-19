@@ -6,6 +6,7 @@
 #ifndef __MTK_PWRCTL_COMMON_H_
 #define __MTK_PWRCTL_COMMON_H_
 
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include "mtk_pwrctl.h"
 #include <linux/version.h>
@@ -63,9 +64,11 @@ struct pwrctl_mdev {
 
 int mtk_pwrctl_get_power_state(struct pwrctl_mdev *mdev);
 void mtk_pwrctl_set_power_state(struct pwrctl_mdev *mdev,enum pwrctl_state to_state);
-int mtk_pwrctl_gpio_request(struct device *dev, const char *label);
-int mtk_pwrctl_irq_request(struct device *dev, int pin, irq_handler_t handler,
-				  unsigned long irqflags, bool irq_wake_flag);
+struct gpio_desc *mtk_pwrctl_gpio_request(struct device *dev, const char *label,
+					  enum gpiod_flags flags);
+int mtk_pwrctl_irq_request(struct device *dev, struct gpio_desc *desc,
+			   irq_handler_t handler, unsigned long irqflags,
+			   bool irq_wake_flag);
 int mtk_pwrctl_irq_free(struct device *dev, int irq);
 int mtk_pwrctl_uevent_notify_user(const char * euvent_info);
 int mtk_pwrctl_cb_notify_user(enum pwrctl_evt evt);

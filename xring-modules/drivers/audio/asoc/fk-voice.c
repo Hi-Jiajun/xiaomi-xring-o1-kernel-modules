@@ -38,7 +38,7 @@
 #include "../common/fk-audio-log.h"
 #include "fk-voice.h"
 
-#define DRV_NAME "fk-voice"
+#define DRV_NAME "xr-voice"
 
 #define PLAYBACK_MIN_NUM_PERIODS    2
 #define PLAYBACK_MAX_NUM_PERIODS    8
@@ -552,7 +552,7 @@ MODULE_DEVICE_TABLE(of, fk_voice_dt_match);
 
 static struct platform_driver fk_voice_driver = {
 	.driver = {
-		.name = "fk-voice-dsp",
+		.name = "xr-voice-dsp",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_voice_dt_match,
 		.suppress_bind_attrs = true,

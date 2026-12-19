@@ -40,9 +40,24 @@ static int cp_get_adc_data(struct sc8581_device *bq, int channel,  u32 *result);
 /********i2c basic read/write interface***********/
 static int cp_read_word(struct i2c_client *client, u8 reg, u16 *val)
 {
+	struct sc8581_device *bq;
 	s32 ret;
 
+	if (!client || !val)
+		return -EINVAL;
+
+	bq = i2c_get_clientdata(client);
+	if (!bq)
+		return -ENODEV;
+
+	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
+
 	ret = i2c_smbus_read_word_data(client, reg);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_info("i2c read word fail: can't read from reg 0x%02X, errcode=%d\n", reg, ret);
 		return ret;
@@ -67,12 +82,24 @@ static int cp_write_word(struct i2c_client *client, u8 reg, u16 val)
 
 static int cp_read_byte(struct i2c_client *client, u8 reg, u8 *val)
 {
+	struct sc8581_device *bq;
 	s32 ret;
 
 	if (!client || !val)
 		return -EINVAL;
 
+	bq = i2c_get_clientdata(client);
+	if (!bq)
+		return -ENODEV;
+
+	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
+
 	ret = i2c_smbus_read_byte_data(client, reg);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_err("i2c read byte fail: can't read from reg 0x%02X, errcode=%d\n", reg, ret);
 		return ret;
@@ -84,12 +111,24 @@ static int cp_read_byte(struct i2c_client *client, u8 reg, u8 *val)
 
 static int cp_write_byte(struct i2c_client *client, u8 reg, u8 val)
 {
+	struct sc8581_device *bq;
 	s32 ret;
 
 	if (!client)
 		return -EINVAL;
 
+	bq = i2c_get_clientdata(client);
+	if (!bq)
+		return -ENODEV;
+
+	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
+
 	ret = i2c_smbus_write_byte_data(client, reg, val);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_err("i2c write byte fail: can't write to reg 0x%02X, errcode=%d\n", reg, ret);
 		return ret;
@@ -133,6 +172,7 @@ static int cp_write_block(struct i2c_client *client, u8 reg, u8 *buf, int len)
 
 static int cp_read_i2c_block_data(struct i2c_client *client, u8 reg, unsigned short len, u8 *buf)
 {
+	struct sc8581_device *bq;
 	int ret;
 
 	if (!client || !buf) {
@@ -140,7 +180,18 @@ static int cp_read_i2c_block_data(struct i2c_client *client, u8 reg, unsigned sh
 		return -EINVAL;
 	}
 
+	bq = i2c_get_clientdata(client);
+	if (!bq)
+		return -ENODEV;
+
+	mutex_lock(&bq->i2c_rw_lock);
+	if (bq->shutdown) {
+		mutex_unlock(&bq->i2c_rw_lock);
+		return -ESHUTDOWN;
+	}
+
 	ret = i2c_smbus_read_i2c_block_data(client, reg, len, buf);
+	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0) {
 		mca_log_err("I2C SMBus read failed, ret=%d\n", ret);
 		return ret;
@@ -2271,7 +2322,8 @@ static void sc8581_irq_handler(struct work_struct *work)
 	if (!bq->i2c_is_working)
 		return;
 
-	sc8581_get_int_stat(bq, VUSB_PRESENT_STAT, &usb_present);
+	if (sc8581_get_int_stat(bq, VUSB_PRESENT_STAT, &usb_present) == -ESHUTDOWN)
+		return;
 	if (usb_present != last_usb_present) {
 		if (usb_present)
 			mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO, MCA_EVENT_CP_VUSB_INSERT, NULL);
@@ -2445,6 +2497,8 @@ static int sc8581_probe(struct i2c_client *client)
 
 	bq->client = client;
 	bq->dev = dev;
+	bq->shutdown = false;
+	mutex_init(&bq->i2c_rw_lock);
 	i2c_set_clientdata(client, bq);
 
 	ret = sc8581_parse_dt(bq);
@@ -2563,14 +2617,26 @@ static void sc8581_remove(struct i2c_client *client)
 	if (ret)
 		mca_log_err("%s failed to disable ADC\n", bq->log_tag);
 	device_init_wakeup(bq->dev, false);
+	mutex_destroy(&bq->i2c_rw_lock);
 }
 
 static void sc8581_shutdown(struct i2c_client *client)
 {
-	struct sc8581_device *bq = i2c_get_clientdata(client);
+	struct sc8581_device *bq = client ? i2c_get_clientdata(client) : NULL;
 	int ret = 0;
 
+	if (!bq)
+		return;
+
 	ret = cp_enable_adc(bq, false);
+	/*
+	 * Match OS4.0.5.0 sc8581_shutdown: disable ADC, latch the shutdown
+	 * fence under i2c_rw_lock to drain active I2C transactions, then pull
+	 * nlpm_gpio low so no concurrent I2C hits the chip in low-power mode.
+	 */
+	mutex_lock(&bq->i2c_rw_lock);
+	bq->shutdown = true;
+	mutex_unlock(&bq->i2c_rw_lock);
 	ret |= gpio_direction_output(bq->nlpm_gpio, 0);
 	if (ret)
 		mca_log_err("%s unable to reset adc and nlpm fail\n", bq->log_tag);

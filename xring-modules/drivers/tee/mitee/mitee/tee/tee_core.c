@@ -324,16 +324,40 @@ static int tee_ioctl_shm_alloc(struct tee_context *ctx,
 		return -EFAULT;
 	}
 
-	/* Currently no input flags are supported */
-	if (data.flags) {
+	if (data.flags == TEE_SHM_ALLOC_FLAG_VMALLOC) {
+		void *vaddr;
+
+		if (!data.size || data.size >= TEE_SHM_VMALLOC_MAX_SIZE) {
+			pr_err("no memory\n");
+			return -ENOMEM;
+		}
+
+		vaddr = mitee_shm_vzalloc(data.size);
+		if (!vaddr) {
+			pr_err("vaddr is error\n");
+			return -ENOMEM;
+		}
+
+		shm = tee_shm_register(ctx, (unsigned long)vaddr, data.size,
+				       TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED |
+				       TEE_SHM_DYNAMIC_VMALLOC);
+		if (IS_ERR(shm)) {
+			mitee_shm_vfree(vaddr);
+			pr_err("shm register failed\n");
+			return PTR_ERR(shm);
+		}
+
+		shm->kaddr = vaddr;
+	} else if (data.flags == 0) {
+		shm = tee_shm_alloc(ctx, data.size,
+				    TEE_SHM_MAPPED | TEE_SHM_DMA_BUF);
+		if (IS_ERR(shm)) {
+			pr_err("shm is error\n");
+			return PTR_ERR(shm);
+		}
+	} else {
 		pr_err("flag is error\n");
 		return -EINVAL;
-	}
-
-	shm = tee_shm_alloc(ctx, data.size, TEE_SHM_MAPPED | TEE_SHM_DMA_BUF);
-	if (IS_ERR(shm)) {
-		pr_err("shm is error\n");
-		return PTR_ERR(shm);
 	}
 
 	data.id = shm->id;
@@ -537,12 +561,14 @@ static int auth_ca_name(void)
 	const char *white_list[] = {
 		"/vendor/bin",
 		"/odm/bin",
-		"/apex/com.google.android.widevine/bin/hw"
+		"/apex/com.google.android.widevine/bin/hw",
+		"/apex/com.google.android.widevine.lazy/bin/hw"
 	};
-	int index = 0;
+	size_t index = 0;
 
-	memset(tpath, 0, sizeof(tpath));
-	ca_path = d_path(&(current->active_mm->exe_file->f_path), tpath, MAX_TPATH_LEN);
+	ca_path = mitee_get_current_ca_path(tpath, MAX_TPATH_LEN);
+	if (!ca_path)
+		return -1;
 
 	for (; index < ARRAY_SIZE(white_list); index++) {
 		int capath_len = strlen(ca_path);

@@ -186,12 +186,12 @@ struct dsi_display {
 
 static inline bool dsi_display_initialized_get(struct dsi_display *display)
 {
-	return display->initialized;
+	return READ_ONCE(display->initialized);
 }
 
 static inline void dsi_display_initialized_set(struct dsi_display *display, bool initialized)
 {
-	display->initialized = initialized;
+	WRITE_ONCE(display->initialized, initialized);
 }
 
 /**
@@ -249,13 +249,16 @@ int dsi_display_cmd_transfer_locked(struct dsi_display *display,
  */
 struct dsi_display *dsi_display_get(u8 index);
 
+struct dpu_iomem;
+
 /**
  * dsi_display_post_init - post init dsi display
- * @dpu_iomem_ptr: the dpu virtual base addr
+ * @dpu_mem: mapped DPU MMIO region (base, physical addr, and length)
  *
- * Return 0 if the display has been successful enable, otherwise for failure.
+ * Return 0 if all DPU-backed DSI blocks validate within dpu_mem->len and are
+ * bound, otherwise a negative error code.
  */
-int dsi_display_post_init(void __iomem *dpu_iomem_ptr);
+int dsi_display_post_init(const struct dpu_iomem *dpu_mem);
 
 /**
  * dsi_panel_info_get - get panel info
@@ -533,6 +536,22 @@ int dsi_display_tmg_init(struct dsi_display *display);
 int dsi_display_tmg_deinit(struct dsi_display *display);
 
 /**
+ * dsi_display_ctrl_deinit - deinit active dsi controller sctrl and phy
+ *
+ * @display: dsi display object pointer
+ * Returns: 0 - success, else for failure
+ */
+int dsi_display_ctrl_deinit(struct dsi_display *display);
+
+/**
+ * dsi_display_ctrl_reinit - reinit active dsi controller and wait for phy ready
+ *
+ * @display: dsi display object pointer
+ * Returns: 0 - success, else for failure
+ */
+int dsi_display_ctrl_reinit(struct dsi_display *display);
+
+/**
  * dsi_display_ctrl_mode_init - enable dsi
  *
  * @display: dsi display object pointer
@@ -585,17 +604,34 @@ inline void dsi_display_lock(struct dsi_display *display);
 
 inline void dsi_display_unlock(struct dsi_display *display);
 
+#define DSI_DEFAULT_FRAME_TIMEOUT_MS 100U
+
 static inline void display_frame_timeout_get(struct dsi_display *display,
 		u32 *frame_timeout_ms)
 {
 	struct dsi_panel_mode *old_mode, *new_mode;
 
+	if (!frame_timeout_ms)
+		return;
+
+	if (!display || !display->panel) {
+		*frame_timeout_ms = DSI_DEFAULT_FRAME_TIMEOUT_MS;
+		return;
+	}
+
 	old_mode = display->panel->panel_info.old_mode;
 	new_mode = display->panel->panel_info.current_mode;
 
-	*frame_timeout_ms =
-			old_mode->frame_timeout_ms > new_mode->frame_timeout_ms ?
-			old_mode->frame_timeout_ms : new_mode->frame_timeout_ms;
+	if (old_mode && new_mode)
+		*frame_timeout_ms =
+				old_mode->frame_timeout_ms > new_mode->frame_timeout_ms ?
+				old_mode->frame_timeout_ms : new_mode->frame_timeout_ms;
+	else if (new_mode)
+		*frame_timeout_ms = new_mode->frame_timeout_ms;
+	else if (old_mode)
+		*frame_timeout_ms = old_mode->frame_timeout_ms;
+	else
+		*frame_timeout_ms = DSI_DEFAULT_FRAME_TIMEOUT_MS;
 }
 
 const char *dsi_display_type_name_get(int display_type);

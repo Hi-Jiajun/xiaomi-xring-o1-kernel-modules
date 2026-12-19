@@ -11,6 +11,7 @@
 #include <dt-bindings/xring/platform-specific/fcm_acpu_address_map.h>
 #include <asm/io.h>
 #include "xrisp_log.h"
+#include "xrisp_csiphy.h"
 #include "xrisp_sensor_dev.h"
 #include "xrisp_sensor_utils.h"
 
@@ -160,14 +161,16 @@ int xrisp_power_sync_clear_force(uint8_t bitmask)
 	return 0;
 }
 
-int xrisp_power_sync_init(struct device *dev)
+int xrisp_power_sync_init(struct csiphy_dev *csiphy)
 {
 	struct cam_power_sync_info *sync_info;
+	struct device *dev;
 
-	if (XRISP_CHECK_NULL_RETURN_INT(dev)) {
+	if (XRISP_CHECK_NULL_RETURN_INT(csiphy) || XRISP_CHECK_NULL_RETURN_INT(csiphy->dev)) {
 		XRISP_PR_ERROR("dev is null");
 		return -ENOMEM;
 	}
+	dev = csiphy->dev;
 
 	sync_info = devm_kzalloc(dev, sizeof(struct cam_power_sync_info), GFP_KERNEL);
 	if (unlikely(sync_info == NULL)) {
@@ -176,8 +179,7 @@ int xrisp_power_sync_init(struct device *dev)
 	}
 
 	sync_info->dev      = dev;
-	sync_info->baseaddr = ioremap(XRISP_AP_CAM_POWER_STATUS_BASE,
-		XRISP_AP_CAM_POWER_STATUS_SIZE);
+	sync_info->baseaddr = ioremap(csiphy->aoc_reg_base, csiphy->aoc_reg_size);
 	if (unlikely(sync_info->baseaddr == NULL)) {
 		XRISP_PR_ERROR("aoc reg iomap failed");
 		return -ENOMEM;

@@ -27,6 +27,7 @@ struct dsi_power_mgr {
 	struct clk *clk_dsi_sys;
 	struct clk *clk_dpu_pll;
 	struct dsi_display *display;
+	bool clk_dpu_pll_enabled;
 };
 
 /**
@@ -34,6 +35,20 @@ struct dsi_power_mgr {
  * @connector: the drm connector pointer for power control
  */
 void dsi_power_get(struct drm_connector *connector);
+
+/**
+ * dsi_power_get_and_reinit - power on dsi and reinit ctrl/PHY under power_mgr->lock
+ * @connector: the drm connector pointer for power control
+ *
+ * Used by idle exit paths (holding idle_ctx->idle_lock) so controller/PHY
+ * rebuild is serialized under the leaf lock power_mgr->lock without acquiring
+ * display_lock (preserving the single-direction lock DAG:
+ * display_lock -> idle_lock -> power_mgr->lock) and without altering cold-boot
+ * dsi_power_get() sequencing.
+ *
+ * Return: 0 on success, negative errno if power-up or ctrl/PHY reinit fails.
+ */
+int dsi_power_get_and_reinit(struct drm_connector *connector);
 
 /**
  * dsi_power_prepare_put - prepare dsi before do power put operation

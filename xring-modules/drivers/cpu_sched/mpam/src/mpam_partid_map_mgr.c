@@ -23,6 +23,8 @@ const int mpam_subsys_id = cpuset_cgrp_id;
 static u16 __read_mostly s_mpam_css_map[MPAM_CGROUP_SUBSYS_MAX] = { 0 };
 static DEFINE_PER_CPU(u16, s_mpam_cpu_map);
 static bool __read_mostly s_mpam_cpu_enable;
+static bool __read_mostly s_mpam_qos_enable;
+static u16 __read_mostly s_mpam_high_qos_partid;
 static DEFINE_MUTEX(s_mpam_mgr_config_lock);
 
 
@@ -341,6 +343,37 @@ int mpam_get_cpu_enable_status(void)
 	return s_mpam_cpu_enable;
 }
 
+int mpam_set_qos_enable(bool enable)
+{
+	mutex_lock(&s_mpam_mgr_config_lock);
+	WRITE_ONCE(s_mpam_qos_enable, enable);
+	mutex_unlock(&s_mpam_mgr_config_lock);
+	return 0;
+}
+
+bool mpam_get_qos_enable(void)
+{
+	return READ_ONCE(s_mpam_qos_enable);
+}
+
+int mpam_set_high_qos_partid(u16 partid)
+{
+	if (!mpam_partid_check(partid) || partid == MPAM_PARTID_RESET) {
+		pr_err(TAG "Invalid high_qos_partid %u\n", partid);
+		return -EINVAL;
+	}
+
+	mutex_lock(&s_mpam_mgr_config_lock);
+	WRITE_ONCE(s_mpam_high_qos_partid, partid);
+	mutex_unlock(&s_mpam_mgr_config_lock);
+	return 0;
+}
+
+u16 mpam_get_high_qos_partid(void)
+{
+	return READ_ONCE(s_mpam_high_qos_partid);
+}
+
 static inline void mpam_partid_map_task_init(void __always_unused *data,
 					     struct task_struct *p)
 {
@@ -394,6 +427,8 @@ int mpam_map_mgr_init(void)
 	int ret = 0;
 
 	s_mpam_cpu_enable = false;
+	s_mpam_qos_enable = false;
+	s_mpam_high_qos_partid = MPAM_PARTID_RESET;
 
 	mutex_init(&s_mpam_mgr_config_lock);
 

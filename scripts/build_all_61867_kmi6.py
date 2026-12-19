@@ -50,6 +50,52 @@ os.environ["TZ"] = "UTC"
 
 RX_WARN = re.compile(r"(?:^|:\d+:\d+:\s*|\bmodpost:\s*)warning:", re.IGNORECASE | re.MULTILINE)
 RX_MODPOST_UNDEF = re.compile(r"\bmodpost:.*\bundefined!", re.IGNORECASE)
+RX_MITEE_EOPNOTSUPP = re.compile(r"#-0x5f\b|#-95\b", re.IGNORECASE)
+
+VENDOR_AC_EXCLUDE = frozenset({
+    "CONFIG_XRING_TRACE_HOOK",
+    "CONFIG_XRING_HWLOCK",
+    "CONFIG_XRING_GPIO_DEBUG",
+    "CONFIG_MTK_DEVLINK",
+    "CONFIG_CFG80211",
+    "CONFIG_MAC80211",
+    "CONFIG_MODULE_SIG_ALL",
+    "CONFIG_XRING_KMOD_PROTECT",
+})
+VENDOR_AC_BATCH_GROUPS = frozenset({"B3A", "B3B", "B2", "B3C"})
+VENDOR_AC_B1_UNITS = frozenset({"b1_xr_doze"})
+VENDOR_AC_K3_EXCLUDE_UNITS = frozenset()
+
+FORBIDDEN_STUB_MARKERS: tuple[bytes, ...] = (
+    b"failing closed (-EOPNOTSUPP)",
+    b"CONFIG_XRING_RSP disabled, failing closed",
+)
+
+NON_STUB_REQUIRED_DEPS: dict[str, set[str]] = {
+    "mitee.ko": {"xr_ffa_module", "xr_dfx", "miev"},
+    "xr-pmic-spmi.ko": {"xrsp_driver"},
+    "xr-clk.ko": {"xrsp_driver", "xr_doze", "xr_pmic_spmi", "xr_vote_mng"},
+    "xr_regulator.ko": {"xrsp_driver", "flowctrl", "xr_vote_mng", "xr_timestamp"},
+    "xr_ip_reset.ko": {"xrsp_driver"},
+    "xr_mem_s1.ko": {"xring_smmu", "mitee", "miev"},
+    "pinctrl-xr.ko": {"xrsp_driver"},
+    "xring_trng.ko": {"xrsp_driver"},
+    "xr_ddr.ko": {"perf_actuator", "xr_clk", "xr_vote_mng", "securelib"},
+    "xr_bootup_track_stage2.ko": {"miev", "xr_timestamp"},
+}
+
+NON_STUB_FORBIDDEN_DEPS: dict[str, set[str]] = {
+    "xr_spi_mmio.ko": {"xr_hwspinlock"},
+}
+
+NON_STUB_XRSP_CALLERS: tuple[str, ...] = (
+    "xr-pmic-spmi.ko",
+    "xr-clk.ko",
+    "xr_regulator.ko",
+    "xr_ip_reset.ko",
+    "pinctrl-xr.ko",
+    "xring_trng.ko",
+)
 
 SCHED_WALT_KARGS = [
     "CONFIG_XRING_SCHED_WALT=m",
@@ -152,14 +198,6 @@ def copy_clean(src: Path, dst: Path) -> None:
 
 
 def make_vendor_autoconf(repo: Path, dst: Path) -> Path:
-    ac_exclude = {
-        "CONFIG_XRING_TRACE_HOOK",
-        "CONFIG_XRING_HWLOCK",
-        "CONFIG_CFG80211",
-        "CONFIG_MAC80211",
-        "CONFIG_MODULE_SIG_ALL",
-        "CONFIG_XRING_KMOD_PROTECT",
-    }
     ac_vals: dict[str, str] = {}
     for cfg_rel in (
         "configs/O1/O1_gki.fragment",
@@ -174,7 +212,7 @@ def make_vendor_autoconf(repo: Path, dst: Path) -> Path:
             if not ln or ln.startswith("#") or "=" not in ln:
                 continue
             k, v = [x.strip() for x in ln.split("=", 1)]
-            if k in ac_exclude or k.startswith(("CONFIG_CFG80211_", "CONFIG_MAC80211_")):
+            if k in VENDOR_AC_EXCLUDE or k.startswith(("CONFIG_CFG80211_", "CONFIG_MAC80211_", "CONFIG_MTK_DEVLINK_")):
                 continue
             ac_vals[k] = v
     ac_vals["CONFIG_MIEV"] = "m"
@@ -185,11 +223,223 @@ def make_vendor_autoconf(repo: Path, dst: Path) -> Path:
             lines.extend([f"#ifndef {k}_MODULE", f"#define {k}_MODULE 1", "#endif"])
         elif v == "y":
             lines.extend([f"#ifndef {k}", f"#define {k} 1", "#endif"])
-        elif v.isdigit():
+        elif v.startswith('"') and v.endswith('"'):
+            lines.extend([f"#ifndef {k}", f"#define {k} {v}", "#endif"])
+        elif re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|[0-9]+)", v):
             lines.extend([f"#ifndef {k}", f"#define {k} {v}", "#endif"])
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return dst
+
+
+def norm_mod_dep(dep: str) -> str:
+    return dep.strip().replace("-", "_")
+
+
+def parse_modinfo_depends(ko_path: Path) -> tuple[list[str], set[str]]:
+    out = subprocess.check_output(
+        ["modinfo", "-F", "depends", str(ko_path)],
+        text=True,
+        errors="replace",
+    ).strip()
+    raw = [d.strip() for d in out.split(",") if d.strip()]
+    return raw, {norm_mod_dep(d) for d in raw}
+
+
+def scan_ko_stub_markers(
+    ko_paths: dict[str, Path],
+    markers: tuple[bytes, ...] = FORBIDDEN_STUB_MARKERS,
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for kn, kp in sorted(ko_paths.items()):
+        blob = kp.read_bytes()
+        for mk in markers:
+            if mk in blob:
+                hits.append({
+                    "module": kn,
+                    "marker": mk.decode("ascii", errors="replace"),
+                })
+    return hits
+
+
+def has_aarch64_call_reloc(disasm: str, symbol: str) -> bool:
+    return bool(
+        re.search(
+            rf"^\s*(?:[0-9a-fA-F]+:\s+)?R_AARCH64_(?:CALL26|JUMP26)\s+{re.escape(symbol)}(?:\s|\+|$)",
+            disasm,
+            re.MULTILINE,
+        )
+    )
+
+
+def verify_mitee_ffa_disasm(
+    disasm_reg: str,
+    disasm_unreg: str | None = None,
+) -> list[str]:
+    errs: list[str] = []
+    if not has_aarch64_call_reloc(disasm_reg, "ffa_driver_register"):
+        errs.append(
+            "mitee.ko::mitee_ffa_register missing R_AARCH64_CALL26/JUMP26 ffa_driver_register relocation"
+        )
+    if RX_MITEE_EOPNOTSUPP.search(disasm_reg):
+        errs.append("mitee.ko::mitee_ffa_register contains unconditional -EOPNOTSUPP (#-0x5f) stub")
+    if disasm_unreg is not None and not has_aarch64_call_reloc(disasm_unreg, "ffa_driver_unregister"):
+        errs.append(
+            "mitee.ko::mitee_ffa_unregister missing R_AARCH64_CALL26/JUMP26 ffa_driver_unregister relocation"
+        )
+    return errs
+
+
+def verify_xr_mem_s1_disasm(disasm_sga: str) -> list[str]:
+    errs: list[str] = []
+    if not has_aarch64_call_reloc(disasm_sga, "xring_change_secpage_range"):
+        errs.append(
+            "xr_mem_s1.ko::sga_change_page_prot missing R_AARCH64_CALL26/JUMP26 xring_change_secpage_range relocation"
+        )
+    return errs
+
+
+def make_skipped_non_stub_gate() -> dict[str, Any]:
+    return {
+        "status": "SKIPPED",
+        "skipped": True,
+        "passed": None,
+        "errors": [],
+    }
+
+
+def check_non_stub_disasm_and_parity(
+    ko_dir: Path,
+    clang_bin: Path,
+    *,
+    require_all_targets: bool = True,
+) -> dict[str, Any]:
+    llvm_objdump = clang_bin / "llvm-objdump"
+    llvm_nm = clang_bin / "llvm-nm"
+    ko_paths = {p.name: p for p in sorted(ko_dir.glob("*.ko"))}
+    errors: list[str] = []
+
+    stub_hits = scan_ko_stub_markers(ko_paths)
+    for hit in stub_hits:
+        errors.append(f"rodata stub marker in {hit['module']}: {hit['marker']}")
+
+    dep_checks: dict[str, Any] = {}
+    for kn, req in sorted(NON_STUB_REQUIRED_DEPS.items()):
+        kp = ko_paths.get(kn)
+        if kp is None:
+            if require_all_targets:
+                errors.append(f"missing required non-stub target module: {kn}")
+            continue
+        raw_deps, norm_deps = parse_modinfo_depends(kp)
+        missing = sorted(req - norm_deps)
+        dep_checks[kn] = {
+            "depends_raw": raw_deps,
+            "depends_norm": sorted(norm_deps),
+            "required_norm": sorted(req),
+            "missing_norm": missing,
+            "passed": not missing,
+        }
+        if missing:
+            errors.append(f"{kn} missing required depends: {missing} (got={raw_deps})")
+
+    forbidden_dep_checks: dict[str, Any] = {}
+    for kn, forb in sorted(NON_STUB_FORBIDDEN_DEPS.items()):
+        kp = ko_paths.get(kn)
+        if kp is None:
+            if require_all_targets:
+                errors.append(f"missing forbidden-dep check module: {kn}")
+            continue
+        raw_deps, norm_deps = parse_modinfo_depends(kp)
+        present = sorted(forb & norm_deps)
+        forbidden_dep_checks[kn] = {
+            "depends_raw": raw_deps,
+            "forbidden_norm": sorted(forb),
+            "present_forbidden": present,
+            "passed": not present,
+        }
+        if present:
+            errors.append(f"{kn} contains forbidden dependency inversion: {present} (got={raw_deps})")
+
+    mitee_disasm_res: dict[str, Any] = {"checked": False, "passed": True}
+    if "mitee.ko" in ko_paths:
+        mitee_p = ko_paths["mitee.ko"]
+        d_reg = subprocess.check_output(
+            [str(llvm_objdump), "-dr", "--disassemble-symbols=mitee_ffa_register", str(mitee_p)],
+            text=True,
+            errors="replace",
+        )
+        d_unreg = subprocess.check_output(
+            [str(llvm_objdump), "-dr", "--disassemble-symbols=mitee_ffa_unregister", str(mitee_p)],
+            text=True,
+            errors="replace",
+        )
+        m_errs = verify_mitee_ffa_disasm(d_reg, d_unreg)
+        errors.extend(m_errs)
+        mitee_disasm_res = {
+            "checked": True,
+            "has_ffa_driver_register": has_aarch64_call_reloc(d_reg, "ffa_driver_register"),
+            "has_ffa_driver_unregister": has_aarch64_call_reloc(d_unreg, "ffa_driver_unregister"),
+            "has_eopnotsupp_stub": bool(RX_MITEE_EOPNOTSUPP.search(d_reg)),
+            "passed": not m_errs,
+            "mitee_ffa_register_disasm": d_reg.strip(),
+            "mitee_ffa_unregister_disasm": d_unreg.strip(),
+        }
+    elif require_all_targets:
+        errors.append("mitee.ko missing for disassembly gate")
+        mitee_disasm_res = {"checked": False, "passed": False}
+
+    xrmem_disasm_res: dict[str, Any] = {"checked": False, "passed": True}
+    if "xr_mem_s1.ko" in ko_paths:
+        xrmem_p = ko_paths["xr_mem_s1.ko"]
+        d_sga = subprocess.check_output(
+            [str(llvm_objdump), "-dr", "--disassemble-symbols=sga_change_page_prot", str(xrmem_p)],
+            text=True,
+            errors="replace",
+        )
+        x_errs = verify_xr_mem_s1_disasm(d_sga)
+        errors.extend(x_errs)
+        xrmem_disasm_res = {
+            "checked": True,
+            "has_xring_change_secpage_range": has_aarch64_call_reloc(d_sga, "xring_change_secpage_range"),
+            "passed": not x_errs,
+            "sga_change_page_prot_disasm_excerpt": "\n".join(d_sga.splitlines()[:60]),
+        }
+    elif require_all_targets:
+        errors.append("xr_mem_s1.ko missing for disassembly gate")
+        xrmem_disasm_res = {"checked": False, "passed": False}
+
+    xrsp_caller_checks: dict[str, Any] = {}
+    for kn in NON_STUB_XRSP_CALLERS:
+        kp = ko_paths.get(kn)
+        if kp is None:
+            if require_all_targets:
+                errors.append(f"{kn} missing for xrsp_ffa_direct_message import check")
+            continue
+        nm_out = subprocess.check_output(
+            [str(llvm_nm), "-u", str(kp)],
+            text=True,
+            errors="replace",
+        )
+        has_xrsp = any(ln.split()[-1] == "xrsp_ffa_direct_message" for ln in nm_out.splitlines() if ln.strip())
+        xrsp_caller_checks[kn] = {"imports_xrsp_ffa_direct_message": has_xrsp, "passed": has_xrsp}
+        if not has_xrsp:
+            errors.append(f"{kn} missing external symbol import xrsp_ffa_direct_message")
+
+    return {
+        "status": "PASS" if len(errors) == 0 else "FAIL",
+        "skipped": False,
+        "scanned_ko_count": len(ko_paths),
+        "require_all_targets": require_all_targets,
+        "stub_marker_hits_count": len(stub_hits),
+        "stub_marker_hits": stub_hits,
+        "dep_checks": dep_checks,
+        "forbidden_dep_checks": forbidden_dep_checks,
+        "mitee_disasm": mitee_disasm_res,
+        "xr_mem_s1_disasm": xrmem_disasm_res,
+        "xrsp_caller_checks": xrsp_caller_checks,
+        "errors": errors,
+        "passed": len(errors) == 0,
+    }
 
 
 def prefix_map_flags(pairs: list[tuple[Path, str]]) -> str:
@@ -247,6 +497,7 @@ def main() -> int:
     ap.add_argument("--strict-modpost", action="store_true")
     ap.add_argument("--seed-symvers", default="", help="Genuine 6.18.67 vendor symvers for Pass-2 convergence")
     ap.add_argument("--only-groups", default="", help="Optional comma-separated group filter")
+    ap.add_argument("--skip-non-stub-gate", action="store_true", help="Skip offline non-stub disassembly/rodata gate")
     args = ap.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -636,7 +887,7 @@ def main() -> int:
         ("xr_pm_comm", "xring-modules/drivers/pm_comm", ["CONFIG_XRING_PM_COMM=m"], True, ["xr_pm_comm.ko"]),
         ("xring_sys_pm", "xring-modules/drivers/pm", ["CONFIG_XRING_SYS_PM=m"], False, ["xring_sys_pm.ko"]),
         ("l3_lp_ctrl", "xring-modules/drivers/l3/l3_lp_ctrl", ["CONFIG_XRING_L3_LP_CTRL=m"], True, ["l3_lp_ctrl.ko"]),
-        ("xr_cpuidle", "xring-modules/drivers/cpuidle", ["CONFIG_XRING_CPUIDLE=m"], False, ["xr_cpuidle.ko"]),
+        ("xr_cpuidle", "xring-modules/drivers/cpuidle", ["CONFIG_XRING_CPUIDLE=m", "CONFIG_XRING_SCHED_WALT=m"], False, ["xr_cpuidle.ko"]),
         ("dsu_pmu", "xring-modules/drivers/dsu_pmu", ["CONFIG_XRING_DSU_PMU=m", "CONFIG_XRING_DSU_PMU_EVENT_COUNTER_64BITS=y"], True, ["dsu_pmu.ko"]),
         ("xring_amu", "xring-modules/drivers/cpu_sched/amu", ["CONFIG_XRING_AMU=m"], True, ["xring_amu.ko"]),
         ("xring_mpam", "xring-modules/drivers/cpu_sched/mpam", ["CONFIG_XRING_MPAM=m"], False, ["xring_mpam.ko"]),
@@ -659,6 +910,8 @@ def main() -> int:
                 f"-I{k2_ws / 'platform/O1'}",
                 f"-I{k2_ws / 'include'}",
             ]
+            if label not in VENDOR_AC_K3_EXCLUDE_UNITS:
+                inc_flags.insert(0, f"-imacros {vendor_ac}")
             if compat:
                 inc_flags.extend(["-Wno-missing-prototypes", f"-include {k2_ws / 'include/xring_kcompat_618.h'}"])
             sv = make_sv_for(uid, exp_kos, frozen_seed)
@@ -708,6 +961,11 @@ def main() -> int:
                 u_base_inc = b3a_mod.make_base_inc(repo, k2_ws, ustage, f"/{label}")
             sv = make_sv_for(uid, expected_kos, frozen_seed)
             pmap = unit_pmap([(ustage, f"/{uid}"), (dst_dir, f"/{uid}/mod")])
+            use_vendor_ac = (
+                grp_name in VENDOR_AC_BATCH_GROUPS
+                or (grp_name == "B1" and label in VENDOR_AC_B1_UNITS)
+            )
+            ac_flag = f"-imacros {vendor_ac} " if use_vendor_ac else ""
             cmd = [
                 "make", f"-j{unit_jobs(uid)}", "-C", str(ksrc), f"O={kout}", f"M={dst_dir}",
                 "ARCH=arm64", "LLVM=1", "LLVM_IAS=1", "LOCALVERSION=",
@@ -715,7 +973,7 @@ def main() -> int:
                 f"TOP={repo}", f"XRING_TOP={repo}", f"KERNEL_SRC={ksrc}",
                 f"KBUILD_EXTRA_SYMBOLS={sv}",
                 f"KCFLAGS={pmap}",
-                f"EXTRA_CFLAGS={u_base_inc} {pmap} {extra_inc}",
+                f"EXTRA_CFLAGS={ac_flag}{u_base_inc} {pmap} {extra_inc}",
                 *kargs, "modules",
             ]
             rc, out_txt, warns, dt = run_make(cmd, uenv, log_dir / f"{uid}.log")
@@ -751,7 +1009,7 @@ def main() -> int:
             f"-I{repo / 'xiaomi-modules/mca/include'}",
             f"-I{k2_ws / 'platform/O1'}",
             f"-I{k2_ws / 'include'}",
-            f"-include {vendor_ac}",
+            f"-imacros {vendor_ac}",
         ]
         cmd = [
             "make", f"-j{unit_jobs(uid)}", "-C", str(k2_ws / "common"), f"O={kout}", f"M={dst}",
@@ -789,6 +1047,7 @@ def main() -> int:
             ecf = [x.format(stage=str(k4_stage)) for x in extra_ecf]
             pmap = unit_pmap([(k4_stage, f"/{uid}"), (mod_dir, f"/{uid}/mod")])
             base_flags = [
+                f"-imacros {vendor_ac}",
                 f"-I{k2_ws / 'xring_dt_inc'}", f"-I{k2_ws / 'xring-uapi'}",
                 f"-I{k2_ws / 'xring-modules/include'}", f"-I{k2_ws / 'platform/O1'}",
                 f"-I{k2_ws / 'include'}", *ecf,
@@ -1017,7 +1276,7 @@ def main() -> int:
                 f"-I{k2_ws / 'include'}",
             ]
             if use_ac:
-                inc_flags.append(f"-include {vendor_ac}")
+                inc_flags.append(f"-imacros {vendor_ac}")
             if extra_cf:
                 inc_flags.append(extra_cf)
 
@@ -1121,6 +1380,24 @@ def main() -> int:
         for kn in sorted(built_kos)
         if (out_ko_dir / kn).is_file()
     }
+    if args.skip_non_stub_gate:
+        non_stub_gate = make_skipped_non_stub_gate()
+        print("[NON-STUB GATE SKIPPED] --skip-non-stub-gate requested", flush=True)
+    else:
+        non_stub_gate = check_non_stub_disasm_and_parity(
+            out_ko_dir,
+            clang_bin,
+            require_all_targets=(not only_groups),
+        )
+        if not non_stub_gate["passed"]:
+            print(f"[NON-STUB GATE FAIL] errors={non_stub_gate['errors']}", flush=True)
+        else:
+            print(
+                f"[NON-STUB GATE PASS] scanned={non_stub_gate['scanned_ko_count']} "
+                f"stub_hits=0 mitee_ffa=OK xr_mem_s1_tzasc=OK xrsp_callers={len(non_stub_gate['xrsp_caller_checks'])}",
+                flush=True,
+            )
+
     undefined_total = sum(u["undefined_count"] for u in undef_units)
     summary = {
         "total_units": len(results),
@@ -1139,6 +1416,9 @@ def main() -> int:
         "elapsed_sec": total_sec,
         "strict_modpost": bool(args.strict_modpost),
         "modpost_warn_flag": modpost_warn_flag,
+        "non_stub_gate_status": non_stub_gate["status"],
+        "non_stub_gate_passed": None if args.skip_non_stub_gate else bool(non_stub_gate["passed"]),
+        "non_stub_gate": non_stub_gate,
         "export_conflicts": export_conflicts,
         "vmlinux_collisions": vmlinux_collisions,
         "vmlinux_symvers_duplicates": vmlinux_dups,
@@ -1156,7 +1436,8 @@ def main() -> int:
         f"=== BUILD DONE in {total_sec}s: units={len(results)} unique_kos={len(built_kos)} "
         f"failed={len(failed_units)} warns={len(warn_units)} undef_units={len(undef_units)} "
         f"undef_total={undefined_total} conflicts={len(export_conflicts)} "
-        f"vmlinux_collisions={len(vmlinux_collisions)} modpost_flag={modpost_warn_flag!r} "
+        f"vmlinux_collisions={len(vmlinux_collisions)} non_stub_gate={non_stub_gate['status']} "
+        f"modpost_flag={modpost_warn_flag!r} "
         f"vendor_exports={len(fresh_exports)} sv_sha256={summary['vendor_symvers_sha256'][:16]} ===",
         flush=True,
     )
@@ -1167,6 +1448,7 @@ def main() -> int:
         and not vmlinux_dups
         and not seed_dups
         and not seed_vmlinux_collisions
+        and (args.skip_non_stub_gate or bool(non_stub_gate["passed"]))
         and (not args.strict_modpost or not undef_units)
     )
     return 0 if ok_all else 1

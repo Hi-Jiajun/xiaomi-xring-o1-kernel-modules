@@ -17,6 +17,7 @@
 
 #include <linux/clk.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include "vcx_vcmd_priv.h"
 
 #define VENC_CLK_MAX_RATE 960000000
@@ -37,11 +38,19 @@ typedef struct {
 
 typedef struct {
     struct clk *clk;
+    spinlock_t lock;
     cmdbuf_clk_rate_mgr clk_rate_mgr;
     u32 fixed_clk_rate;
+    u32 clk_rates[3];
 } venc_clk_mgr;
 
 venc_clk_mgr* venc_clk_mgr_init(struct clk *clk);
+
+void venc_clk_mgr_set_levels(venc_clk_mgr *cm, const u32 rates[3]);
+
+void venc_clk_mgr_set_fixed_freq(venc_clk_mgr *cm, bool enable);
+
+u32 venc_clk_mgr_get_fixed_freq(venc_clk_mgr *cm);
 
 void venc_clk_mgr_deinit(venc_clk_mgr* cm);
 

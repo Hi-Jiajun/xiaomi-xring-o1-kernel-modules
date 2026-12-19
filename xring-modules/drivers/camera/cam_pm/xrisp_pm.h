@@ -47,6 +47,10 @@ struct xrisp_pm_mgnt {
 	bool ocm_link_flag;
 	unsigned int ocm_link_count;
 	u8 pipe_rgltr_on_set[ISP_REGULATOR_MAX];
+	phys_addr_t peri_base;
+	phys_addr_t peri_size;
+	phys_addr_t m2_ctrl_base;
+	phys_addr_t m2_ctrl_size;
 };
 
 struct rgltr_reg {

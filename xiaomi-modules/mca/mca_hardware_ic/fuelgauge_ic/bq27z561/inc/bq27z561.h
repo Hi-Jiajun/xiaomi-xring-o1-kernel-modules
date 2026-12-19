@@ -481,6 +481,7 @@ struct bq_fg_chip {
 	int update_fw_status;
 	int max_pow;
 	bool vendor_identified;
+	bool shutdown_mode;
 
 };
 

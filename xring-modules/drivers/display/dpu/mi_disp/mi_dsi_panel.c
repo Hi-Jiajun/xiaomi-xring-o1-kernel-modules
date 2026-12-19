@@ -26,7 +26,7 @@
 #include "mi_panel_id.h"
 #include "dsi_panel_event_notifier.h"
 
-void mi_dsi_update_backlight_in_aod(struct dsi_panel *panel,
+int mi_dsi_update_backlight_in_aod(struct dsi_panel *panel,
 			bool restore_backlight);
 
 static u64 g_panel_id[MI_DISP_MAX];
@@ -470,8 +470,10 @@ int mi_dsi_update_51_mipi_cmd(struct dsi_panel *panel,
 	u8 bl_buf[2] = {(bl_lvl >> 8) & 0xff, bl_lvl & 0xff};
 	int size = 2;
 	int i = 0;
+	int rc = 0;
 
-	if (!panel || !panel->panel_info.current_mode) {
+	if (!panel || !panel->panel_info.current_mode ||
+	    (unsigned int)type >= DSI_CMD_SET_MAX) {
 		DSI_ERROR("invalid parameters\n");
 		return -EINVAL;
 	}
@@ -499,14 +501,17 @@ int mi_dsi_update_51_mipi_cmd(struct dsi_panel *panel,
 			continue;
 		} else {
 			if (size == 1)
-				dsi_panel_cmd_set_update(cmd_set, i, bl_buf, size);
+				rc = dsi_panel_cmd_set_update(cmd_set, i, bl_buf, size);
 			else
-				dsi_panel_cmd_set_update(cmd_set, i, bl_buf, sizeof(bl_buf));
+				rc = dsi_panel_cmd_set_update(cmd_set, i, bl_buf, sizeof(bl_buf));
+			if (rc)
+				DISP_ERROR("[%s] update [%s] 0x51 cmd failed: %d\n",
+					panel->mi_panel.type, cmd_set_names[type], rc);
 			break;
 		}
 	}
 
-	return 0;
+	return rc;
 }
 
 void mi_dsi_panel_update_ic_dimming_by_bl(struct dsi_panel *panel, u32 bl_lvl)
@@ -1100,11 +1105,53 @@ int mi_dsi_panel_get_max_brightness_clone(struct dsi_panel *panel,
 	return 0;
 }
 
-void mi_dsi_update_backlight_in_aod(struct dsi_panel *panel, bool restore_backlight)
+static int mi_dsi_panel_sync_backlight_unlocked(struct dsi_panel *panel, int bl_val)
+{
+	struct backlight_device *bd;
+	int prev_bl;
+	int ret;
+
+	if (!panel || !panel->bl_device || !panel->bl_device->ops ||
+	    !panel->bl_device->ops->update_status) {
+		DISP_ERROR("backlight device or update_status op unavailable\n");
+		return -ENODEV;
+	}
+
+	bd = panel->bl_device;
+	mutex_lock(&bd->update_lock);
+	if (bl_val < 0 || bl_val > bd->props.max_brightness) {
+		mutex_unlock(&bd->update_lock);
+		DISP_ERROR("invalid backlight level %d (max=%d)\n",
+			bl_val, bd->props.max_brightness);
+		return -EINVAL;
+	}
+
+	prev_bl = bd->props.brightness;
+	bd->props.brightness = bl_val;
+	ret = bd->ops->update_status(bd);
+	if (ret != 0) {
+		bd->props.brightness = prev_bl;
+		DISP_ERROR("backlight update_status(%d) failed: %d (restored %d)\n",
+			bl_val, ret, prev_bl);
+	}
+	mutex_unlock(&bd->update_lock);
+	return ret;
+}
+
+int mi_dsi_update_backlight_in_aod(struct dsi_panel *panel, bool restore_backlight)
 {
 	int bl_lvl = 0;
-	struct mi_dsi_panel_cfg *mi_cfg = &panel->mi_panel.mi_cfg;
-	struct mipi_dsi_device *dsi = &panel->mipi_device;
+	ssize_t xfer_ret;
+	struct mi_dsi_panel_cfg *mi_cfg;
+	struct mipi_dsi_device *dsi;
+
+	if (!panel) {
+		DISP_ERROR("invalid params\n");
+		return -EINVAL;
+	}
+
+	mi_cfg = &panel->mi_panel.mi_cfg;
+	dsi = &panel->mipi_device;
 
 	if (restore_backlight) {
 		bl_lvl = atomic_read(&mi_cfg->last_bl_level);
@@ -1117,7 +1164,7 @@ void mi_dsi_update_backlight_in_aod(struct dsi_panel *panel, bool restore_backli
 			bl_lvl = mi_cfg->doze_lbm_dbv_level;
 			break;
 		default:
-			return;
+			return -EINVAL;
 		}
 	}
 	DISP_INFO("[%s] %s bl_lvl=%d\n",
@@ -1127,16 +1174,26 @@ void mi_dsi_update_backlight_in_aod(struct dsi_panel *panel, bool restore_backli
 	{
 		u8 payload[3] = { 0x51, (u8)(bl_lvl & 0xff), (u8)((bl_lvl >> 8) & 0xff) };
 		struct mipi_dsi_msg msg = {
-			.channel = dsi ? dsi->channel : 0,
+			.channel = dsi->channel,
 			.type = MIPI_DSI_DCS_LONG_WRITE,
 			.tx_buf = payload,
 			.tx_len = sizeof(payload),
 		};
 
-		if (dsi && dsi->host && dsi->host->ops && dsi->host->ops->transfer)
-			dsi->host->ops->transfer(dsi->host, &msg);
+		if (!dsi->host || !dsi->host->ops || !dsi->host->ops->transfer) {
+			DISP_ERROR("[%s] dsi host transfer unavailable in aod\n",
+				panel->mi_panel.type);
+			return -ENODEV;
+		}
+		xfer_ret = dsi->host->ops->transfer(dsi->host, &msg);
+		if (xfer_ret < 0) {
+			DISP_ERROR("[%s] aod backlight transfer failed: %zd\n",
+				panel->mi_panel.type, xfer_ret);
+			return (int)xfer_ret;
+		}
 	}
 
+	return 0;
 }
 
 /* Note: Factory version need flat cmd send out immediately,
@@ -1312,12 +1369,15 @@ int mi_dsi_panel_set_fp_unlock_state(struct dsi_panel *panel,
 		fp_unlock_value == FINGERPRINT_UNLOCK_SUCCESS) {
 		if (mi_get_panel_id(mi_cfg->mi_panel_id) == O2S_PANEL_PA) {
 			if (mi_cfg->last_no_zero_bl_level < 412) {
-				mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_NOLP, update_bl);
-				rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_NOLP, NULL, USE_CPU);
-				mi_disp_feature_event_notify_by_type(mi_get_disp_id(panel->mi_panel.type),
-						MI_DISP_EVENT_POWER, sizeof(int), MI_DISP_POWER_ON);
-				mi_cfg->need_restore_last_bl = true;
-				mi_cfg->panel_state = PANEL_STATE_ON;
+				rc = mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_NOLP, update_bl);
+				if (rc == 0)
+					rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_NOLP, NULL, USE_CPU);
+				if (rc == 0) {
+					mi_disp_feature_event_notify_by_type(mi_get_disp_id(panel->mi_panel.type),
+							MI_DISP_EVENT_POWER, sizeof(int), MI_DISP_POWER_ON);
+					mi_cfg->need_restore_last_bl = true;
+					mi_cfg->panel_state = PANEL_STATE_ON;
+				}
 			}
 		}
 	}
@@ -1448,6 +1508,7 @@ int mi_dsi_panel_enable(struct dsi_panel *panel)
 	}
 
 	if ((mi_get_panel_id_by_dsi_panel(panel) == O2S_PANEL_PA) &&
+		(!mi_cfg->panel_build_id_read_needed) &&
 		(panel->mi_panel.id_config.build_id < PANEL_P20)) {
 		rc = mi_dsi_panel_csc_by_temper_comp_locked(panel, 0, false);
 	}
@@ -1505,6 +1566,11 @@ int mi_dsi_panel_timing_switch(struct dsi_panel *panel)
 	}
 
 	current_mode = panel->panel_info.current_mode;
+	if (!current_mode || (current_mode->mi_timing.ddic_mode != DDIC_MODE_IDLE &&
+			!current_mode->cur_timing)) {
+		DISP_ERROR("invalid current_mode or cur_timing\n");
+		return -EINVAL;
+	}
 	notification.type = DRM_PANEL_EVENT_FPS_CHANGE;
 	notification.data.early_trigger = 0;
 	notification.panel_node = panel->drm_panel.dev->of_node;
@@ -1594,10 +1660,13 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 			rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_MI_HBM_ON, NULL, USE_CPU);
 			mi_cfg->dimming_state = STATE_DIM_BLOCK;
 		} else {
-			mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_MI_HBM_OFF,
+			rc = mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_MI_HBM_OFF,
 					atomic_read(&mi_cfg->last_bl_level));
-			rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_MI_HBM_OFF, NULL, USE_CPU);
-			mi_cfg->dimming_state = STATE_DIM_RESTORE;
+			if (rc == 0) {
+				rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_MI_HBM_OFF, NULL, USE_CPU);
+				if (rc == 0)
+					mi_cfg->dimming_state = STATE_DIM_RESTORE;
+			}
 		}
 #endif
 		mi_disp_feature_event_notify_by_type(mi_get_disp_id(panel->mi_panel.type),
@@ -1612,22 +1681,19 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 			else
 				rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_MI_DOZE_LBM, NULL, USE_CPU);
 		} else {
-			rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_NOLP, NULL, USE_CPU);
-			dsi_panel_unlock(panel);
-			dsi_display_unlock(display);
-			if (panel->bl_device && panel->bl_device->ops &&
-	    panel->bl_device->ops->update_status) {
-		int bl_val = atomic_read(&mi_cfg->last_bl_level);
+			int bl_val = atomic_read(&mi_cfg->last_bl_level);
+			int bl_rc;
 
-		mutex_lock(&panel->bl_device->update_lock);
-		if (bl_val >= 0 && bl_val <= panel->bl_device->props.max_brightness) {
-			panel->bl_device->props.brightness = bl_val;
-			panel->bl_device->ops->update_status(panel->bl_device);
-		}
-		mutex_unlock(&panel->bl_device->update_lock);
-	}
-			dsi_display_lock(display);
-			dsi_panel_lock(panel);
+			rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_NOLP, NULL, USE_CPU);
+			if (rc == 0) {
+				dsi_panel_unlock(panel);
+				dsi_display_unlock(display);
+				bl_rc = mi_dsi_panel_sync_backlight_unlocked(panel, bl_val);
+				dsi_display_lock(display);
+				dsi_panel_lock(panel);
+				if (bl_rc != 0)
+					rc = bl_rc;
+			}
 		}
 #else
 		if (is_aod_and_panel_initialized(panel) &&
@@ -1640,7 +1706,8 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 			rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_NOLP, NULL, USE_CPU);
 		}
 #endif
-		mi_cfg->feature_val[DISP_FEATURE_DOZE_BRIGHTNESS] = ctl->feature_val;
+		if (rc == 0)
+			mi_cfg->feature_val[DISP_FEATURE_DOZE_BRIGHTNESS] = ctl->feature_val;
 		break;
 	case DISP_FEATURE_FLAT_MODE:
 		if (!mi_cfg->flat_sync_te) {
@@ -1716,33 +1783,32 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 		rc = mi_dsi_panel_set_round_corner_locked(panel, ctl->feature_val == FEATURE_ON);
 		mi_cfg->feature_val[DISP_FEATURE_DDIC_ROUND_CORNER] = ctl->feature_val;
 		break;
-	case DISP_FEATURE_HBM_BACKLIGHT:
-		if (mi_cfg->bl_normal_max &&
-				ctl->feature_val > mi_cfg->bl_normal_max &&
-				atomic_read(&mi_cfg->last_bl_level) <= mi_cfg->bl_normal_max) {
-			dsi_panel_event_notifier_trigger(DRM_PANEL_EVENT_HBM_ON, panel);
-		} else if (mi_cfg->bl_normal_max &&
-				ctl->feature_val <= mi_cfg->bl_normal_max &&
-				atomic_read(&mi_cfg->last_bl_level) > mi_cfg->bl_normal_max) {
-			dsi_panel_event_notifier_trigger(DRM_PANEL_EVENT_HBM_OFF, panel);
-		}
-		atomic_set(&mi_cfg->last_bl_level, ctl->feature_val);
+	case DISP_FEATURE_HBM_BACKLIGHT: {
+		int prev_bl = atomic_read(&mi_cfg->last_bl_level);
+
 		dsi_panel_unlock(panel);
 		dsi_display_unlock(display);
-		if (panel->bl_device && panel->bl_device->ops &&
-	    panel->bl_device->ops->update_status) {
-		int bl_val = atomic_read(&mi_cfg->last_bl_level);
-
-		mutex_lock(&panel->bl_device->update_lock);
-		if (bl_val >= 0 && bl_val <= panel->bl_device->props.max_brightness) {
-			panel->bl_device->props.brightness = bl_val;
-			panel->bl_device->ops->update_status(panel->bl_device);
-		}
-		mutex_unlock(&panel->bl_device->update_lock);
-	}
+		rc = mi_dsi_panel_sync_backlight_unlocked(panel, ctl->feature_val);
 		dsi_display_lock(display);
 		dsi_panel_lock(panel);
+		if (rc == 0) {
+			if (mi_cfg->bl_normal_max &&
+					ctl->feature_val > mi_cfg->bl_normal_max &&
+					prev_bl <= mi_cfg->bl_normal_max) {
+				dsi_panel_event_notifier_trigger(DRM_PANEL_EVENT_HBM_ON, panel);
+			} else if (mi_cfg->bl_normal_max &&
+					ctl->feature_val <= mi_cfg->bl_normal_max &&
+					prev_bl > mi_cfg->bl_normal_max) {
+				dsi_panel_event_notifier_trigger(DRM_PANEL_EVENT_HBM_OFF, panel);
+			}
+			atomic_set(&mi_cfg->last_bl_level, ctl->feature_val);
+		} else {
+			atomic_set(&mi_cfg->last_bl_level, prev_bl);
+			DISP_ERROR("[%s] HBM backlight update(%d) failed: %d, retain last_bl=%d\n",
+				panel->mi_panel.type, ctl->feature_val, rc, prev_bl);
+		}
 		break;
+	}
 	case DISP_FEATURE_BACKLIGHT:
 		break;
 	case DISP_FEATURE_FULLSCREEN_AOD_STATUS:
@@ -1752,8 +1818,9 @@ int mi_dsi_panel_set_disp_param(struct dsi_panel *panel, struct disp_feature_ctl
 		mi_cfg->fullscreen_aod_status = ctl->feature_val;
 		break;
 	case DISP_FEATURE_APL_DIMMING:
-		mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_MI_APLDIMMING, ctl->feature_val);
-		rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_MI_APLDIMMING, NULL, USE_CPU);
+		rc = mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_MI_APLDIMMING, ctl->feature_val);
+		if (rc == 0)
+			rc = dsi_display_cmd_set_send_locked(display, DSI_CMD_SET_MI_APLDIMMING, NULL, USE_CPU);
 		DISP_INFO("apl_dimming setting, ctl->feature_val=%d, rc=%d\n", ctl->feature_val, rc);
 		break;
 	default:
@@ -2052,23 +2119,19 @@ int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel)
 	if (mi_cfg->panel_state == PANEL_STATE_ON) {
 		DISP_INFO("panel already PANEL_STATE_ON, skip nolp");
 		if (mi_cfg->need_restore_last_bl && atomic_read(&mi_cfg->last_bl_level) != 0) {
-			DISP_INFO("need restore last backlight %d", atomic_read(&mi_cfg->last_bl_level));
-			mi_cfg->need_restore_last_bl = false;
+			int bl_val = atomic_read(&mi_cfg->last_bl_level);
+
+			DISP_INFO("need restore last backlight %d", bl_val);
 			dsi_panel_unlock(panel);
 			dsi_display_unlock(display);
-			if (panel->bl_device && panel->bl_device->ops &&
-	    panel->bl_device->ops->update_status) {
-		int bl_val = atomic_read(&mi_cfg->last_bl_level);
-
-		mutex_lock(&panel->bl_device->update_lock);
-		if (bl_val >= 0 && bl_val <= panel->bl_device->props.max_brightness) {
-			panel->bl_device->props.brightness = bl_val;
-			panel->bl_device->ops->update_status(panel->bl_device);
-		}
-		mutex_unlock(&panel->bl_device->update_lock);
-	}
+			rc = mi_dsi_panel_sync_backlight_unlocked(panel, bl_val);
 			dsi_display_lock(display);
 			dsi_panel_lock(panel);
+			if (rc == 0)
+				mi_cfg->need_restore_last_bl = false;
+			else
+				DISP_ERROR("restore last backlight %d failed: %d, keep pending flag\n",
+					bl_val, rc);
 		}
 		return rc;
 	}
@@ -2098,10 +2161,12 @@ int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel)
 			update_bl = atomic_read(&mi_cfg->last_bl_level);
 		}
 		mi_dsi_panel_backlight_prepare(panel, update_bl);
-		mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_NOLP, update_bl);
-		rc = dsi_panel_cmd_set_send(panel, DSI_CMD_SET_NOLP, NULL, USE_CPU);
+		rc = mi_dsi_update_51_mipi_cmd(panel, DSI_CMD_SET_NOLP, update_bl);
+		if (rc == 0)
+			rc = dsi_panel_cmd_set_send(panel, DSI_CMD_SET_NOLP, NULL, USE_CPU);
 	}
-	mi_cfg->need_restore_last_bl = false;
+	if (rc == 0)
+		mi_cfg->need_restore_last_bl = false;
 
 	return rc;
 }
@@ -2109,6 +2174,8 @@ int mi_dsi_panel_set_nolp_locked(struct dsi_panel *panel)
 int mi_dsi_panel_exit_lp_locked(struct dsi_panel *panel)
 {
 	int rc = 0;
+	int dim_rc = 0;
+	bool prev_need_restore;
 	struct mi_dsi_panel_cfg *mi_cfg;
 
 	if (!panel) {
@@ -2117,14 +2184,27 @@ int mi_dsi_panel_exit_lp_locked(struct dsi_panel *panel)
 	}
 
 	mi_cfg = &panel->mi_panel.mi_cfg;
+	prev_need_restore = mi_cfg->need_restore_last_bl;
 
 	rc = mi_dsi_panel_set_nolp_locked(panel);
+	if (rc != 0) {
+		DISP_ERROR("[%s] mi_dsi_panel_set_nolp_locked failed: %d, retain lp state\n",
+			panel->mi_panel.type, rc);
+		return rc;
+	}
 
 	if (mi_cfg->feature_val[DISP_FEATURE_FULLSCREEN_AOD_STATUS]) {
 		if (mi_get_panel_id(mi_cfg->mi_panel_id) == O2S_PANEL_PA) {
 			DISP_INFO("[%s] set dimming off\n", panel->mi_panel.type);
-			rc = dsi_panel_cmd_set_send(panel, DSI_CMD_SET_MI_DIMMINGOFF, NULL, USE_CPU);
-			mi_cfg->feature_val[DISP_FEATURE_DIMMING] = FEATURE_OFF;
+			dim_rc = dsi_panel_cmd_set_send(panel, DSI_CMD_SET_MI_DIMMINGOFF, NULL, USE_CPU);
+			if (dim_rc == 0) {
+				mi_cfg->feature_val[DISP_FEATURE_DIMMING] = FEATURE_OFF;
+			} else {
+				mi_cfg->need_restore_last_bl = prev_need_restore;
+				DISP_ERROR("[%s] dimming off failed: %d, retain lp state\n",
+					panel->mi_panel.type, dim_rc);
+				return dim_rc;
+			}
 		}
 	}
 

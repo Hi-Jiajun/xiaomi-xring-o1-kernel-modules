@@ -665,10 +665,11 @@ static int vdec_qos_cfg(void)
 
 	for (i = VDEC_AXI_REM_RQOS_ID; i <= VDEC_RDCH1_WQOS_ID; i++) {
 		writel(qos_priv[i].val, vdec_axi_vaddr + qos_priv[i].offset);
-		if ((unsigned int)readl(vdec_axi_vaddr + qos_priv[i].offset) != qos_priv[i].val) {
-			vdec_klog(LOGLVL_ERROR, "failed to write qos\n");
-			iounmap((void __iomem *)vdec_axi_vaddr);
-			return -EINVAL;
+		qos_temp = (unsigned int)readl(vdec_axi_vaddr + qos_priv[i].offset);
+		if (qos_temp != qos_priv[i].val) {
+			vdec_klog(LOGLVL_WARNING,
+				"vdec qos readback mismatch off=0x%x wrote=0x%x read=0x%x\n",
+				qos_priv[i].offset, qos_priv[i].val, qos_temp);
 		}
 	}
 
@@ -686,19 +687,36 @@ int vdec_core_hw_config(vdec_power_mgr *pm)
 	unsigned long flag;
 	int i;
 
-	if (!pm->runtime_init) {
+	if (!pm || !pm->runtime_init) {
 		return ret;
 	}
 
+	if (!pm->dev) {
+		vdec_klog(LOGLVL_ERROR, "vdec_core_hw_config pm->dev is NULL\n");
+		return -EINVAL;
+	}
+
 	dec_dev = dev_get_drvdata(pm->dev);
-	WARN_ON(!dec_dev);
+	if (!dec_dev) {
+		vdec_klog(LOGLVL_ERROR, "vdec_core_hw_config dec_dev is NULL\n");
+		return -EINVAL;
+	}
 
 	vcmd_mgr = (vcmd_mgr_t *)dec_dev->priv_data;
-	WARN_ON(!vcmd_mgr);
+	if (!vcmd_mgr) {
+		vdec_klog(LOGLVL_ERROR, "vdec_core_hw_config vcmd_mgr is NULL\n");
+		return -EINVAL;
+	}
 
+	/*
+	 * OS4.0.5.0 single-domain SMMU TBU ownership (cmp w1, #1):
+	 * POWER_VDEC_SUBSYS (vdec_subsys_hw_init / vdec_subsys_hw_deinit) solely owns
+	 * media1_smmu_tbu0 (tcu_on -> sid_set -> tbu_on / tbu_off -> tcu_off).
+	 * POWER_VDEC_CORE must not toggle TBU on runtime resume/suspend or rollback.
+	 */
 	ret = vdec_qos_cfg();
 	if (ret) {
-		vdec_klog(LOGLVL_ERROR, "Failed to vdec qos cfg\n");
+		vdec_klog(LOGLVL_ERROR, "Failed to vdec qos cfg: %d\n", ret);
 		return ret;
 	}
 	for (i = 0; i < subsys_mgr.hantrodec_data.cores; i++)

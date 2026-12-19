@@ -129,11 +129,10 @@ struct txq {
 	int txqno;
 	int vqno;
 	struct virtq *vq;
-	struct mutex lock; /* protect structure fields */
 	struct work_struct tx_done_work;
 	struct tx_req *req_pool;
 	int req_pool_size;
-	int req_budget;
+	atomic_t req_budget;
 	int wr_idx;
 	int free_idx;
 	bool tx_started;

@@ -15,6 +15,7 @@
 
 #define RTC_CCR_IE BIT(DW_APB_RTC_CCR_RTC_IEN_BITADDRESSOFFSET)
 #define RTC_CCR_MASK BIT(DW_APB_RTC_CCR_RTC_MASK_BITADDRESSOFFSET)
+#define RTC_RSTAT_ACTIVE BIT(DW_APB_RTC_RSTAT_RTC_RSTAT_BITADDRESSOFFSET)
 
 /* convert seconds to 32bit counter value */
 #define SEC_TO_CNT(sec, freq) (sec * freq)
@@ -125,24 +126,9 @@ static int dw_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	return 0;
 }
 
-static int dw_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+static void dw_rtc_alarm_irq_csr_set_locked(struct dw_rtc_dev *pdata, uint32_t enabled)
 {
-	unsigned long flags;
-	struct dw_rtc_dev *pdata = dev_get_drvdata(dev);
-
-	spin_lock_irqsave(&pdata->slock, flags);
-	rtc_time64_to_tm(readl(pdata->csr_base + DW_APB_RTC_CMR), &alrm->time);
-	alrm->pending = readl(pdata->csr_base + DW_APB_RTC_RSTAT) & RTC_CCR_MASK;
-	alrm->enabled = readl(pdata->csr_base + DW_APB_RTC_CCR) & RTC_CCR_IE ? 1 : 0;
-	spin_unlock_irqrestore(&pdata->slock, flags);
-	return 0;
-}
-
-static int dw_rtc_alarm_irq_enable(struct device *dev, uint32_t enabled)
-{
-	struct dw_rtc_dev *pdata = dev_get_drvdata(dev);
 	uint32_t ccr;
-	int ret = 0;
 
 	ccr = readl(pdata->csr_base + DW_APB_RTC_CCR);
 	if (enabled) {
@@ -153,6 +139,39 @@ static int dw_rtc_alarm_irq_enable(struct device *dev, uint32_t enabled)
 		ccr |= RTC_CCR_MASK;
 	}
 	writel(ccr, pdata->csr_base + DW_APB_RTC_CCR);
+}
+
+static int dw_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+{
+	unsigned long flags;
+	struct dw_rtc_dev *pdata = dev_get_drvdata(dev);
+	uint32_t cmr_cnt;
+	uint32_t sec;
+	int ret;
+
+	spin_lock_irqsave(&pdata->slock, flags);
+	cmr_cnt = readl(pdata->csr_base + DW_APB_RTC_CMR);
+	sec = (pdata->rtc_freq > 0) ? CNT_TO_SEC(cmr_cnt + g_rtc_saved, pdata->rtc_freq) : 0;
+	alrm->pending = readl(pdata->csr_base + DW_APB_RTC_RSTAT) & RTC_RSTAT_ACTIVE ? 1 : 0;
+	alrm->enabled = readl(pdata->csr_base + DW_APB_RTC_CCR) & RTC_CCR_IE ? 1 : 0;
+	spin_unlock_irqrestore(&pdata->slock, flags);
+
+	ret = pmic_rtc_getwkalarm(alrm);
+	if (ret < 0)
+		rtc_time64_to_tm(sec, &alrm->time);
+	return 0;
+}
+
+static int dw_rtc_alarm_irq_enable(struct device *dev, uint32_t enabled)
+{
+	unsigned long flags;
+	struct dw_rtc_dev *pdata = dev_get_drvdata(dev);
+	int ret = 0;
+
+	spin_lock_irqsave(&pdata->slock, flags);
+	dw_rtc_alarm_irq_csr_set_locked(pdata, enabled);
+	spin_unlock_irqrestore(&pdata->slock, flags);
+
 	ret = pmic_rtc_poweroffalarm_enable(enabled);
 	if (ret)
 		dev_err(pdata->dev, "pmic_rtc_poweroffalarm_enable fail!\n");
@@ -169,24 +188,45 @@ static int dw_rtc_alarm_irq_enabled(struct device *dev)
 static int dw_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 {
 	unsigned long flags;
+	time64_t alarm_sec64;
 	uint32_t alarm_sec;
 	uint32_t alarm_count;
 	uint32_t match_count;
 	struct dw_rtc_dev *pdata = dev_get_drvdata(dev);
 	int ret = 0;
 
-	/* Converts the passed rtc time to a count value */
-	alarm_sec = rtc_tm_to_time64(&alrm->time);
+	if (!alrm->enabled) {
+		spin_lock_irqsave(&pdata->slock, flags);
+		dw_rtc_alarm_irq_csr_set_locked(pdata, 0);
+		dw_rtc_match_cnt_set(dev, 0);
+		spin_unlock_irqrestore(&pdata->slock, flags);
+		ret = pmic_rtc_poweroffalarm_enable(false);
+		if (ret < 0) {
+			dev_err(pdata->dev, "pmic_rtc_poweroffalarm_enable(false) fail!\n");
+			return ret;
+		}
+		return 0;
+	}
+
+	/* Converts the passed rtc time to a count value; reserve U32_MAX (0xffffffff) PMIC sentinel */
+	alarm_sec64 = rtc_tm_to_time64(&alrm->time);
+	if (alarm_sec64 < 0 || alarm_sec64 >= (time64_t)U32_MAX)
+		return -ERANGE;
+	alarm_sec = (uint32_t)alarm_sec64;
 	alarm_count = SEC_TO_CNT(alarm_sec, pdata->rtc_freq);
 	spin_lock_irqsave(&pdata->slock, flags);
 	/* Set Count's Match Value*/
 	match_count = alarm_count - g_rtc_saved;
 	dw_rtc_match_cnt_set(dev, match_count);
 	/* Enable Interrupt */
-	dw_rtc_alarm_irq_enable(dev, 1);
+	dw_rtc_alarm_irq_csr_set_locked(pdata, 1);
 	spin_unlock_irqrestore(&pdata->slock, flags);
 	ret = pmic_rtc_setwkalarm(alrm);
 	if (ret < 0) {
+		spin_lock_irqsave(&pdata->slock, flags);
+		dw_rtc_alarm_irq_csr_set_locked(pdata, 0);
+		dw_rtc_match_cnt_set(dev, 0);
+		spin_unlock_irqrestore(&pdata->slock, flags);
 		dev_err(pdata->dev, "pmic_rtc_setwkalarm fail!\n");
 		return ret;
 	}
@@ -300,8 +340,16 @@ static int dw_rtc_probe(struct platform_device *pdev)
 	}
 	pdata->np = node;
 
-	/* enable rtc alarm irq */
-	dw_rtc_alarm_irq_enable(&pdev->dev, ENABLE);
+	/* Keep DW_APB_RTC CSR alarm IRQ masked on boot without clobbering
+	 * PMIC CFG2_EN/CFG2_0; real alarms arm via dw_rtc_set_alarm(enabled=1).
+	 */
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&pdata->slock, flags);
+		dw_rtc_alarm_irq_csr_set_locked(pdata, DISABLE);
+		spin_unlock_irqrestore(&pdata->slock, flags);
+	}
 	ret = device_init_wakeup(&pdev->dev, ENABLE);
 	if (ret)
 		goto out_clk;

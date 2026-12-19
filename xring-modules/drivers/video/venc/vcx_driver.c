@@ -119,9 +119,7 @@ u32 runtime_cm_enable = 1;
  * hantroenc driver functions declarations
  ***************************************************************/
 int __init hantroenc_normal_init(void **_hantroenc_data);
-int __init hantroenc_vcmd_init(void **_vcmd_mgr);
 void __exit hantroenc_normal_cleanup(void);
-void __exit hantroenc_vcmd_cleanup(void);
 #ifdef CONFIG_ENC_PM
 int vcmd_pm_suspend(void *handler);
 int vcmd_pm_resume(void *handler);
@@ -194,6 +192,7 @@ static int hantroenc_probe(struct platform_device *pdev)
 		venc_init_klog(LOGLVL_ERROR, "Failed to init clock manager: %p!\n", enc_dev->cm);
 		goto enc_clk_mgr_init_fail;
 	}
+	venc_clk_mgr_set_levels(enc_dev->cm, enc_dev->pm->dvfs_cfg.clk_rate);
 
 	ret = hantroenc_power_on(enc_dev->pm);
 	if (ret) {
@@ -562,3 +561,4 @@ module_param(runtime_cm_enable, uint, 0644);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Verisilicon");
 MODULE_DESCRIPTION("VCX driver");
+MODULE_SOFTDEP("pre: xring-ade");

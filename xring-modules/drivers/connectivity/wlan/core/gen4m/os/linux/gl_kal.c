@@ -5671,7 +5671,7 @@ int hif_thread(void *data)
 #endif
 		if (prAdapter->fgIsFwOwn
 		    && (prGlueInfo->ulFlag == GLUE_FLAG_HIF_FW_OWN)) {
-			DBGLOG(INIT, INFO,
+			DBGLOG(INIT, TRACE,
 			       "Only FW OWN request, but now already done FW OWN\n");
 			clear_bit(GLUE_FLAG_HIF_FW_OWN_BIT,
 				  &prGlueInfo->ulFlag);
@@ -11511,7 +11511,7 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 	TX_FREE_SKBQ_TEMPLATE \
 	"\n"
 
-	DBGLOG(SW4, INFO, TEMP_LOG_TEMPLATE,
+	DBGLOG(SW4, TRACE, TEMP_LOG_TEMPLATE,
 		period,	(unsigned long long) perf->ulThroughput,
 		(unsigned long long) (perf->ulThroughput >> 20),
 		(unsigned long long) ((perf->ulThroughput >> 10) & BITS(0, 9)),
@@ -11689,7 +11689,7 @@ static uint32_t kalPerMonUpdate(struct ADAPTER *prAdapter)
 	"%lu,%lu,%lu,%lu,%lu|%lu,%lu,%lu,%lu,%lu^" \
 	"%lu,%lu,%lu,%lu,%lu\n" \
 
-	DBGLOG(SW4, INFO, TEMP_LOG_TEMPLATE,
+	DBGLOG(SW4, TRACE, TEMP_LOG_TEMPLATE,
 		head3,
 		RX_GET_CNT(&prAdapter->rRxCtrl, RX_INTR_COUNT),
 		RX_GET_CNT(&prAdapter->rRxCtrl, RX_TASKLET_COUNT),
@@ -19239,7 +19239,7 @@ void kalPrintUTCTime(void)
 	tv_android.tv_sec -= sys_tz.tz_minuteswest * 60;
 	rtc_time64_to_tm(tv_android.tv_sec, &tm_android);
 	if (tm.tm_sec % 10 == 0)
-		DBGLOG(INIT, INFO,
+		DBGLOG(INIT, TRACE,
 			"%d-%02d-%02d %02d:%02d:%02d.%u UTC;"
 			"android time %d-%02d-%02d %02d:%02d:%02d.%03d",
 		tm.tm_year + 1900, tm.tm_mon + 1,

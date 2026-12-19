@@ -855,7 +855,7 @@ int tcpci_exit_mode(struct tcpc_device *tcpc, uint16_t svid)
 
 int tcpci_report_hpd_state(struct tcpc_device *tcpc, uint32_t dp_status)
 {
-	struct tcp_notify tcp_noti;
+	struct tcp_notify tcp_noti = { 0 };
 	struct dp_data *dp_data = pd_get_dp_data(&tcpc->pd_port);
 
 	/* UFP_D to DFP_D only */
@@ -880,7 +880,7 @@ int tcpci_dp_status_update(struct tcpc_device *tcpc, uint32_t dp_status)
 
 int tcpci_dp_configure(struct tcpc_device *tcpc, uint32_t dp_config)
 {
-	struct tcp_notify tcp_noti;
+	struct tcp_notify tcp_noti = { 0 };
 	int ret;
 
 	mca_log_info("LocalCFG: 0x%x\n", dp_config);
@@ -897,15 +897,20 @@ int tcpci_dp_configure(struct tcpc_device *tcpc, uint32_t dp_config)
 		tcp_noti.ama_dp_state.sel_config = SW_UFP_D;
 		tcp_noti.ama_dp_state.pin_assignment = (dp_config >> 16) & 0xff;
 		break;
+	default:
+		tcp_noti.ama_dp_state.sel_config = SW_USB;
+		break;
 	}
-	if (tcp_noti.ama_dp_state.pin_assignment == 0)
+	if (tcp_noti.ama_dp_state.sel_config != SW_USB &&
+	    tcp_noti.ama_dp_state.pin_assignment == 0)
 		tcp_noti.ama_dp_state.pin_assignment = (dp_config >> 16) & 0xff;
 
 	mca_log_info("pin assignment: 0x%x\n",
 		tcp_noti.ama_dp_state.pin_assignment);
 	tcp_noti.ama_dp_state.signal = (dp_config >> 2) & 0x0f;
 	tcp_noti.ama_dp_state.polarity = tcpc->typec_polarity;
-	tcp_noti.ama_dp_state.active = 1;
+	tcp_noti.ama_dp_state.active =
+		(tcp_noti.ama_dp_state.sel_config != SW_USB) ? 1 : 0;
 	ret = tcpc_check_notify_time(tcpc, &tcp_noti,
 		TCP_NOTIFY_IDX_MODE, TCP_NOTIFY_AMA_DP_STATE);
 	return ret;
@@ -914,7 +919,7 @@ int tcpci_dp_configure(struct tcpc_device *tcpc, uint32_t dp_config)
 int tcpci_dp_attention(struct tcpc_device *tcpc, uint32_t dp_status)
 {
 	/* DFP_U : Not call this function during internal flow */
-	struct tcp_notify tcp_noti;
+	struct tcp_notify tcp_noti = { 0 };
 
 	mca_log_info("Attention: 0x%x\n", dp_status);
 	tcp_noti.ama_dp_attention.state = (uint8_t) dp_status;
@@ -934,7 +939,7 @@ int tcpci_dp_notify_status_update_done(
 int tcpci_dp_notify_config_start(struct tcpc_device *tcpc)
 {
 	/* DFP_U : Put signal & mux into the Safe State */
-	struct tcp_notify tcp_noti;
+	struct tcp_notify tcp_noti = { 0 };
 
 	mca_log_info("ConfigStart\n");
 	tcp_noti.ama_dp_state.sel_config = SW_USB;

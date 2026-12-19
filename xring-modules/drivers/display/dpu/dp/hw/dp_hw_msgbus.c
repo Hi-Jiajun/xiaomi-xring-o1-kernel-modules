@@ -59,6 +59,10 @@ struct dp_hw_msgbus *dp_hw_msgbus_init(struct dp_blk_cap *cap)
 	hw_msgbus->ops = &dp_hw_msgbus_ops;
 
 	cr_hw.iomem_base = ioremap(CR_APB_ADDRESS, CR_APB_SIZE);
+	if (!cr_hw.iomem_base) {
+		kfree(hw_msgbus);
+		return ERR_PTR(-ENOMEM);
+	}
 	cr_hw.base_addr = CR_APB_ADDRESS;
 	cr_hw.blk_len = CR_APB_SIZE;
 
@@ -67,6 +71,9 @@ struct dp_hw_msgbus *dp_hw_msgbus_init(struct dp_blk_cap *cap)
 
 void dp_hw_msgbus_deinit(struct dp_hw_msgbus *hw_msgbus)
 {
-	iounmap(cr_hw.iomem_base);
+	if (cr_hw.iomem_base) {
+		iounmap(cr_hw.iomem_base);
+		cr_hw.iomem_base = NULL;
+	}
 	kfree(hw_msgbus);
 }

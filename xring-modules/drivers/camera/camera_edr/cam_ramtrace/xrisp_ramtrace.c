@@ -58,6 +58,8 @@ const struct file_operations xrisp_ramtrace_fops = {
 
 static int proc_ramtrace_show(struct seq_file *m, void *v)
 {
+	if (!ramtrace_buf)
+		return 0;
 	seq_printf(m, "%s\n", (char *)ramtrace_buf);
 	return 0;
 }
@@ -100,14 +102,14 @@ static void ramtrace_ctl_handler(int ctl)
 		ramtrace_info("ramtrace stop, send cmd to FW\n");
 		msg.msgid = 1;
 		msg.opcode = EDR_MSG_OPCODE_RAMTRACE_STOP;
-		edr_ipc_send((void *)&msg, sizeof(struct edr_event));
+		edr_ipc_send((void *)&msg, sizeof(msg));
 
 	} else {
 		/* send start info to FW */
 		ramtrace_info("ramtrace start, send cmd to FW\n");
 		msg.msgid = 1;
 		msg.opcode = EDR_MSG_OPCODE_RAMTRACE_START;
-		edr_ipc_send((void *)&msg, sizeof(struct edr_event));
+		edr_ipc_send((void *)&msg, sizeof(msg));
 	}
 }
 

@@ -29,6 +29,7 @@
 #define TEE_SHM_POOL BIT(5) /* Memory allocated from pool */
 #define TEE_SHM_KERNEL_MAPPED BIT(6) /* Memory mapped in kernel space */
 #define TEE_SHM_PRIV BIT(7) /* Memory private to TEE driver */
+#define TEE_SHM_DYNAMIC_VMALLOC BIT(8) /* Memory allocated via vmalloc for user SHM */
 
 struct device;
 struct notifier_block;

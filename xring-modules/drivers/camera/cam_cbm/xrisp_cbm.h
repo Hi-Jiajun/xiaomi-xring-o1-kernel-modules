@@ -111,6 +111,14 @@ struct cam_buf_element {
 	struct dentry *entry;
 };
 
+enum cbm_probe_err_stage {
+	CBM_PROBE_ERR_NONE = 0,
+	CBM_PROBE_ERR_CBT,
+	CBM_PROBE_ERR_DMA_MASK,
+	CBM_PROBE_ERR_IOMMU,
+	CBM_PROBE_ERR_IOVA,
+};
+
 struct cam_buf_manager {
 	struct device *dev;
 	struct dma_heap *system_heap;
@@ -121,6 +129,8 @@ struct cam_buf_manager {
 	struct iommu_device *i_dev;
 
 	bool avalid;
+	int err_stage;
+	int err_ret;
 
 	unsigned long *bitmap;
 	size_t bits;
@@ -143,7 +153,7 @@ void cbm_cbt_exit(void);
 int cbm_iova_region_init(void);
 void cbm_iova_region_exit(void);
 
-bool cbm_avlid(void);
+bool cbm_valid(void);
 
 int cbm_buf_iovmap(struct cam_buf_iomap *obj);
 void cbm_buf_iovunmap(struct cam_buf_iomap *obj);

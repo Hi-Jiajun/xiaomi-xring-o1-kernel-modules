@@ -440,8 +440,8 @@ static ssize_t store_cpu_class(struct kobject *kobj,
 		if (mask_val & (1U << cpu))
 			cpumask_set_cpu(cpu, &mask);
 
-	spin_lock_irqsave(&gic_class_lock, flags);
 	cpus_read_lock();
+	spin_lock_irqsave(&gic_class_lock, flags);
 	if (cpumask_intersects(&mask, cpu_online_mask))
 		gic_update_cpu_class(mask_val);
 	else
@@ -459,8 +459,8 @@ static ssize_t store_cpu_class(struct kobject *kobj,
 		cpumask_and(&gic_routing_data.class0_active_cpus,
 					&gic_routing_data.gic_routing_class1_cpus,
 					cpu_online_mask);
-	cpus_read_unlock();
 	spin_unlock_irqrestore(&gic_class_lock, flags);
+	cpus_read_unlock();
 
 	return count;
 }

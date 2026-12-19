@@ -44,6 +44,7 @@ static int shm_get_kernel_pages(unsigned long start, size_t page_count,
 			page = vmalloc_to_page((void *)(start + PAGE_SIZE * n));
 			if (!page) {
 				pr_err("vmalloc_to_page is error\n");
+				shm_put_kernel_pages(pages, n);
 				return -ENOMEM;
 			}
 
@@ -71,6 +72,8 @@ static void release_registered_pages(struct tee_shm *shm)
 			shm_put_kernel_pages(shm->pages, shm->num_pages);
 
 		kfree(shm->pages);
+		shm->pages = NULL;
+		shm->num_pages = 0;
 	}
 }
 
@@ -93,6 +96,10 @@ static void tee_shm_release(struct tee_device *teedev, struct tee_shm *shm)
 				"unregister shm %p failed: %d", shm, rc);
 
 		release_registered_pages(shm);
+		if ((shm->flags & TEE_SHM_DYNAMIC_VMALLOC) && shm->kaddr) {
+			mitee_shm_vfree(shm->kaddr);
+			shm->kaddr = NULL;
+		}
 	}
 
 	teedev_ctx_put(shm->ctx);
@@ -199,6 +206,8 @@ struct tee_shm *tee_shm_register(struct tee_context *ctx, unsigned long addr,
 	struct tee_device *teedev;
 	const u32 req_user_flags = TEE_SHM_DMA_BUF | TEE_SHM_USER_MAPPED;
 	const u32 req_kernel_flags = TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED;
+	const u32 req_vmalloc_flags = TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED |
+				      TEE_SHM_DYNAMIC_VMALLOC;
 	struct tee_shm *shm;
 	unsigned long start;
 	size_t num_pages;
@@ -214,7 +223,8 @@ struct tee_shm *tee_shm_register(struct tee_context *ctx, unsigned long addr,
 
 	mitee_bench_timestamp(0, "tee_shm_register enter");
 
-	if (flags != req_user_flags && flags != req_kernel_flags) {
+	if (flags != req_user_flags && flags != req_kernel_flags &&
+	    flags != req_vmalloc_flags) {
 		pr_err("flags is failed (0x%x)\n", flags);
 		return ERR_PTR(-ENOTSUPP);
 	}
@@ -255,7 +265,15 @@ struct tee_shm *tee_shm_register(struct tee_context *ctx, unsigned long addr,
 	start = rounddown(addr, PAGE_SIZE);
 	shm->offset = addr - start;
 	shm->size = length;
+	if (addr + length > ULONG_MAX - (PAGE_SIZE - 1)) {
+		ret = ERR_PTR(-EOVERFLOW);
+		goto err;
+	}
 	num_pages = (roundup(addr + length, PAGE_SIZE) - start) / PAGE_SIZE;
+	if (num_pages == 0 || num_pages > INT_MAX) {
+		ret = ERR_PTR(-EINVAL);
+		goto err;
+	}
 	shm->pages = kcalloc(num_pages, sizeof(*shm->pages), GFP_KERNEL);
 	if (!shm->pages) {
 		pr_err("shm->pages alloc is failed. num_pages: %lx\n", num_pages);
@@ -270,7 +288,7 @@ struct tee_shm *tee_shm_register(struct tee_context *ctx, unsigned long addr,
 		rc = shm_get_kernel_pages(start, num_pages, shm->pages);
 	if (rc > 0)
 		shm->num_pages = rc;
-	if (rc != num_pages) {
+	if (rc < 0 || (size_t)rc != num_pages) {
 		if (rc >= 0)
 			rc = -ENOMEM;
 		pr_err("rc = 0x%x num_pages = 0x%zx\n", rc, num_pages);
@@ -350,13 +368,47 @@ static int tee_shm_fop_mmap(struct file *filp, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
+	if (shm->flags & TEE_SHM_DYNAMIC_VMALLOC) {
+		size_t pages = vma_pages(vma);
+		size_t i;
+
+		if (!shm->pages || !shm->num_pages || !pages ||
+		    vma->vm_pgoff > shm->num_pages ||
+		    pages > shm->num_pages - vma->vm_pgoff) {
+			pr_err("val is error\n");
+			return -EINVAL;
+		}
+
+		for (i = 0; i < pages; i++) {
+			struct page *page = shm->pages[vma->vm_pgoff + i];
+			int rc;
+
+			if (!page) {
+				pr_err("page is error\n");
+				return -EINVAL;
+			}
+
+			rc = remap_pfn_range(vma,
+					     vma->vm_start + (i << PAGE_SHIFT),
+					     page_to_pfn(page), PAGE_SIZE,
+					     vma->vm_page_prot);
+			if (rc) {
+				pr_err("remap_pfn_range is error\n");
+				return rc;
+			}
+		}
+		return 0;
+	}
+
 	/* check for overflowing the buffer's size */
-	if (vma->vm_pgoff + vma_pages(vma) > shm->size >> PAGE_SHIFT) {
+	if (vma->vm_pgoff > (shm->size >> PAGE_SHIFT) ||
+	    vma_pages(vma) > (shm->size >> PAGE_SHIFT) - vma->vm_pgoff) {
 		pr_err("val is error\n");
 		return -EINVAL;
 	}
 
-	return remap_pfn_range(vma, vma->vm_start, shm->paddr >> PAGE_SHIFT,
+	return remap_pfn_range(vma, vma->vm_start,
+			       (shm->paddr >> PAGE_SHIFT) + vma->vm_pgoff,
 			       size, vma->vm_page_prot);
 }
 

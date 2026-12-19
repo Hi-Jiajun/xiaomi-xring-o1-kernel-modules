@@ -32,6 +32,10 @@ int mpam_get_cgroup_subsys_id(const char *path_str, int *cgroup_id);
 
 int mpam_set_cpu_enable(int enable);
 int mpam_get_cpu_enable_status(void);
+int mpam_set_qos_enable(bool enable);
+bool mpam_get_qos_enable(void);
+int mpam_set_high_qos_partid(u16 partid);
+u16 mpam_get_high_qos_partid(void);
 
 int mpam_map_mgr_init(void);
 void mpam_map_mgr_exit(void);

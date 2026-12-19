@@ -28,9 +28,8 @@
 #include "optee_bench.h"
 #include "optee_private.h"
 #include "tee_bench.h"
+#include "tee/tee_private.h"
 
-#define MAX_TPATH_LEN				512
-#define MAX_CA_PATH				128
 #define UUID_MAX_STR_LEN			255U
 #define CLIENT_VAL_LEN				4U
 
@@ -815,12 +814,58 @@ int optee_check_mem_type(unsigned long start, size_t num_pages)
 	 * Allow kernel address to register with OP-TEE as kernel
 	 * pages are configured as normal memory only.
 	 */
-	if (virt_addr_valid((const void *)(uintptr_t)start))
+	if (virt_addr_valid((const void *)(uintptr_t)start) ||
+	    is_vmalloc_addr((const void *)(uintptr_t)start))
 		return 0;
+
+	if (!mm)
+		return -EINVAL;
 
 	mmap_read_lock(mm);
 	rc = __check_mem_type(mm, start, start + num_pages * PAGE_SIZE);
 	mmap_read_unlock(mm);
 
 	return rc;
+}
+
+void *mitee_shm_vzalloc(unsigned long size)
+{
+	return vzalloc(size);
+}
+
+void mitee_shm_vfree(const void *addr)
+{
+	vfree(addr);
+}
+
+char *mitee_get_current_ca_path(char *tpath, int len)
+{
+	struct mm_struct *mm = current->mm;
+	struct file *exe_file;
+	char *ca_path;
+	char *res = NULL;
+
+	if (!mm) {
+		pr_err("current->mm is NULL\n");
+		return NULL;
+	}
+
+	rcu_read_lock();
+	exe_file = get_file_rcu(&mm->exe_file);
+	rcu_read_unlock();
+	if (!exe_file) {
+		pr_err("current->mm->exe_file is NULL\n");
+		return NULL;
+	}
+
+	memset(tpath, 0, len);
+	ca_path = d_path(&exe_file->f_path, tpath, len);
+	if (IS_ERR(ca_path)) {
+		pr_err("get ca path error\n");
+		goto out;
+	}
+	res = ca_path;
+out:
+	fput(exe_file);
+	return res;
 }

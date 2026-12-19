@@ -19,6 +19,7 @@
 
 #include <linux/init.h>
 #include <linux/atomic.h>
+#include <linux/err.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
@@ -196,6 +197,24 @@ static DEFINE_MUTEX(sc660x_shutdown_lock);
 static DECLARE_RWSEM(sc660x_write_rwsem);
 static atomic_t sc660x_shutdown_state = ATOMIC_INIT(SC660X_PHASE_ACTIVE);
 static atomic_long_t sc660x_shutdown_owner = ATOMIC_LONG_INIT(0);
+static atomic_long_t sc660x_shutdown_event_task = ATOMIC_LONG_INIT(0);
+static atomic_long_t sc660x_shutdown_timer_task = ATOMIC_LONG_INIT(0);
+
+static bool sc660x_is_shutdown_allowed_task(void)
+{
+    unsigned long self = (unsigned long)current;
+    unsigned long owner = (unsigned long)atomic_long_read(&sc660x_shutdown_owner);
+    unsigned long evt = (unsigned long)atomic_long_read(&sc660x_shutdown_event_task);
+    unsigned long tmr = (unsigned long)atomic_long_read(&sc660x_shutdown_timer_task);
+
+    if (owner && self == owner)
+        return true;
+    if (evt && self == evt)
+        return true;
+    if (tmr && self == tmr)
+        return true;
+    return false;
+}
 
 static bool sc660x_write_blocked(void)
 {
@@ -204,8 +223,7 @@ static bool sc660x_write_blocked(void)
     if (likely(state == SC660X_PHASE_ACTIVE))
         return false;
     if (state == SC660X_PHASE_SHUTTING_DOWN &&
-        (unsigned long)atomic_long_read(&sc660x_shutdown_owner) ==
-        (unsigned long)current)
+        sc660x_is_shutdown_allowed_task())
         return false;
     return true;
 }
@@ -1419,15 +1437,30 @@ static void sc660x_shutdown(struct i2c_client *client)
         disable_irq(sc->irq);
 
     /*
-     * Publish SHUTTING_DOWN and owner BEFORE acquiring the write lock so
-     * incoming external writers bail out immediately on the fast path
-     * without starving down_write() under heavy contention, then acquire
-     * and release the leaf rwsem solely to drain every already-in-flight
-     * external SMBus write BEFORE resetting TCPC. Releasing the rwsem
-     * before tcpm_shutdown() prevents lock inversion with external_tcpc
-     * and rt_regmap while allowing only this shutdown owner to reset.
+     * Publish SHUTTING_DOWN and the authorized shutdown task snapshots
+     * (the shutdown caller plus external_tcpc's event_task and timer_task
+     * kthreads) BEFORE acquiring the write lock so incoming external
+     * writers bail out immediately on the fast path without starving
+     * down_write() under heavy contention, while external_tcpc can still
+     * complete CC detach and IC reset during tcpm_shutdown() without
+     * deadlocking on this fence. Snapshot task pointers as opaque integer
+     * values to avoid any struct tcpc_device dereference on the lockless
+     * write fast path, then acquire and release the leaf rwsem solely to
+     * drain already-in-flight external SMBus writes before resetting TCPC.
      */
     atomic_long_set(&sc660x_shutdown_owner, (long)(unsigned long)current);
+    if (sc != NULL && sc->tcpc != NULL) {
+        struct task_struct *evt_task = sc->tcpc->event_task;
+        struct task_struct *tmr_task = sc->tcpc->timer_task;
+
+        atomic_long_set(&sc660x_shutdown_event_task,
+                !IS_ERR_OR_NULL(evt_task) ? (long)(unsigned long)evt_task : 0L);
+        atomic_long_set(&sc660x_shutdown_timer_task,
+                !IS_ERR_OR_NULL(tmr_task) ? (long)(unsigned long)tmr_task : 0L);
+    } else {
+        atomic_long_set(&sc660x_shutdown_event_task, 0L);
+        atomic_long_set(&sc660x_shutdown_timer_task, 0L);
+    }
     atomic_set_release(&sc660x_shutdown_state, SC660X_PHASE_SHUTTING_DOWN);
     down_write(&sc660x_write_rwsem);
     up_write(&sc660x_write_rwsem);
@@ -1452,6 +1485,8 @@ static void sc660x_shutdown(struct i2c_client *client)
     atomic_set_release(&sc660x_shutdown_state, SC660X_PHASE_SHUTDOWN_DONE);
     down_write(&sc660x_write_rwsem);
     atomic_long_set(&sc660x_shutdown_owner, 0);
+    atomic_long_set(&sc660x_shutdown_event_task, 0);
+    atomic_long_set(&sc660x_shutdown_timer_task, 0);
     up_write(&sc660x_write_rwsem);
     mutex_unlock(&sc660x_shutdown_lock);
 }

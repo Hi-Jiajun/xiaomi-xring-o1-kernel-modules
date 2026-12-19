@@ -13,7 +13,7 @@
 #include "xrisp_log.h"
 
 static struct xrisp_log_data xrisp_log_priv = {
-	.log_level = XRISP_LOG_ERROR,
+	.log_level = XRISP_LOG_KEY,
 };
 
 int cam_log_set_level(int level)

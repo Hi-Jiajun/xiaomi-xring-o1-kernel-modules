@@ -1823,7 +1823,7 @@ static const struct of_device_id fk_audio_usb_dt_match[] = {
 
 static struct platform_driver fk_audio_usb_driver = {
 	.driver = {
-		.name = "fk-audio-usb",
+		.name = "xr-audio-usb",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_audio_usb_dt_match,
 		.suppress_bind_attrs = true,

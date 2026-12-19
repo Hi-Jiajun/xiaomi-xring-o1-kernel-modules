@@ -261,11 +261,19 @@ static void kbase_xr_mdr_gpu_dump(u32 modid, u32 etype,
 	KBASE_KTRACE_DUMP(kbdev);
 #endif
 
+#if IS_ENABLED(CONFIG_MALI_XR_EDR_SYNC)
 	if (edr_drv_submit_api_sync(XRING_S_GPU, edr_subtype, EDR_LOGCAT, log_path))
 		dev_err(kbdev->dev, "edr_subtype[%x] catch error", edr_subtype);
+#else
+	dev_warn(kbdev->dev,
+		 "%s: xr_isp edr sync disabled (type=0x%x, loginfo=0x%x); "
+		 "modid[%x], etype[%x], edr_subtype[%x], log_path[%s]",
+		 __func__, (u32)XRING_S_GPU, (u32)EDR_LOGCAT,
+		 modid, etype, edr_subtype, log_path ? log_path : "(null)");
+#endif
 
 	dev_err(kbdev->dev, "%s modid[%x], etype[%x], coreid[%llx], log_path[%s]",
-		__func__, modid, etype, coreid, log_path);
+		__func__, modid, etype, coreid, log_path ? log_path : "(null)");
 }
 
 static void kbase_xr_mdr_gpu_reset(u32 modid, u32 etype, u64 coreid, void *data)

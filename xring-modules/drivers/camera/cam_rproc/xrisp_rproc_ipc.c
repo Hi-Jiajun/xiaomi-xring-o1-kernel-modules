@@ -10,6 +10,8 @@
 #define dev_fmt(fmt) "[XRISP_DRV][%s] %s(%d): " fmt, "rproc_ipc", __func__, __LINE__
 
 #include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <soc/xring/xr_timestamp.h>
 #include <soc/xring/ipc/xr_rproc.h>
 #include "xrisp_rproc.h"
 #include "xrisp_rproc_api.h"
@@ -64,16 +66,30 @@ static void xrisp_rproc_mbox_recv_callback(void *rx_buff, void *arg)
 
 	if (msg_type == XRISP_RPROC_MSG_KICK) {
 		ktime_t now = ktime_get();
+		u64 fw_ts_us = get_unaligned((const u64 *)((const u8 *)rx_buff + 8));
+		u64 delta_us = (u64)(xr_timestamp_gettime() / 1000) - fw_ts_us;
+
+		if (delta_us > 8000)
+			XRISP_PR_WARN("ipc trace: kick fw2ap long time %lluus", delta_us);
 
 		if (queue_work(g_xrproc->workqueue, &g_xrproc->kick_work))
 			g_xrproc->kick_time = now;
 		return;
 	}
 
-	if (!rproc_msg_cb[msg_type].callback || !rproc_msg_cb[msg_type].priv)
+	if (!rproc_msg_cb[msg_type].callback || !rproc_msg_cb[msg_type].priv) {
 		XRISP_PR_WARN("no work to do for %d", msg_type);
+		return;
+	}
+
+	if (msg_type == XRISP_RPROC_SET_MUP_REGION_DONE) {
+		rproc_msg_cb[msg_type].callback(rproc_msg_cb[msg_type].priv, rx_buff);
+		return;
+	}
 
 	rproc_work = kzalloc(sizeof(struct rproc_mbox_work), GFP_ATOMIC);
+	if (!rproc_work)
+		return;
 	memcpy(rproc_work->data, rx_buff, MBOX_MAX_DATA_REG * sizeof(uint32_t));
 	rproc_work->priv = rproc_msg_cb[msg_type].priv;
 	rproc_work->callback = rproc_msg_cb[msg_type].callback;

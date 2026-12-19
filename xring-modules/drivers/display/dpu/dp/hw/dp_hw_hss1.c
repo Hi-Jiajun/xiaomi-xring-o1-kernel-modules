@@ -39,6 +39,10 @@ struct dp_hw_hss1 *dp_hw_hss1_init(void)
 		return ERR_PTR(-ENOMEM);
 
 	hw_hss1->hw.iomem_base = ioremap(HSS1_CRG_ADDRESS, HSS1_CRG_SIZE);
+	if (!hw_hss1->hw.iomem_base) {
+		kfree(hw_hss1);
+		return ERR_PTR(-ENOMEM);
+	}
 	hw_hss1->hw.base_addr = HSS1_CRG_ADDRESS;
 	hw_hss1->hw.blk_len = HSS1_CRG_SIZE;
 	hw_hss1->ops = &dp_hw_hss1_ops;
@@ -48,6 +52,9 @@ struct dp_hw_hss1 *dp_hw_hss1_init(void)
 
 void dp_hw_hss1_deinit(struct dp_hw_hss1 *hw_hss1)
 {
-	iounmap(hw_hss1->hw.iomem_base);
+	if (!hw_hss1)
+		return;
+	if (hw_hss1->hw.iomem_base)
+		iounmap(hw_hss1->hw.iomem_base);
 	kfree(hw_hss1);
 }

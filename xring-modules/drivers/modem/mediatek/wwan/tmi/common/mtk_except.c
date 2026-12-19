@@ -30,7 +30,19 @@ bool mtk_except_link_err_trigger_panic;
 int mtk_except_linkerr_type = -1;		// 0: no err  1:suspend  2:mtk_cldma_tx  3.mtk_dpmaif_doorbell_work
 
 extern int xring_pcie_disable_data_trans(int port);
-extern void mtk_pwrctl_fldr_remove_rescan(struct work_struct *work);
+#if !IS_ENABLED(CONFIG_MTK_WWAN_PWRCTL_SUPPORT)
+extern int mtk_pwrctl_fldr_remove_rescan(void);
+#endif
+
+static void mtk_except_dbg_link_err_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct mtk_md_except *except = container_of(dwork, struct mtk_md_except, remove_rescan);
+	struct mtk_md_dev *mdev = container_of(except, struct mtk_md_dev, except);
+
+	MTK_INFO(mdev, "perform remove rescan flow\n");
+	mtk_pwrctl_fldr_remove_rescan();
+}
 
 static void mtk_except_start_monitor(struct mtk_md_dev *mdev, unsigned long expires)
 {
@@ -70,21 +82,15 @@ int mtk_except_report_evt(struct mtk_md_dev *mdev, enum mtk_except_evt evt)
 			err = mtk_hw_mmio_check(mdev);
 			MTK_INFO(mdev, "EXCEPT_LINK_ERR after mtk_hw_mmio_check: err=%d\n", err);
 			if (err) {
+				atomic_or(MTK_EXCEPT_LINK_ERR_IGNORE, &except->flag);
 #if IS_ENABLED(CONFIG_MTK_WWAN_PWRCTL_SUPPORT)
-				//mtk_pcie_disable_data_trans(MTK_PCIE_PORT_NUM);
 				xring_pcie_disable_data_trans(0);
 #endif
-				//mtk_except_link_err_trigger_panic = true;
 				{
-					//extern void t800_recovery_start(int value1, int value2);
-					//t800_recovery_start(5, 1);
 					extern void t800_send_platform_uevent(int id, int sub_id, int value1, int value2, int value3);
-					t800_send_platform_uevent(5/*MTK_UEVENT_MODEM_MONITOR*/, 5/*MODEM_MONITOR_PCIE_ERR*/, 5, mtk_except_linkerr_type, 0);
+					t800_send_platform_uevent(5/*MTK_UEVENT_MODEM_MONITOR*/, 5/*MODEM_MONITOR_PCIE_ERR*/, 100, mtk_except_linkerr_type, 0);
 				}
-				atomic_or(MTK_EXCEPT_LINK_ERR_IGNORE, &except->flag);
 				mtk_except_linkerr_type = 0;
-				//mtk_fsm_evt_submit(mdev, FSM_EVT_LINKDOWN, FSM_F_DFLT, NULL, 0, 0);
-				schedule_delayed_work(&except->remove_rescan, msecs_to_jiffies(1));
 			}
 		}
 #else
@@ -117,6 +123,12 @@ int mtk_except_report_evt(struct mtk_md_dev *mdev, enum mtk_except_evt evt)
 		} else {
 			MTK_INFO(mdev, "RGU ignored\n");
 			break;
+		}
+
+		{
+			extern void t800_send_platform_uevent(int id, int sub_id, int value1, int value2, int value3);
+			t800_send_platform_uevent(5/*MTK_UEVENT_MODEM_MONITOR*/, 14/*MODEM_MONITOR_RGU*/,
+						  dev_cfg, val, (dev_cfg & 0x1F));
 		}
 
 		pm_runtime_get_sync(mdev->dev);
@@ -165,6 +177,8 @@ static void mtk_except_pwrctl_handler(enum pwrctl_evt evt, void *data)
 
 	switch (evt) {
 	case PWRCTL_EVT_RESET:
+		if (mdev->fsm && mdev->fsm->state == FSM_STATE_OFF)
+			break;
 		timer_delete_sync(&except->timer);
 		mtk_fsm_evt_submit(mdev, FSM_EVT_PWROFF, FSM_F_DFLT, NULL, 0, EVT_MODE_BLOCKING);
 		fallthrough;
@@ -265,7 +279,7 @@ int mtk_except_init(struct mtk_md_dev *mdev)
 
 	timer_setup(&except->timer, mtk_except_link_monitor, 0);
 	atomic_set(&except->flag, MTK_EXCEPT_INIT_FLAG);
-	INIT_DELAYED_WORK(&except->remove_rescan, mtk_pwrctl_fldr_remove_rescan);
+	INIT_DELAYED_WORK(&except->remove_rescan, mtk_except_dbg_link_err_work);
 #if IS_ENABLED(CONFIG_MTK_WWAN_PWRCTL_SUPPORT)
 	mtk_pwrctl_event_register_callback(mtk_except_pwrctl_handler, except);
 #endif

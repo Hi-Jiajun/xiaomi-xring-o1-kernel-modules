@@ -159,12 +159,16 @@ static int firq_dev_init(struct platform_device *pdev)
 	int irq;
 	struct device *dev = &pdev->dev;
 	struct firq_dev_s *firq_devs;
+	const int ch_num = g_firq_dev_chans->channel_num;
 
-	firq_devs = devm_kcalloc(dev, g_firq_dev_chans->channel_num, sizeof(*firq_devs), GFP_KERNEL);
+	if (ch_num <= 0 || ch_num > FIRQ_MAX_CHANNELS)
+		return -EINVAL;
+
+	firq_devs = devm_kcalloc(dev, (size_t)ch_num, sizeof(*firq_devs), GFP_KERNEL);
 	if (!firq_devs)
 		return -ENOMEM;
 
-	for (int chan = 0; chan < g_firq_dev_chans->channel_num; chan++) {
+	for (int chan = 0; chan < ch_num; chan++) {
 		firq_devs[chan].channel = chan;
 		firq_devs[chan].irq = -1;
 		INIT_WORK(&firq_devs[chan].work, firq_recv_message_worker);
@@ -189,7 +193,7 @@ static int firq_dev_init(struct platform_device *pdev)
 	return 0;
 
 err_free_irqs:
-	for (int j = 0; j < g_firq_dev_chans->channel_num; j++) {
+	for (int j = 0; j < ch_num; j++) {
 		if (firq_devs[j].irq > 0) {
 			devm_free_irq(dev, firq_devs[j].irq, &firq_devs[j]);
 			firq_devs[j].irq = -1;

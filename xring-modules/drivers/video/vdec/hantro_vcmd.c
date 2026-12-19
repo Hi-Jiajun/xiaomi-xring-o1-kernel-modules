@@ -264,6 +264,35 @@ extern void xplayer_set_display_dma_buf(struct dma_buf *buf,
 		struct xplayer_iommu_format_info *iommu_info);
 extern void xplayer_get_cmdlist(struct xplayer_cmdlist_addr *info);
 
+XRING_K5_STATIC_ASSERT(sizeof(struct exchange_parameter) == 40U,
+		       "legacy vdec exchange_parameter must remain 40B");
+XRING_K5_STATIC_ASSERT(sizeof(struct vdec_clk_info) == 24U,
+		       "OS4 vdec_clk_info must be 24B");
+XRING_K5_STATIC_ASSERT(offsetof(struct vdec_clk_info, bitrate) == 0x14U,
+		       "OS4 vdec_clk_info.bitrate must be at +0x14");
+XRING_K5_STATIC_ASSERT(sizeof(struct exchange_parameter_os4) == 56U,
+		       "OS4 vdec exchange_parameter_os4 must be 56B");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, owner) == 0x00U,
+		       "OS4 vdec owner must be at +0x00");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, interrupt_ctrl) == 0x08U,
+		       "OS4 vdec interrupt_ctrl must be at +0x08");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, module_type) == 0x10U,
+		       "OS4 vdec module_type must be at +0x10");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, cmdbuf_size) == 0x12U,
+		       "OS4 vdec cmdbuf_size must be at +0x12");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, cmdbuf_id) == 0x14U,
+		       "OS4 vdec cmdbuf_id must be at +0x14");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, core_id) == 0x16U,
+		       "OS4 vdec core_id must be at +0x16");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, core_mask) == 0x18U,
+		       "OS4 vdec core_mask must be at +0x18");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, flags) == 0x1aU,
+		       "OS4 vdec flags must be at +0x1a");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, clk_info) == 0x1cU,
+		       "OS4 vdec clk_info must be at +0x1c");
+XRING_K5_STATIC_ASSERT(offsetof(struct exchange_parameter_os4, pad) == 0x34U,
+		       "OS4 vdec pad must be at +0x34");
+
 /****************************************************************
  * watchdog, irq_simulation, kernel thread and debug functions
  ***************************************************************/
@@ -1430,6 +1459,9 @@ static void vcmd_init_objs(vcmd_mgr_t *vcmd_mgr) {
 		obj->cmd_pa = m0->pa + CMDBUF_OFF(i);
 		obj->mmu_cmd_ba = m0->mmu_ba + CMDBUF_OFF(i);
 		obj->po = NULL;
+		spin_lock_init(&obj->slot_lock);
+		obj->slot_gen = 0;
+		obj->slot_state = CMDBUF_SLOT_FREE;
 
 		obj->status_size = SLOT_SIZE_STATUSBUF;
 		obj->status_va = m1->va + STATUSBUF_OFF_32(i);
@@ -1588,9 +1620,16 @@ static void return_cmdbuf(vcmd_mgr_t *vcmd_mgr, u32 id)
 	struct si_linked_list *list = &vcmd_mgr->free_obj_list;
 	struct si_linked_node *node = &list->nodes[id];
 	struct cmdbuf_obj *obj = (struct cmdbuf_obj *)node->data;
+	unsigned long sflags;
 	u32 is_free = 0;
 
-	obj->po = NULL;
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	WRITE_ONCE(obj->po, NULL);
+	obj->owner = NULL;
+	obj->cmdbuf_need_remove = 0;
+	obj->cmdbuf_linked = 0;
+	obj->slot_state = CMDBUF_SLOT_FREE;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
 
 	spin_lock(&list->spinlock);
 	if (obj->is_occupied == 0) {
@@ -1697,20 +1736,28 @@ static void _set_rreg_addr(struct hantrovcmd_dev *dev, struct cmdbuf_obj *obj) {
 		reg_mem_ba = (addr_t)dev->mmu_reg_mem_ba;
 	}
 
-	/* first jmp cmd length */
-	if (obj->has_jmp_cmd)
-		jmp_len = sizeof(struct cmd_jmp_t);
-	//read vcmd executing ID register into ddr memory.
+	/* first jmp cmd length (present on VCMD < HW_ID_1_5_5 when JMP-terminated) */
+	jmp_len = xring_k5_vdec_prologue_rreg_offset(dev->hw_version_id,
+						     obj->has_jmp_cmd != 0);
+	/* read vcmd executing ID register into DDR memory (full 16B RREG cmd). */
 	p = (u8 *)obj->cmd_va;
 	cmd_rreg = (struct cmd_rreg_t *)(p + jmp_len);
+	cmd_rreg->opcode = XRING_K5_VDEC_PROLOGUE_RREG_OPCODE;
 	CMD_SET_ADDR(cmd_rreg, reg_mem_ba + REG_ID2_CMDBUF_EXE_ID * 4);
+	cmd_rreg->padding = 0;
 
-	//read vcmd all registers into ddr memory.
+	/* read vcmd all registers into DDR memory. */
 	if (obj->has_jmp_cmd)
 		p = (u8 *)_get_jmp_cmd(obj);
 	else
 		p = (u8 *)_get_end_cmd(obj);
 	cmd_rreg = (struct cmd_rreg_t *)(p - sizeof(struct cmd_rreg_t));
+	if ((void *)cmd_rreg < (void *)obj->cmd_va) {
+		vcmd_klog(LOGLVL_ERROR, "obj->cmd_va=%#llx cmd_rreg=%#llx\n",
+			  (u64)(unsigned long)obj->cmd_va,
+			  (u64)(unsigned long)cmd_rreg);
+		return;
+	}
 	CMD_SET_ADDR(cmd_rreg, reg_mem_ba);
 }
 
@@ -1719,8 +1766,8 @@ static void _set_rreg_addr(struct hantrovcmd_dev *dev, struct cmdbuf_obj *obj) {
  */
 static void _set_cmds(struct hantrovcmd_dev *dev, struct cmdbuf_obj *obj)
 {
-	/* set first jmp cmd */
-	if (obj->has_jmp_cmd)
+	/* set first jmp cmd for VCMD < HW_ID_1_5_5 */
+	if (dev->hw_version_id < HW_ID_1_5_5 && obj->has_jmp_cmd)
 		_set_jmp_cmd(dev, obj);
 	/* set 1st/2nd rreg and last cmd bus address */
 	_set_rreg_addr(dev, obj);
@@ -1737,10 +1784,12 @@ static void _update_jmp_ie(struct hantrovcmd_dev *dev, struct cmdbuf_obj *obj) {
 			dev->duration = 0;
 		} else {
 			dev->duration += obj->workload;
-			if (dev->duration >= VCMD_INTR_INTERVAL) {
+			if (dev->duration >= VCMD_INTR_INTERVAL ||
+			    obj->priority == CMDBUF_PRIORITY_HIGH) {
 				cmd_jmp = _get_jmp_cmd(obj);
 				obj->jmp_ie = 1;
 				cmd_jmp->opcode |= JMP_IE(1);
+				dev->duration = 0;
 			}
 		}
 	}
@@ -1784,8 +1833,11 @@ static void dev_link_cmdbuf(struct hantrovcmd_dev *dev,
 			CMD_SET_ADDR(cmd_jmp, next_ba);
 			op = cmd_jmp->opcode;
 			cmd_jmp->opcode = OPCODE_JMP |
-								JMP_RDY(1) | JMP_IE(JMP_G_IE(op)) |
-								JMP_NEXT_LEN(sizeof(struct cmd_jmp_t) / 8);
+				JMP_RDY(1) | JMP_IE(JMP_G_IE(op)) |
+				JMP_NEXT_LEN(xring_k5_vdec_link_next_len(
+					dev->hw_version_id,
+					next_obj->cmdbuf_size,
+					next_obj->has_jmp_cmd != 0));
 		}
 	}
 
@@ -1837,13 +1889,13 @@ static void proc_add_done_job(vcmd_mgr_t *vcmd_mgr, struct cmdbuf_obj *obj) {
 	u32 is_empty, is_wait;
 	struct hantrovcmd_dev *dev;
 
-	if (!obj->po) {
+	po = READ_ONCE(obj->po);
+	if (!po) {
 		vcmd_klog(LOGLVL_INFO, "%s: the po and cmdbufs of this po has been released!\n",
 						__func__);
 		return;
 	}
 
-	po = obj->po;
 	list = &po->job_done_list;
 	if (obj->core_id > 0) {
 		/* should not happen */
@@ -1896,7 +1948,7 @@ static int proc_get_done_job(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 		po->in_wait = 1;
 		for(i=0; i<SLOT_NUM_CMDBUF; i++) {
 			obj = &vcmd_mgr->objs[i];
-			if (obj->po == po && obj->cmdbuf_processed == 0)
+			if (READ_ONCE(obj->po) == po && obj->cmdbuf_processed == 0)
 				break;
 		}
 		if (i == SLOT_NUM_CMDBUF) {
@@ -1954,21 +2006,32 @@ static int dev_delink_job(struct hantrovcmd_dev *dev,
 											vcmd_mgr_t *vcmd_mgr)
 {
 	struct cmdbuf_obj *obj = (struct cmdbuf_obj *)node->data;
-	unsigned long flags;
+	unsigned long flags, sflags;
+	u8 linked;
 
-	if (obj->cmdbuf_linked == 0) {
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	linked = obj->cmdbuf_linked;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+	if (linked == 0) {
 		//already de-linked or not link into work list yet
 		return 1;
 	}
 
 	spin_lock_irqsave(dev->spinlock, flags);
 	if (dev->state != VCMD_STATE_WORKING ||
-		obj->has_jmp_cmd == 0 || node->next) {
+	    (obj->has_jmp_cmd == 0 &&
+	     (READ_ONCE(obj->cmdbuf_run_done) == 1 || !node->prev ||
+	      !((struct cmdbuf_obj *)node->prev->data)->has_jmp_cmd)) ||
+	    (node->next && READ_ONCE(obj->cmdbuf_run_done) == 1)) {
 		spin_unlock_irqrestore(dev->spinlock, flags);
 		//delink cmdbuf, and remove node from work list.
 		dev_link_cmdbuf(dev, node->prev, node->next);
 		bi_list_remove_node(&dev->work_list, node);
+		spin_lock_irqsave(&obj->slot_lock, sflags);
 		obj->cmdbuf_linked = 0;
+		if (obj->slot_state == CMDBUF_SLOT_LINKED)
+			obj->slot_state = CMDBUF_SLOT_DETACHED;
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
 #ifdef CONFIG_DEC_CM_RUNTIME
 		if (runtime_cm_enable && obj->clk_rate){
 			struct hantrodec_dev* dec_dev = platform_get_drvdata(vcmd_mgr->platformdev);
@@ -2000,8 +2063,13 @@ static int dev_delink_job2(struct hantrovcmd_dev *dev,
 											bi_list_node *node)
 {
 	struct cmdbuf_obj *obj = (struct cmdbuf_obj *)node->data;
+	unsigned long sflags;
+	u8 linked;
 
-	if (obj->cmdbuf_linked == 0) {
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	linked = obj->cmdbuf_linked;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+	if (linked == 0) {
 		//already de-linked or not link into work list yet
 		return 0;
 	}
@@ -2009,7 +2077,11 @@ static int dev_delink_job2(struct hantrovcmd_dev *dev,
 	//delink cmdbuf, and remove node from work list.
 	dev_link_cmdbuf(dev, node->prev, node->next);
 	bi_list_remove_node(&dev->work_list, node);
+	spin_lock_irqsave(&obj->slot_lock, sflags);
 	obj->cmdbuf_linked = 0;
+	if (obj->slot_state == CMDBUF_SLOT_LINKED)
+		obj->slot_state = CMDBUF_SLOT_DETACHED;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
 
 	return 0;
 }
@@ -2039,8 +2111,9 @@ static int dev_add_job(struct hantrovcmd_dev *dev, bi_list_node *job_node, vcmd_
 #endif
 
 	dev_link_cmdbuf(dev, job_node->prev, job_node);
-	obj->core_id = dev->core_id;
-	obj->cmdbuf_linked = 1;
+	/* core_id, cmdbuf_linked and slot_state are published under slot_lock
+	 * immediately after dev_add_job() by vcmd_finish_publish_linked().
+	 */
 
 #ifdef CONFIG_DEC_CM_RUNTIME
 	if (runtime_cm_enable && obj->clk_rate){
@@ -2088,8 +2161,9 @@ static int dev_insert_job(struct hantrovcmd_dev *dev,
 
 	dev_link_cmdbuf(dev, job_node->prev, job_node);
 	dev_link_cmdbuf(dev, job_node, job_node->next);
-	obj->core_id = dev->core_id;
-	obj->cmdbuf_linked = 1;
+	/* core_id, cmdbuf_linked and slot_state are published under slot_lock
+	 * immediately after dev_insert_job() by vcmd_finish_publish_linked().
+	 */
 
 #ifdef CONFIG_DEC_CM_RUNTIME
 	if (runtime_cm_enable && obj->clk_rate){
@@ -2116,6 +2190,8 @@ static int dev_insert_job(struct hantrovcmd_dev *dev,
 static int dev_remove_job(vcmd_mgr_t *vcmd_mgr,
 							struct hantrovcmd_dev *dev, bi_list_node *node) {
 	struct cmdbuf_obj *obj;
+	unsigned long sflags;
+	int delinked;
 
 	obj = (struct cmdbuf_obj *)node->data;
 
@@ -2134,11 +2210,18 @@ static int dev_remove_job(vcmd_mgr_t *vcmd_mgr,
 		vcmd_klog(LOGLVL_DEBUG, "NO next cmdbuf.\n");
 	}
 
-	if (dev_delink_job(dev, node, vcmd_mgr)) {
+	delinked = dev_delink_job(dev, node, vcmd_mgr);
+	if (delinked) {
+		spin_lock_irqsave(&obj->slot_lock, sflags);
+		WRITE_ONCE(obj->po, NULL);
+		obj->owner = NULL;
+		obj->cmdbuf_need_remove = 0;
+		obj->slot_state = CMDBUF_SLOT_RELEASING;
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
 		return_cmdbuf(vcmd_mgr, obj->cmdbuf_id);
 	}
 
-	return 0;
+	return delinked;
 }
 
 /**
@@ -2148,6 +2231,7 @@ static int dev_remove_job(vcmd_mgr_t *vcmd_mgr,
 static int dev_remove_job2(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, bi_list_node *node)
 {
 	struct cmdbuf_obj *obj;
+	unsigned long sflags;
 
 	obj = (struct cmdbuf_obj *)node->data;
 
@@ -2167,6 +2251,13 @@ static int dev_remove_job2(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, bi_
 	}
 
 	dev_delink_job2(dev, node);
+
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	WRITE_ONCE(obj->po, NULL);
+	obj->owner = NULL;
+	obj->cmdbuf_need_remove = 0;
+	obj->slot_state = CMDBUF_SLOT_RELEASING;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
 
 	return_cmdbuf(vcmd_mgr, obj->cmdbuf_id);
 
@@ -2452,6 +2543,7 @@ void vcmd_reset_asic(void *_vcmd_mgr)
 static void vcmd_reset_current_asic(struct hantrovcmd_dev *dev)
 {
 	u32 status;
+	int poll_cnt;
 	volatile u8 *hwregs = dev->hwregs;
 
 	if (hwregs) {
@@ -2461,6 +2553,12 @@ static void vcmd_reset_current_asic(struct hantrovcmd_dev *dev)
 		//reset core
 		vcmd_write_reg((const void *)hwregs,
 				   VCMD_REGISTER_CONTROL_OFFSET, 0x0004);
+		for (poll_cnt = 0; poll_cnt < 20; poll_cnt++) {
+			if ((vcmd_read_reg((const void *)hwregs,
+					   VCMD_REGISTER_CONTROL_OFFSET) & 0x0004U) == 0)
+				break;
+			udelay(5);
+		}
 		//read status register
 		status = vcmd_read_reg((const void *)hwregs,
 					   VCMD_REGISTER_INT_STATUS_OFFSET);
@@ -2470,6 +2568,18 @@ static void vcmd_reset_current_asic(struct hantrovcmd_dev *dev)
 		//when reset core need clear reg[3]
 		vcmd_write_reg((const void *)hwregs,
 						VCMD_REGISTER_EXE_CMDBUF_COUNT_OFFSET, 0x0000);
+		/* Keep external abnormal IRQ gated until vcmd_start() unmasks it. */
+		vcmd_write_reg((const void *)hwregs,
+			       VCMD_REGISTER_EXT_INT_GATE_OFFSET,
+			       dev->intr_gate_mask | dev->abn_irq_mask);
+		if (dev->reg_mirror[VCMD_REGISTER_INT_CTL_OFFSET / 4])
+			vcmd_write_reg((const void *)hwregs,
+					   VCMD_REGISTER_INT_CTL_OFFSET,
+					   dev->reg_mirror[VCMD_REGISTER_INT_CTL_OFFSET / 4]);
+		if (dev->reg_mirror[0x4c / 4])
+			vcmd_write_reg((const void *)hwregs, 0x4c, dev->reg_mirror[0x4c / 4]);
+		if (dev->reg_mirror[0x5c / 4])
+			vcmd_write_reg((const void *)hwregs, 0x5c, dev->reg_mirror[0x5c / 4]);
 		vcmd_refresh_dev_hw_build_id(dev, true, "vcmd_reset_current_asic");
 	}
 }
@@ -2608,12 +2718,10 @@ static void vcmd_start(struct hantrovcmd_dev *dev)
 
 	vcmd_set_reg_mirror(reg_mirror, HWIF_VCMD_CMDBUF_EXE_ADDR, (u32)cmd_ba);
 	vcmd_set_reg_mirror(reg_mirror, HWIF_VCMD_CMDBUF_EXE_ADDR_MSB, ba_msb);
-	if (obj->has_jmp_cmd)
-		vcmd_set_reg_mirror(reg_mirror, HWIF_VCMD_CMDBUF_EXE_LENGTH,
-			sizeof(struct cmd_jmp_t) / 8);
-	else
-		vcmd_set_reg_mirror(reg_mirror, HWIF_VCMD_CMDBUF_EXE_LENGTH,
-			(obj->cmdbuf_size + 7) / 8);
+	vcmd_set_reg_mirror(reg_mirror, HWIF_VCMD_CMDBUF_EXE_LENGTH,
+			    xring_k5_vdec_link_next_len(dev->hw_version_id,
+							obj->cmdbuf_size,
+							obj->has_jmp_cmd != 0));
 
 	if (dev->hw_version_id > HW_ID_1_0_C)
 		vcmd_write_register_value(hwregs, reg_mirror,
@@ -2629,6 +2737,10 @@ static void vcmd_start(struct hantrovcmd_dev *dev)
 		if (dev->hw_version_id >= HW_ID_1_2_1)
 			vcmd_set_init_cmds(dev);
 	}
+
+	/* Restore default external abnormal IRQ gate before starting a job. */
+	reg_mirror[VCMD_REGISTER_EXT_INT_GATE_OFFSET / 4] = dev->intr_gate_mask;
+	vcmd_write_reg(hwregs, VCMD_REGISTER_EXT_INT_GATE_OFFSET, dev->intr_gate_mask);
 
 	vcmd_write_reg(hwregs, 0x50, reg_mirror[0x50 / 4]);
 	vcmd_write_reg(hwregs, 0x54, reg_mirror[0x54 / 4]);
@@ -2719,12 +2831,16 @@ static int _wait_vcmd_abort(struct hantrovcmd_dev *dev, u32 *aborted_id)
 {
 	bi_list_node *curr_node;
 	struct cmdbuf_obj *obj;
+	unsigned long flags;
 
+	spin_lock_irqsave(dev->spinlock, flags);
 	if ((dev->state == VCMD_STATE_IDLE) ||
 		(dev->state == VCMD_STATE_POWER_OFF)) {
 		*aborted_id = dev->aborted_cmdbuf_id;
+		spin_unlock_irqrestore(dev->spinlock, flags);
 		return 1;
 	}
+	spin_unlock_irqrestore(dev->spinlock, flags);
 
 	curr_node = vcmd_get_exec_node(dev, 0);
 	if (!curr_node) {
@@ -2783,6 +2899,7 @@ static int vcmd_abort(struct hantrovcmd_dev *dev, u32 *aborted_id)
 		vcmd_klog(LOGLVL_WARNING, "vcmd is already in idle state!\n");
 		return 0;
 	} else {
+		dev->abort_waiters++;
 		vcmd_write_register_value((const void *)dev->hwregs,
 								dev->reg_mirror,
 								HWIF_VCMD_START_TRIGGER, 0);
@@ -2792,6 +2909,10 @@ static int vcmd_abort(struct hantrovcmd_dev *dev, u32 *aborted_id)
 		if (!wait_event_timeout(*dev->abort_waitq,
 					(rv = _wait_vcmd_abort(dev, aborted_id)),
 					msecs_to_jiffies(500))) {
+			spin_lock_irqsave(dev->spinlock, flags);
+			if (dev->abort_waiters > 0)
+				dev->abort_waiters--;
+			spin_unlock_irqrestore(dev->spinlock, flags);
 			vcmd_klog(LOGLVL_ERROR, "[dec] abort_waitq is timeout!!!\n");
 
 			if (vsi_dumplvl >= DUMP_REGISTER_LEVEL_BRIEF_ONERROR)
@@ -2801,6 +2922,11 @@ static int vcmd_abort(struct hantrovcmd_dev *dev, u32 *aborted_id)
 			return -ERESTARTSYS;
 		}
 	}
+
+	spin_lock_irqsave(dev->spinlock, flags);
+	if (dev->abort_waiters > 0)
+		dev->abort_waiters--;
+	spin_unlock_irqrestore(dev->spinlock, flags);
 
 	if (rv == 2) {
 		// slice decoding aborted
@@ -2816,7 +2942,249 @@ static int vcmd_abort(struct hantrovcmd_dev *dev, u32 *aborted_id)
 /**
  * @brief select a suitable device, and add/insert a job node to its work_list.
  */
-static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
+static bool vcmd_linking_cancelled(struct cmdbuf_obj *obj, struct proc_obj *po)
+{
+	unsigned long sflags;
+	bool cancelled;
+
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	cancelled = (obj->slot_state != CMDBUF_SLOT_LINKING ||
+		     obj->po != po || obj->cmdbuf_need_remove != 0);
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+	return cancelled;
+}
+
+static void vcmd_restart_if_idle(struct hantrovcmd_dev *dev)
+{
+	unsigned long flags;
+
+	/* Caller must hold dev->work_sem. */
+	spin_lock_irqsave(dev->spinlock, flags);
+	if (dev->state != VCMD_STATE_WORKING &&
+	    dev->state != VCMD_STATE_POWER_OFF &&
+	    dev->work_list.head != NULL)
+		vcmd_start(dev);
+	spin_unlock_irqrestore(dev->spinlock, flags);
+}
+
+static void vcmd_restart_after_abort(struct hantrovcmd_dev *dev)
+{
+	if (!dev->work_sem.wait_list.prev && !dev->work_sem.wait_list.next)
+		return;
+	down(&dev->work_sem);
+	vcmd_restart_if_idle(dev);
+	up(&dev->work_sem);
+}
+
+/*
+ * Caller must hold module_mgr.sem and must NOT hold dev->work_sem because
+ * _vcmd_irq_bottom_half acquires dev->work_sem before setting IDLE and
+ * waking abort_waitq.
+ */
+static void vcmd_abort_remove_cancelled(vcmd_mgr_t *vcmd_mgr,
+					struct hantrovcmd_dev *dev,
+					bi_list_node *node,
+					u64 gen)
+{
+	struct cmdbuf_obj *obj = (struct cmdbuf_obj *)node->data;
+	unsigned long flags, sflags;
+	u32 abort_id = 0;
+	bool need_abort, dev_stopped = false, still_ours;
+	int aret, attempt;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		spin_lock_irqsave(dev->spinlock, flags);
+		need_abort = (dev->state == VCMD_STATE_WORKING);
+		spin_unlock_irqrestore(dev->spinlock, flags);
+
+		if (need_abort) {
+			aret = vcmd_abort(dev, &abort_id);
+			if (aret < 0) {
+				vcmd_klog(LOGLVL_ERROR,
+					  "%s: vcmd_abort failed (%d) for cancelled cmdbuf[%u] on dev[%u]; keeping REMOVING\n",
+					  __func__, aret, obj->cmdbuf_id, dev->core_id);
+				return;
+			}
+		}
+
+		down(&dev->work_sem);
+		spin_lock_irqsave(dev->spinlock, flags);
+		dev_stopped = (dev->state != VCMD_STATE_WORKING);
+		spin_unlock_irqrestore(dev->spinlock, flags);
+		if (dev_stopped)
+			break;
+		up(&dev->work_sem);
+	}
+	if (!dev_stopped) {
+		vcmd_klog(LOGLVL_ERROR,
+			  "%s: dev[%u] still WORKING after abort for cancelled cmdbuf[%u]; keeping REMOVING\n",
+			  __func__, dev->core_id, obj->cmdbuf_id);
+		return;
+	}
+
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	still_ours = (obj->slot_gen == gen &&
+		      obj->slot_state == CMDBUF_SLOT_REMOVING &&
+		      obj->po == NULL &&
+		      obj->cmdbuf_linked == 1);
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+
+	if (still_ours)
+		dev_remove_job(vcmd_mgr, dev, node);
+
+	vcmd_restart_if_idle(dev);
+	up(&dev->work_sem);
+}
+
+static void vcmd_unwind_after_select_fail(vcmd_mgr_t *vcmd_mgr,
+					  struct hantrovcmd_dev *dev,
+					  bi_list_node *node,
+					  u64 gen,
+					  struct proc_obj *po,
+					  bool aborted_dev)
+{
+	struct cmdbuf_obj *obj = (struct cmdbuf_obj *)node->data;
+	unsigned long flags, sflags;
+	bool was_linked = false, was_removing = false, need_abort = false;
+
+	if (!dev->work_sem.wait_list.prev && !dev->work_sem.wait_list.next)
+		return;
+
+	down(&dev->work_sem);
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	if (obj->slot_gen == gen && obj->cmdbuf_linked == 1 &&
+	    READ_ONCE(obj->cmdbuf_run_done) == 0) {
+		if (obj->slot_state == CMDBUF_SLOT_LINKED) {
+			was_linked = true;
+		} else if (obj->slot_state == CMDBUF_SLOT_REMOVING) {
+			if (obj->po == po) {
+				WRITE_ONCE(obj->po, NULL);
+				obj->owner = NULL;
+			}
+			was_removing = true;
+		}
+	}
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+
+	if (was_removing) {
+		if (!dev_remove_job(vcmd_mgr, dev, node))
+			need_abort = true;
+	} else if (was_linked) {
+		if (dev_delink_job(dev, node, vcmd_mgr)) {
+			spin_lock_irqsave(&obj->slot_lock, sflags);
+			if (obj->slot_gen == gen &&
+			    (obj->slot_state == CMDBUF_SLOT_DETACHED ||
+			     obj->slot_state == CMDBUF_SLOT_LINKED)) {
+				obj->core_id = 0xFFFF;
+				obj->slot_state = CMDBUF_SLOT_RESERVED;
+			}
+			spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		} else {
+			need_abort = true;
+		}
+	}
+
+	if (aborted_dev && !need_abort)
+		vcmd_restart_if_idle(dev);
+	up(&dev->work_sem);
+
+	if (!need_abort)
+		return;
+	if (was_removing) {
+		vcmd_abort_remove_cancelled(vcmd_mgr, dev, node, gen);
+		return;
+	}
+
+	{
+		u32 abort_id = 0;
+		bool dev_stopped, do_rem = false, do_res = false;
+
+		if (vcmd_abort(dev, &abort_id) < 0) {
+			vcmd_klog(LOGLVL_ERROR,
+				  "%s: vcmd_abort failed unwinding cmdbuf[%u] on dev[%u]\n",
+				  __func__, obj->cmdbuf_id, dev->core_id);
+			return;
+		}
+		down(&dev->work_sem);
+		spin_lock_irqsave(dev->spinlock, flags);
+		dev_stopped = (dev->state != VCMD_STATE_WORKING);
+		spin_unlock_irqrestore(dev->spinlock, flags);
+		if (dev_stopped) {
+			spin_lock_irqsave(&obj->slot_lock, sflags);
+			if (obj->slot_gen == gen && obj->cmdbuf_linked == 1) {
+				if (obj->slot_state == CMDBUF_SLOT_LINKED &&
+				    READ_ONCE(obj->cmdbuf_run_done) == 0) {
+					do_res = true;
+				} else if (obj->slot_state == CMDBUF_SLOT_REMOVING) {
+					if (obj->po == po) {
+						WRITE_ONCE(obj->po, NULL);
+						obj->owner = NULL;
+					}
+					do_rem = true;
+				}
+			}
+			spin_unlock_irqrestore(&obj->slot_lock, sflags);
+			if (do_rem) {
+				dev_remove_job(vcmd_mgr, dev, node);
+			} else if (do_res && dev_delink_job(dev, node, vcmd_mgr)) {
+				spin_lock_irqsave(&obj->slot_lock, sflags);
+				if (obj->slot_gen == gen &&
+				    (obj->slot_state == CMDBUF_SLOT_DETACHED ||
+				     obj->slot_state == CMDBUF_SLOT_LINKED)) {
+					obj->core_id = 0xFFFF;
+					obj->slot_state = CMDBUF_SLOT_RESERVED;
+				}
+				spin_unlock_irqrestore(&obj->slot_lock, sflags);
+			}
+			vcmd_restart_if_idle(dev);
+		}
+		up(&dev->work_sem);
+	}
+}
+
+static int vcmd_finish_publish_linked(vcmd_mgr_t *vcmd_mgr,
+				      struct hantrovcmd_dev *dev,
+				      bi_list_node *node,
+				      struct proc_obj *po,
+				      u16 *out_core_id,
+				      u64 *out_wl,
+				      bool *out_need_abort_remove)
+{
+	struct cmdbuf_obj *obj = (struct cmdbuf_obj *)node->data;
+	unsigned long sflags;
+	bool cancelled = false;
+
+	*out_wl = 0;
+	*out_need_abort_remove = false;
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	obj->core_id = (u16)dev->core_id;
+	obj->cmdbuf_linked = 1;
+	if (obj->slot_state != CMDBUF_SLOT_LINKING ||
+	    obj->po != po || obj->cmdbuf_need_remove != 0) {
+		obj->slot_state = CMDBUF_SLOT_REMOVING;
+		obj->cmdbuf_need_remove = 1;
+		*out_wl = obj->workload;
+		obj->workload = 0;
+		WRITE_ONCE(obj->po, NULL);
+		obj->owner = NULL;
+		cancelled = true;
+	} else {
+		obj->slot_state = CMDBUF_SLOT_LINKED;
+	}
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+	if (cancelled) {
+		if (!dev_remove_job(vcmd_mgr, dev, node))
+			*out_need_abort_remove = true;
+		return -ECANCELED;
+	}
+	if (out_core_id)
+		*out_core_id = (u16)dev->core_id;
+	return 0;
+}
+
+static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node,
+		       struct proc_obj *po, u64 gen, u16 *out_core_id,
+		       u64 *out_wl, bool *out_aborted_dev)
 {
 	struct hantrovcmd_dev *dev, *smallest_dev;
 	struct vcmd_module_mgr *module;
@@ -2825,11 +3193,14 @@ static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
 	bi_list *list;
 	u64 least_workload;
 	u32 reg_id_exe;
+	bool need_abort_remove = false;
 
 	u32 cmdbuf_id, i;
 	addr_t curr_exe_addr;
 	int ret, rv;
 
+	if (out_aborted_dev)
+		*out_aborted_dev = false;
 	obj = (struct cmdbuf_obj *)new_node->data;
 	module = &vcmd_mgr->module_mgr[obj->module_type];
 
@@ -2848,9 +3219,19 @@ static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
 		}
 		if (!list->tail ||
 			((struct cmdbuf_obj *)list->tail->data)->cmdbuf_run_done) {
+			if (vcmd_linking_cancelled(obj, po)) {
+				up(&dev->work_sem);
+				return -ECANCELED;
+			}
 			dev_add_job(dev, new_node, vcmd_mgr);
+			ret = vcmd_finish_publish_linked(vcmd_mgr, dev, new_node,
+							 po, out_core_id, out_wl,
+							 &need_abort_remove);
 			up(&dev->work_sem);
-			return 0;
+			if (need_abort_remove)
+				vcmd_abort_remove_cancelled(vcmd_mgr, dev, new_node,
+							    gen);
+			return ret;
 		}
 		up(&dev->work_sem);
 	}
@@ -2923,12 +3304,24 @@ static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
 			vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
 			return -EINTR;
 		}
+		if (vcmd_linking_cancelled(obj, po)) {
+			up(&smallest_dev->work_sem);
+			return -ECANCELED;
+		}
 		dev_add_job(smallest_dev, new_node, vcmd_mgr);
+		ret = vcmd_finish_publish_linked(vcmd_mgr, smallest_dev, new_node,
+						 po, out_core_id, out_wl,
+						 &need_abort_remove);
 		up(&smallest_dev->work_sem);
-		return 0;
+		if (need_abort_remove)
+			vcmd_abort_remove_cancelled(vcmd_mgr, smallest_dev, new_node,
+						    gen);
+		return ret;
 	}
 
 	//CMDBUF_PRIORITY_HIGH
+	if (vcmd_linking_cancelled(obj, po))
+		return -ECANCELED;
 	//abort the vcmd and wait
 	if ((rv = vcmd_abort(smallest_dev, &cmdbuf_id)) < 0) {
 		//abort failed
@@ -2937,6 +3330,7 @@ static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
 	if (CMDBUF_ID_CHECK(cmdbuf_id) < 0) {
 		//should not happen
 		vcmd_klog(LOGLVL_ERROR, "vcmd abort id fail\n");
+		vcmd_restart_after_abort(smallest_dev);
 		return -EINTR;
 	}
 	// need to select inserting position again
@@ -2944,6 +3338,7 @@ static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
 	// CMDBUF_PRIORITY_HIGH
 	if (down_killable(&smallest_dev->work_sem)) {
 		vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
+		vcmd_restart_after_abort(smallest_dev);
 		return -EINTR;
 	}
 	curr_node = &vcmd_mgr->nodes[cmdbuf_id];
@@ -2958,9 +3353,24 @@ static int select_vcmd(vcmd_mgr_t *vcmd_mgr, bi_list_node *new_node)
 	}
 
 	//insert to "head" of normal priority nodes
+	if (vcmd_linking_cancelled(obj, po)) {
+		vcmd_restart_if_idle(smallest_dev);
+		up(&smallest_dev->work_sem);
+		return -ECANCELED;
+	}
 	dev_insert_job(smallest_dev, curr_node, new_node, vcmd_mgr);
+	ret = vcmd_finish_publish_linked(vcmd_mgr, smallest_dev, new_node,
+					 po, out_core_id, out_wl,
+					 &need_abort_remove);
+	if (ret != 0 && !need_abort_remove)
+		vcmd_restart_if_idle(smallest_dev);
 	up(&smallest_dev->work_sem);
-	return 0;
+	if (need_abort_remove)
+		vcmd_abort_remove_cancelled(vcmd_mgr, smallest_dev, new_node,
+					    gen);
+	if (ret == 0 && out_aborted_dev)
+		*out_aborted_dev = true;
+	return ret;
 }
 
 /**
@@ -2972,14 +3382,28 @@ static int wait_process_resource_rdy(struct proc_obj *po)
 	return po->total_workload <= PROCESS_MAX_WORKLOAD;
 }
 
+static void release_process_workload(struct proc_obj *po, u64 workload)
+{
+	if (!po || !workload)
+		return;
+	spin_lock(&po->spinlock);
+	if (po->total_workload >= workload)
+		po->total_workload -= workload;
+	else
+		po->total_workload = 0;
+	spin_unlock(&po->spinlock);
+	wake_up_interruptible_all(&po->resource_waitq);
+}
+
 static int acquire_process_resource(struct proc_obj *po, u64 workload) {
 	spin_lock(&po->spinlock);
 	po->total_workload += workload;
 	spin_unlock(&po->spinlock);
 	if (wait_event_interruptible(po->resource_waitq,
 									wait_process_resource_rdy(po))) {
+		release_process_workload(po, workload);
 		vcmd_klog(LOGLVL_ERROR, "wait event is interrupted!");
-		return -1;
+		return -ERESTARTSYS;
 	}
 
 	return 0;
@@ -2988,14 +3412,13 @@ static int acquire_process_resource(struct proc_obj *po, u64 workload) {
 /**
  * @brief return cmdbuf obj's workload to process object.
  */
-static void return_process_resource(struct proc_obj *po,
+static void __maybe_unused return_process_resource(struct proc_obj *po,
 									struct cmdbuf_obj *obj) {
 	if (po && obj->workload) {
-		spin_lock(&po->spinlock);
-		po->total_workload -= obj->workload;
-		spin_unlock(&po->spinlock);
+		u64 wl = obj->workload;
+
 		obj->workload = 0;
-		wake_up_interruptible_all(&po->resource_waitq);
+		release_process_workload(po, wl);
 	}
 }
 
@@ -3008,6 +3431,7 @@ static long reserve_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 			   struct exchange_parameter *param)
 {
 	struct cmdbuf_obj *obj;
+	unsigned long sflags;
 	u32 cmdbuf_id = 0;
 	u32 workload;
 
@@ -3026,8 +3450,10 @@ static long reserve_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 	if (acquire_process_resource(po, workload))
 		return -1;
 
-	if (acquire_cmdbuf(vcmd_mgr, &cmdbuf_id))
+	if (acquire_cmdbuf(vcmd_mgr, &cmdbuf_id)) {
+		release_process_workload(po, workload);
 		return -ERESTARTSYS;
+	}
 
 	reset_cmdbuf_obj(vcmd_mgr, cmdbuf_id);
 	reset_cmdbuf_node(vcmd_mgr, cmdbuf_id);
@@ -3037,10 +3463,16 @@ static long reserve_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 	obj->priority = param->priority;
 	obj->workload = workload;
 	obj->filp = po->filp;
-	obj->po = po;
-	obj->owner = param->owner;
 	obj->core_mask = param->core_mask;
 	obj->clk_rate = param->frequency;
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	obj->slot_gen++;
+	obj->cmdbuf_linked = 0;
+	obj->cmdbuf_need_remove = 0;
+	WRITE_ONCE(obj->po, po);
+	obj->owner = param->owner;
+	obj->slot_state = CMDBUF_SLOT_RESERVED;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
 
 	param->cmdbuf_size = SLOT_SIZE_CMDBUF;
 	param->cmdbuf_id = cmdbuf_id;
@@ -3065,6 +3497,9 @@ static long release_cmdbuf(vcmd_mgr_t *vcmd_mgr,
 	struct cmdbuf_obj *obj = NULL;
 	bi_list_node *curr_node = NULL;
 	struct hantrovcmd_dev *dev = NULL;
+	unsigned long sflags;
+	u64 gen, wl;
+	u16 cid;
 
 	if (CMDBUF_ID_CHECK(cmdbuf_id) < 0) {
 		//should not happen
@@ -3073,38 +3508,86 @@ static long release_cmdbuf(vcmd_mgr_t *vcmd_mgr,
 
 	curr_node = &vcmd_mgr->nodes[cmdbuf_id];
 	obj = (struct cmdbuf_obj *)curr_node->data;
+
+	spin_lock_irqsave(&obj->slot_lock, sflags);
 	if (obj->po != po) {
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
 		//should not happen
-		vcmd_klog(LOGLVL_ERROR, "cmdbuf[%d] po not match: owned by %p, released by %p!!\n",
-						cmdbuf_id, obj->po, po);
+		vcmd_klog(LOGLVL_ERROR, "cmdbuf[%d] po not match: released by %p!!\n",
+						cmdbuf_id, po);
 		return -1;
 	}
-	if (obj->core_id > 0) {
+
+	if (obj->slot_state == CMDBUF_SLOT_RESERVED ||
+	    obj->slot_state == CMDBUF_SLOT_DETACHED) {
+		/* Reserved (not yet linked, core_id=0xFFFF) or already delinked by ISR. */
+		wl = obj->workload;
+		obj->workload = 0;
+		WRITE_ONCE(obj->po, NULL);
+		obj->owner = NULL;
+		obj->cmdbuf_need_remove = 0;
+		obj->slot_state = CMDBUF_SLOT_RELEASING;
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+
+		release_process_workload(po, wl);
+		return_cmdbuf(vcmd_mgr, cmdbuf_id);
+		return 0;
+	}
+
+	if (obj->slot_state == CMDBUF_SLOT_LINKING) {
+		/* Concurrent link_and_run_cmdbuf owns the transition; request cancellation. */
+		if (obj->cmdbuf_need_remove) {
+			spin_unlock_irqrestore(&obj->slot_lock, sflags);
+			return -1;
+		}
+		obj->cmdbuf_need_remove = 1;
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		return 0;
+	}
+
+	if (obj->slot_state != CMDBUF_SLOT_LINKED) {
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		return -1;
+	}
+
+	cid = obj->core_id;
+	if (cid > 0 || vcmd_mgr->subsys_num <= 0 ||
+	    cid >= (u32)vcmd_mgr->subsys_num || !vcmd_mgr->dev_ctx) {
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
 		/* should not happen */
-		vcmd_klog(LOGLVL_ERROR, "%s:obj->core_id(%d) > 0!\n",
-			__func__, obj->core_id);
+		vcmd_klog(LOGLVL_ERROR,
+			  "%s: invalid obj->core_id(%u) (subsys_num=%d)!\n",
+			  __func__, cid, vcmd_mgr->subsys_num);
 		return -EINVAL;
 	}
 
+	gen = obj->slot_gen;
+	wl = obj->workload;
+	obj->workload = 0;
 	obj->owner = NULL;
-	if (obj->cmdbuf_linked == 0) {
-		//not link_and_run yet
-		obj = (struct cmdbuf_obj *)curr_node->data;
-		return_process_resource(obj->po, obj);
-		return_cmdbuf(vcmd_mgr, cmdbuf_id);
-	} else {
-		obj->cmdbuf_need_remove = 1;
-		dev = &vcmd_mgr->dev_ctx[obj->core_id];
+	obj->cmdbuf_need_remove = 1;
+	obj->slot_state = CMDBUF_SLOT_REMOVING;
+	dev = &vcmd_mgr->dev_ctx[cid];
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
 
-		return_process_resource(obj->po, obj);
-		if (down_killable(&dev->work_sem)) {
-			vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
-			return -EINTR;
-		}
-		dev_remove_job(vcmd_mgr, dev, curr_node);
-		up(&dev->work_sem);
-		obj->po = NULL;
+	release_process_workload(po, wl);
+	if (down_killable(&dev->work_sem)) {
+		vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
+		return -EINTR;
 	}
+
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	if (obj->slot_gen != gen || obj->slot_state != CMDBUF_SLOT_REMOVING ||
+	    obj->po != po || obj->cmdbuf_need_remove != 1) {
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		up(&dev->work_sem);
+		return 0;
+	}
+	WRITE_ONCE(obj->po, NULL);
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
+
+	dev_remove_job(vcmd_mgr, dev, curr_node);
+	up(&dev->work_sem);
 
 	return 0;
 }
@@ -3220,7 +3703,7 @@ static int vcmd_set_slice_param(vcmd_mgr_t *vcmd_mgr,struct cmdbuf_obj *obj)
 	return 0;
 }
 
-static int do_normal_stage1(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, struct cmdbuf_obj *obj)
+static int do_normal_stage1(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, u64 clk_rate)
 {
 	vdec_power_mgr *pm = NULL;
 	vdec_clk_mgr *cm;
@@ -3253,7 +3736,7 @@ static int do_normal_stage1(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, st
 #endif
 
 #ifdef CONFIG_DEC_CM_RUNTIME
-	if (!runtime_cm_enable || !obj->clk_rate) {
+	if (!runtime_cm_enable || !clk_rate) {
 		vdec_cm_klog(LOGLVL_INFO,
 					"runtime_cm disabled or cur cmdbuf do not need change clk rate!\n");
 		return 0;
@@ -3277,6 +3760,8 @@ static int do_normal_stage1(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, st
 		mutex_unlock(&pm->pm_lock);
 #endif
 	}
+#else
+	(void)clk_rate;
 #endif
 	return 0;
 err:
@@ -3312,14 +3797,17 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 	struct cmdbuf_obj *obj;
 	bi_list_node *curr_node;
 	u32 module_type;
+	u64 gen, clk_rate = 0, cancel_wl = 0;
 
 	struct hantrovcmd_dev *dev = NULL;
-	struct hantrodec_dev *dec_dev = NULL;
-	vdec_power_mgr *pm = NULL;
-	unsigned long flags;
+	unsigned long flags, sflags;
 	int ret;
 	u16 cmdbuf_id = param->cmdbuf_id;
+	u16 core_id = 0xFFFF;
 	u16 batchcount = ((param->interrupt_ctrl >> 32) & 0xff);
+	bool mod_sem_held = false;
+	bool aborted_dev = false;
+	bool still_linked;
 
 	struct cmd_jmp_t *cmd_jmp;
 
@@ -3336,17 +3824,25 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 
 	curr_node = &vcmd_mgr->nodes[cmdbuf_id];
 	obj = (struct cmdbuf_obj *)curr_node->data;
-	if (obj->po != po) {
+	spin_lock_irqsave(&obj->slot_lock, sflags);
+	if (obj->po != po || obj->slot_state != CMDBUF_SLOT_RESERVED ||
+	    obj->cmdbuf_need_remove != 0) {
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
 		//should not happen
-		vcmd_klog(LOGLVL_ERROR, "cmdbuf[%d] po not match: owned by %p, released by %p!!\n",
-						cmdbuf_id, obj->po, po);
+		vcmd_klog(LOGLVL_ERROR, "cmdbuf[%d] not linkable for po %p!!\n",
+						cmdbuf_id, po);
 		return -EINVAL;
 	}
-
-	if (obj->module_type >= MAX_VCMD_TYPE) {
+	module_type = obj->module_type;
+	if (module_type >= MAX_VCMD_TYPE) {
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
 		vcmd_klog(LOGLVL_ERROR, "%s obj's module type is not supported!!\n", __func__);
 		return -EINVAL;
 	}
+	obj->slot_state = CMDBUF_SLOT_LINKING;
+	gen = obj->slot_gen;
+	clk_rate = obj->clk_rate;
+	spin_unlock_irqrestore(&obj->slot_lock, sflags);
 
 	obj->cmdbuf_size = param->cmdbuf_size;
 	obj->interrupt_ctrl = param->interrupt_ctrl;
@@ -3355,10 +3851,10 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 		VCMD_SLICE_ENABLE_MASK) {
 		vcmd_klog(LOGLVL_INFO, "slice mode cmdbuf[%d] is xring slice vcmd\n",
 			cmdbuf_id);
-		ret = vcmd_set_slice_param(vcmd_mgr,obj);
+		ret = vcmd_set_slice_param(vcmd_mgr, obj);
 		if (ret) {
 			vcmd_klog(LOGLVL_ERROR, "ERROR xring vcmd set fail!");
-			return ret;
+			goto err_unwind;
 		}
 	}
 #ifdef VCMD_DEBUG_INTERNAL
@@ -3375,7 +3871,8 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 		if ((cmd_jmp->opcode & OPCODE_MASK) != OPCODE_JMP) {
 			vcmd_klog(LOGLVL_ERROR, "cmdbuf[%d] is not terminated by JMP,"
 					"not match with its flag!", obj->cmdbuf_id);
-			return -1;
+			ret = -1;
+			goto err_unwind;
 		}
 		obj->jmp_ie = 0;
 		if (obj->interrupt_ctrl >> 31) {
@@ -3386,43 +3883,107 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 		}
 	}
 
-	module_type = obj->module_type;
 	/* fuzz report */
-	if (module_type >= MAX_VCMD_TYPE
-		|| (!vcmd_mgr->module_mgr[module_type].sem.wait_list.prev
-			&& !vcmd_mgr->module_mgr[module_type].sem.wait_list.next)) {
+	if (!vcmd_mgr->module_mgr[module_type].sem.wait_list.prev
+		&& !vcmd_mgr->module_mgr[module_type].sem.wait_list.next) {
 		vcmd_klog(LOGLVL_ERROR, "semaphore has not been initialized\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unwind;
 	}
 
 	if (down_killable(&vcmd_mgr->module_mgr[module_type].sem)) {
 		vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
-		return -EINTR;
+		ret = -EINTR;
+		goto err_unwind;
 	}
+	mod_sem_held = true;
 
-	ret = select_vcmd(vcmd_mgr, curr_node);
-	if (ret) {
-		up(&vcmd_mgr->module_mgr[module_type].sem);
-		return ret;
-	}
-	if (obj->core_id > 0) {
+	ret = select_vcmd(vcmd_mgr, curr_node, po, gen, &core_id, &cancel_wl,
+			  &aborted_dev);
+	if (ret)
+		goto err_unwind;
+
+	if (core_id > 0 || vcmd_mgr->subsys_num <= 0 ||
+	    core_id >= (u32)vcmd_mgr->subsys_num || !vcmd_mgr->dev_ctx) {
 		/* should not happen */
-		vcmd_klog(LOGLVL_ERROR, "%s:obj->core_id(%d) > 0!\n",
-		    __func__, obj->core_id);
-		up(&vcmd_mgr->module_mgr[obj->module_type].sem);
+		vcmd_klog(LOGLVL_ERROR, "%s:core_id(%u) > 0!\n",
+		    __func__, core_id);
+		up(&vcmd_mgr->module_mgr[module_type].sem);
 		return -EINVAL;
 	}
-	dev = &vcmd_mgr->dev_ctx[obj->core_id];
-	param->core_id = obj->core_id;
+	dev = &vcmd_mgr->dev_ctx[core_id];
+	param->core_id = core_id;
 	vcmd_klog(LOGLVL_INFO, "Assign cmdbuf[%d] to core[%d]\n",
 			  cmdbuf_id, param->core_id);
 
 	if (stage == NORMAL_STAGE) {
-		if (do_normal_stage1(vcmd_mgr, dev, obj) < 0) {
+		if (do_normal_stage1(vcmd_mgr, dev, clk_rate) < 0) {
 			vcmd_klog(LOGLVL_ERROR, "cmdbuf[%d]-core[%d] normal_stage1 fail.\n",
 				cmdbuf_id, param->core_id);
+			vcmd_unwind_after_select_fail(vcmd_mgr, dev, curr_node, gen,
+						      po, aborted_dev);
 			up(&vcmd_mgr->module_mgr[module_type].sem);
 			return -EFAULT;
+		}
+	}
+
+	/* fuzz report */
+	if (!dev->work_sem.wait_list.prev && !dev->work_sem.wait_list.next) {
+		vcmd_klog(LOGLVL_ERROR, "semaphore has not been initialized\n");
+#ifdef CONFIG_DEC_PM
+		if (stage == NORMAL_STAGE)
+			do_normal_stage2(vcmd_mgr);
+#endif
+		up(&vcmd_mgr->module_mgr[module_type].sem);
+		return -EINVAL;
+	}
+	if (down_killable(&dev->work_sem)) {
+		vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
+		vcmd_unwind_after_select_fail(vcmd_mgr, dev, curr_node, gen,
+					      po, aborted_dev);
+#ifdef CONFIG_DEC_PM
+		if (stage == NORMAL_STAGE)
+			do_normal_stage2(vcmd_mgr);
+#endif
+		up(&vcmd_mgr->module_mgr[module_type].sem);
+		return -EINTR;
+	}
+
+	{
+		bool need_remove_cancelled = false;
+		bool need_abort_remove = false;
+
+		spin_lock_irqsave(&obj->slot_lock, sflags);
+		still_linked = (obj->slot_gen == gen &&
+				obj->slot_state == CMDBUF_SLOT_LINKED);
+		if (!still_linked &&
+		    obj->slot_gen == gen &&
+		    obj->slot_state == CMDBUF_SLOT_REMOVING &&
+		    obj->cmdbuf_linked == 1) {
+			if (obj->po == po) {
+				WRITE_ONCE(obj->po, NULL);
+				obj->owner = NULL;
+			}
+			need_remove_cancelled = true;
+		}
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		if (!still_linked) {
+			if (need_remove_cancelled &&
+			    !dev_remove_job(vcmd_mgr, dev, curr_node) &&
+			    READ_ONCE(obj->cmdbuf_run_done) == 0)
+				need_abort_remove = true;
+			if (aborted_dev && !need_abort_remove)
+				vcmd_restart_if_idle(dev);
+			up(&dev->work_sem);
+			if (need_abort_remove)
+				vcmd_abort_remove_cancelled(vcmd_mgr, dev, curr_node,
+							    gen);
+#ifdef CONFIG_DEC_PM
+			if (stage == NORMAL_STAGE)
+				do_normal_stage2(vcmd_mgr);
+#endif
+			up(&vcmd_mgr->module_mgr[module_type].sem);
+			return 0;
 		}
 	}
 
@@ -3430,24 +3991,11 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 	trace_link_and_run_cmdbuf("[dec] start frame: cmdbuf ", cmdbuf_id);
 	if (obj->xring_slice_mode)
 		vcmd_wfd_trace("start frame: cmdbuf[%d]\n", cmdbuf_id);
-	/* fuzz report */
-	if (!dev->work_sem.wait_list.prev && !dev->work_sem.wait_list.next) {
-		vcmd_klog(LOGLVL_ERROR, "semaphore has not been initialized\n");
-		return -EINVAL;
-	}
-	if (down_killable(&dev->work_sem)) {
-		vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
-#ifdef CONFIG_DEC_PM
-		if (stage == NORMAL_STAGE)
-			do_normal_stage2(vcmd_mgr);
-#endif
-		return -EINTR;
-	}
 	spin_lock_irqsave(dev->spinlock, flags);
 	if (dev->state != VCMD_STATE_WORKING) {
 		//start vcmd
 		vcmd_start(dev);
-	} else {
+	} else if (READ_ONCE(obj->cmdbuf_run_done) == 0) {
 		dev->sw_cmdbuf_rdy_num++;
 		if ((batchcount > 0 && obj->jmp_ie == 1 && vcmd_mgr->module_mgr[VCMD_TYPE_DECODER].num == 1) ||
 			batchcount == 0 || vcmd_mgr->module_mgr[VCMD_TYPE_DECODER].num > 1) {
@@ -3470,8 +4018,20 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 
 	//new cmdbuf linked, and free the removeable cmdbuf.
 	if (curr_node->prev) {
-		obj = (struct cmdbuf_obj *)curr_node->prev->data;
-		if (obj->cmdbuf_need_remove) {
+		struct cmdbuf_obj *prev_obj = (struct cmdbuf_obj *)curr_node->prev->data;
+		bool dev_working;
+		bool remove_prev;
+
+		spin_lock_irqsave(dev->spinlock, flags);
+		dev_working = (dev->state == VCMD_STATE_WORKING);
+		spin_unlock_irqrestore(dev->spinlock, flags);
+		spin_lock_irqsave(&prev_obj->slot_lock, sflags);
+		remove_prev = (prev_obj->slot_state == CMDBUF_SLOT_REMOVING &&
+			       prev_obj->cmdbuf_need_remove == 1 &&
+			       (READ_ONCE(prev_obj->cmdbuf_run_done) == 1 ||
+				!dev_working));
+		spin_unlock_irqrestore(&prev_obj->slot_lock, sflags);
+		if (remove_prev) {
 			//free the job
 			dev_remove_job(vcmd_mgr, dev, curr_node->prev);
 		}
@@ -3484,6 +4044,34 @@ static long link_and_run_cmdbuf(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 	up(&vcmd_mgr->module_mgr[module_type].sem);
 
 	return 0;
+
+err_unwind:
+	{
+		bool do_return = false;
+
+		spin_lock_irqsave(&obj->slot_lock, sflags);
+		if (obj->slot_gen == gen && obj->slot_state == CMDBUF_SLOT_LINKING) {
+			if (obj->cmdbuf_need_remove) {
+				cancel_wl = obj->workload;
+				obj->workload = 0;
+				WRITE_ONCE(obj->po, NULL);
+				obj->owner = NULL;
+				obj->cmdbuf_need_remove = 0;
+				obj->slot_state = CMDBUF_SLOT_RELEASING;
+				do_return = true;
+			} else {
+				obj->slot_state = CMDBUF_SLOT_RESERVED;
+			}
+		}
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		if (mod_sem_held)
+			up(&vcmd_mgr->module_mgr[module_type].sem);
+		if (cancel_wl)
+			release_process_workload(po, cancel_wl);
+		if (do_return)
+			return_cmdbuf(vcmd_mgr, cmdbuf_id);
+	}
+	return ret;
 }
 
 /**
@@ -3511,7 +4099,7 @@ static long wait_cmdbuf_ready(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po,
 	if (cmdbuf_id != ANY_CMDBUF_ID) {
 		vcmd_klog(LOGLVL_DEBUG, "\n");
 		obj = &vcmd_mgr->objs[cmdbuf_id];
-		if (obj->po != po) {
+		if (READ_ONCE(obj->po) != po) {
 			//should not happen
 			vcmd_klog(LOGLVL_ERROR, "ERROR cmdbuf filp not match!\n");
 			return -1;
@@ -4500,12 +5088,13 @@ static long drop_release_cmdbufs(vcmd_mgr_t *vcmd_mgr,
 	u32 i, handled, to_drop;
 	u32 has_work_node;
 	unsigned long flags;
-	int aborted_cmdbuf_id;
+	u32 aborted_cmdbuf_id = 0;
 	long dropped_cmdbuf_num = 0;
 	int ret = 0;
 	u32 num = 0;
 	struct hantrodec_dev *dec_dev = platform_get_drvdata(vcmd_mgr->platformdev);
 	vdec_power_mgr *pm = NULL;
+	bool barrier_all_devs = false;
 
 	WARN_ON(!dec_dev);
 	WARN_ON(!dec_dev->pm);
@@ -4516,6 +5105,8 @@ static long drop_release_cmdbufs(vcmd_mgr_t *vcmd_mgr,
 	mutex_lock(&pm->pm_lock);
 	//remove nodes in dev->work_list
 	for (i = 0; i < vcmd_mgr->subsys_num; i++) {
+		bool did_abort = false;
+
 		dev = &vcmd_mgr->dev_ctx[i];
 		if (dev == NULL || dev->hwregs == NULL)
 			continue;
@@ -4523,22 +5114,33 @@ static long drop_release_cmdbufs(vcmd_mgr_t *vcmd_mgr,
 		list = &dev->work_list;
 
 		has_work_node = 0;
+		ret = 0;
 
-		if (down_killable(&dev->work_sem)) {
+		if (owner == NULL) {
+			down(&dev->work_sem);
+		} else if (down_killable(&dev->work_sem)) {
 			vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
 			mutex_unlock(&pm->pm_lock);
 			return -EINTR;
 		}
 		node = list->head;
 		while (node) {
+			unsigned long sflags;
+			bool match_po;
+			u8 slice_mode = 0;
+
 			obj = (struct cmdbuf_obj *)node->data;
-			if (obj->po == po) {
-				if ((owner == NULL) || (owner == obj->owner)) {
-					if (po->vcmd_get_slice_info_flags && obj->xring_slice_mode)
-						po->vcmd_get_slice_info_flags = 0;
-					has_work_node = 1;
-					break;
-				}
+			spin_lock_irqsave(&obj->slot_lock, sflags);
+			match_po = (obj->po == po) &&
+				   (owner == NULL || owner == obj->owner);
+			if (match_po)
+				slice_mode = obj->xring_slice_mode;
+			spin_unlock_irqrestore(&obj->slot_lock, sflags);
+			if (match_po) {
+				if (po->vcmd_get_slice_info_flags && slice_mode)
+					po->vcmd_get_slice_info_flags = 0;
+				has_work_node = 1;
+				break;
 			}
 			node = node->next;
 			num++;
@@ -4562,13 +5164,29 @@ static long drop_release_cmdbufs(vcmd_mgr_t *vcmd_mgr,
 					vcmd_klog(LOGLVL_ERROR, "vcmd_abort failed!\n");
 					continue;
 				}
-				if (CMDBUF_ID_CHECK(aborted_cmdbuf_id) < 0)
-					continue;
-				curr_obj = &vcmd_mgr->objs[aborted_cmdbuf_id];
+				did_abort = true;
+				if (CMDBUF_ID_CHECK(aborted_cmdbuf_id) < 0) {
+					if (ret == 1) {
+						vcmd_klog(LOGLVL_ERROR,
+							  "%s: invalid aborted_cmdbuf_id(%u) in slice abort!\n",
+							  __func__, aborted_cmdbuf_id);
+						vcmd_restart_after_abort(dev);
+						continue;
+					}
+					curr_obj = NULL;
+				} else {
+					curr_obj = &vcmd_mgr->objs[aborted_cmdbuf_id];
+				}
 				if (ret == 1) {
+					unsigned long sflags;
+					bool match_curr;
+
 					vcmd_klog(LOGLVL_WARNING, "%s: Currently it is slice decoding, vcmd abort failed!\n.", __func__);
-					if ((curr_obj->owner == owner) ||
-						(owner == NULL && curr_obj->po == po)) {
+					spin_lock_irqsave(&curr_obj->slot_lock, sflags);
+					match_curr = (owner != NULL && curr_obj->po == po && curr_obj->owner == owner) ||
+						     (owner == NULL && curr_obj->po == po);
+					spin_unlock_irqrestore(&curr_obj->slot_lock, sflags);
+					if (match_curr) {
 						spin_lock_irqsave(dev->spinlock, flags);
 						abort_vcd(dev->subsys_info->hwregs[SUB_MOD_MAIN]);
 						spin_unlock_irqrestore(dev->spinlock, flags);
@@ -4593,29 +5211,51 @@ static long drop_release_cmdbufs(vcmd_mgr_t *vcmd_mgr,
 			}
 			spin_unlock_irqrestore(dev->spinlock, flags);
 
-			if (down_killable(&dev->work_sem)) {
+			if (owner == NULL) {
+				down(&dev->work_sem);
+			} else if (down_killable(&dev->work_sem)) {
 				vcmd_klog(LOGLVL_ERROR, "sema-down is killable!\n");
+				if (did_abort)
+					vcmd_restart_after_abort(dev);
 				mutex_unlock(&pm->pm_lock);
 				return -EINTR;
 			}
 			num = 0;
 			node = list->head;
 			while (node) {
+				bi_list_node *next_node = node->next;
+				unsigned long sflags;
+				bool should_remove;
+
 				obj = (struct cmdbuf_obj *)node->data;
-				if (obj->po == po || obj->cmdbuf_need_remove) {
-					to_drop = 0;
-					if (owner && owner == obj->owner && !obj->cmdbuf_run_done) {
-						to_drop = 1;
-						handled++;
-					}
-					if (owner == NULL || to_drop == 1) {
-						vcmd_klog(LOGLVL_INFO, "cmdbuf %d of process %p is released or dropped\n",
-												obj->cmdbuf_id, obj->filp);
-						dev_remove_job2(vcmd_mgr, dev, node);
+				to_drop = 0;
+				spin_lock_irqsave(&obj->slot_lock, sflags);
+				if (owner && obj->po == po && owner == obj->owner &&
+				    !obj->cmdbuf_run_done)
+					to_drop = 1;
+				should_remove = (owner == NULL)
+					? (obj->po == po ||
+					   (obj->slot_state == CMDBUF_SLOT_REMOVING &&
+					    obj->cmdbuf_need_remove == 1))
+					: (to_drop == 1);
+				if (should_remove) {
+					WRITE_ONCE(obj->po, NULL);
+					obj->owner = NULL;
+					if (obj->slot_state == CMDBUF_SLOT_LINKED) {
+						obj->slot_state = CMDBUF_SLOT_REMOVING;
+						obj->cmdbuf_need_remove = 1;
 					}
 				}
+				spin_unlock_irqrestore(&obj->slot_lock, sflags);
+				if (to_drop)
+					handled++;
+				if (should_remove) {
+					vcmd_klog(LOGLVL_INFO, "cmdbuf %d of process %p is released or dropped\n",
+											obj->cmdbuf_id, obj->filp);
+					dev_remove_job2(vcmd_mgr, dev, node);
+				}
 
-				node = node->next;
+				node = next_node;
 				num++;
 				if (num > SLOT_NUM_CMDBUF) {
 					/* this function not return.
@@ -4643,28 +5283,100 @@ static long drop_release_cmdbufs(vcmd_mgr_t *vcmd_mgr,
 
 	// remove cmdbuf reserved but not in work_list or has been dropped
 	for (i = 0; i < SLOT_NUM_CMDBUF; i++) {
+		unsigned long sflags;
+		u16 cid = ANY_CMDBUF_ID;
+		u64 wl = 0;
+		bool do_return = false;
+		bool need_po_barrier = false;
+		bool bad_cid = false;
+
 		obj = &vcmd_mgr->objs[i];
-		if (obj->po == po) {
-			if (owner == NULL ||
-				 (owner == obj->owner && !obj->cmdbuf_run_done)) {
-				if (owner)
-					return_process_resource(obj->po, obj);
-				if (obj->core_id >= vcmd_mgr->subsys_num
-					  && obj->core_id != ANY_CMDBUF_ID) {
-					vcmd_klog(LOGLVL_ERROR, "%s:obj->core_id(%d) >= vcmd_mgr->subsys_num(%d)!\n",
-						__func__, obj->core_id, vcmd_mgr->subsys_num);
-					mutex_unlock(&pm->pm_lock);
-					return -EINVAL;
-				}
-				if (obj->core_id != ANY_CMDBUF_ID) {
-					dev = &vcmd_mgr->dev_ctx[obj->core_id];
-					spin_lock_irqsave(dev->po_spinlock, flags);
-					return_cmdbuf(vcmd_mgr, i);
-					spin_unlock_irqrestore(dev->po_spinlock, flags);
+		spin_lock_irqsave(&obj->slot_lock, sflags);
+		if (obj->po == po &&
+		    (owner == NULL || (owner == obj->owner && !obj->cmdbuf_run_done))) {
+			if (obj->slot_state == CMDBUF_SLOT_RESERVED ||
+			    obj->slot_state == CMDBUF_SLOT_DETACHED ||
+			    (obj->slot_state == CMDBUF_SLOT_REMOVING &&
+			     obj->cmdbuf_linked == 0)) {
+				cid = obj->core_id;
+				if (cid != ANY_CMDBUF_ID &&
+				    (vcmd_mgr->subsys_num <= 0 ||
+				     cid >= (u32)vcmd_mgr->subsys_num ||
+				     !vcmd_mgr->dev_ctx)) {
+					bad_cid = true;
+					if (owner == NULL) {
+						WRITE_ONCE(obj->po, NULL);
+						obj->owner = NULL;
+					}
 				} else {
-					return_cmdbuf(vcmd_mgr, i);
+					if (owner) {
+						wl = obj->workload;
+						obj->workload = 0;
+					}
+					WRITE_ONCE(obj->po, NULL);
+					obj->owner = NULL;
+					obj->cmdbuf_need_remove = 0;
+					obj->slot_state = CMDBUF_SLOT_RELEASING;
+					do_return = true;
 				}
+			} else if (obj->slot_state == CMDBUF_SLOT_LINKING) {
+				obj->cmdbuf_need_remove = 1;
+			} else if (owner == NULL &&
+				   (obj->slot_state == CMDBUF_SLOT_LINKED ||
+				    obj->slot_state == CMDBUF_SLOT_REMOVING)) {
+				/* Still in work_list (e.g. vcmd_abort failed); detach po without returning node. */
+				cid = obj->core_id;
+				WRITE_ONCE(obj->po, NULL);
+				obj->owner = NULL;
+				obj->cmdbuf_need_remove = 1;
+				obj->slot_state = CMDBUF_SLOT_REMOVING;
+				need_po_barrier = true;
 			}
+		}
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+
+		if (bad_cid) {
+			vcmd_klog(LOGLVL_ERROR, "%s:obj->core_id(%u) >= vcmd_mgr->subsys_num(%d)!\n",
+				__func__, cid, vcmd_mgr->subsys_num);
+			if (owner == NULL) {
+				barrier_all_devs = true;
+				continue;
+			}
+			mutex_unlock(&pm->pm_lock);
+			return -EINVAL;
+		}
+		if (wl)
+			release_process_workload(po, wl);
+		if (do_return) {
+			if (cid != ANY_CMDBUF_ID) {
+				dev = &vcmd_mgr->dev_ctx[cid];
+				spin_lock_irqsave(dev->po_spinlock, flags);
+				return_cmdbuf(vcmd_mgr, i);
+				spin_unlock_irqrestore(dev->po_spinlock, flags);
+			} else {
+				return_cmdbuf(vcmd_mgr, i);
+			}
+		} else if (need_po_barrier) {
+			if (cid != ANY_CMDBUF_ID &&
+			    vcmd_mgr->subsys_num > 0 &&
+			    cid < (u32)vcmd_mgr->subsys_num &&
+			    vcmd_mgr->dev_ctx) {
+				dev = &vcmd_mgr->dev_ctx[cid];
+				spin_lock_irqsave(dev->po_spinlock, flags);
+				spin_unlock_irqrestore(dev->po_spinlock, flags);
+			} else {
+				barrier_all_devs = true;
+			}
+		}
+	}
+
+	if (barrier_all_devs && vcmd_mgr->dev_ctx) {
+		for (i = 0; i < vcmd_mgr->subsys_num; i++) {
+			dev = &vcmd_mgr->dev_ctx[i];
+			if (!dev->po_spinlock)
+				continue;
+			spin_lock_irqsave(dev->po_spinlock, flags);
+			spin_unlock_irqrestore(dev->po_spinlock, flags);
 		}
 	}
 
@@ -4734,8 +5446,14 @@ static long wait_owner_done(vcmd_mgr_t *vcmd_mgr, struct proc_obj *po, void *own
 	}
 
 	for(i=0; i<SLOT_NUM_CMDBUF; i++) {
+		unsigned long sflags;
+		bool matched;
+
 		obj = &vcmd_mgr->objs[i];
-		if (obj->po == po && obj->owner == owner) {
+		spin_lock_irqsave(&obj->slot_lock, sflags);
+		matched = (obj->po == po && obj->owner == owner);
+		spin_unlock_irqrestore(&obj->slot_lock, sflags);
+		if (matched) {
 			ret = 1;
 			break;
 		}
@@ -4891,42 +5609,149 @@ long hantrovcmd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 	case HANTRO_VCMD_IOCH_RESERVE_CMDBUF: {
 		long ret;
+		u8 raw_buf[sizeof(struct exchange_parameter_os4)] = { 0 };
 		struct exchange_parameter param = { 0 };
 		struct proc_obj *po = _GET_PO(filp);
+		u8 abi_mode;
 
-		tmp = copy_from_user(&param,
-				   (struct exchange_parameter __user *)arg,
-				   sizeof(struct exchange_parameter));
+		if (!po) {
+			vcmd_klog(LOGLVL_ERROR, "not find process obj!\n");
+			return -EINVAL;
+		}
+
+		tmp = copy_from_user(raw_buf, (const void __user *)arg,
+				     sizeof(struct exchange_parameter));
 		if (tmp) {
 			vcmd_klog(LOGLVL_ERROR, "copy_from_user failed, returned %li\n", tmp);
 			return -EFAULT;
 		}
-		ret = reserve_cmdbuf(vcmd_mgr, po, &param);
-		if (ret == 0) {
-			tmp = copy_to_user((struct exchange_parameter __user *)arg,
-					 &param,
-					 sizeof(struct exchange_parameter));
+
+		abi_mode = READ_ONCE(po->abi_mode);
+		if (abi_mode == XRING_K5_VDEC_ABI_UNKNOWN)
+			abi_mode = xring_k5_vdec_detect_exchange_abi(raw_buf);
+
+		if (abi_mode == XRING_K5_VDEC_ABI_OS4_56B) {
+			struct exchange_parameter_os4 os4 = { 0 };
+			struct xring_k5_vdec_clk_info kinfo = { 0 };
+			u32 dvfs_rate = 0;
+
+			tmp = copy_from_user(raw_buf + sizeof(struct exchange_parameter),
+					     (const u8 __user *)arg + sizeof(struct exchange_parameter),
+					     sizeof(struct exchange_parameter_os4) -
+					     sizeof(struct exchange_parameter));
 			if (tmp) {
-				vcmd_klog(LOGLVL_ERROR, "copy_to_user failed, returned %li\n", tmp);
+				vcmd_klog(LOGLVL_ERROR, "copy_from_user(os4) failed, returned %li\n", tmp);
 				return -EFAULT;
 			}
-			if (param.owner && vcmd_mgr->platformdev) {
+			memcpy(&os4, raw_buf, sizeof(os4));
+
+			param.owner = (void *)(unsigned long)os4.owner;
+			param.interrupt_ctrl = os4.interrupt_ctrl;
+			param.module_type = os4.module_type;
+			param.cmdbuf_size = os4.cmdbuf_size;
+			param.priority = (os4.flags & VDEC_VCMD_OS4_FLAG_PRIORITY) ?
+					 CMDBUF_PRIORITY_HIGH : CMDBUF_PRIORITY_NORMAL;
+			param.cmdbuf_id = os4.cmdbuf_id;
+			param.core_id = os4.core_id;
+			param.core_mask = os4.core_mask;
+			param.has_end_cmd = (os4.flags & VDEC_VCMD_OS4_FLAG_HAS_END_CMD) ? 1 : 0;
+
+			kinfo.boost = os4.clk_info.boost;
+			kinfo.secure = os4.clk_info.secure;
+			kinfo.format = os4.clk_info.format;
+			kinfo.width = os4.clk_info.width;
+			kinfo.height = os4.clk_info.height;
+			kinfo.fps = os4.clk_info.fps;
+			kinfo.bitrate = os4.clk_info.bitrate;
+			if (vcmd_mgr->platformdev) {
 				struct hantrodec_dev *dec_dev =
 					platform_get_drvdata(vcmd_mgr->platformdev);
+				const struct xring_k5_vpu_dvfs_cfg *dcfg = NULL;
 
-				if (dec_dev && dec_dev->cm) {
-					int urc = xring_vdec_clk_mgr_update_owner_po(
-						dec_dev->cm, po,
-						(unsigned long)param.owner,
-						param.frequency);
-					if (urc)
-						vcmd_klog(LOGLVL_WARNING,
-							  "update_owner(%p) failed: %d\n",
-							  param.owner, urc);
+				if (dec_dev && dec_dev->cm)
+					dcfg = &dec_dev->cm->dvfs_cfg;
+				else if (dec_dev && dec_dev->pm)
+					dcfg = &dec_dev->pm->dvfs_cfg;
+				if (dcfg &&
+				    xring_k5_vdec_select_dvfs_rate(dcfg, &kinfo,
+								   false, &dvfs_rate) == 0)
+					param.frequency = dvfs_rate;
+			}
+
+			ret = reserve_cmdbuf(vcmd_mgr, po, &param);
+			if (ret == 0) {
+				u8 prev_abi = cmpxchg(&po->abi_mode,
+						      XRING_K5_VDEC_ABI_UNKNOWN, abi_mode);
+				u32 hw_ver = HW_ID_1_5_0;
+
+				if (prev_abi != XRING_K5_VDEC_ABI_UNKNOWN &&
+				    prev_abi != abi_mode) {
+					release_cmdbuf(vcmd_mgr, po, param.cmdbuf_id);
+					vcmd_klog(LOGLVL_ERROR,
+						  "VCMD abi_mode mismatch: latched=%u got=%u\n",
+						  prev_abi, abi_mode);
+					return -EINVAL;
+				}
+
+				if (param.module_type < MAX_VCMD_TYPE &&
+				    vcmd_mgr->module_mgr[param.module_type].num &&
+				    vcmd_mgr->module_mgr[param.module_type].dev[0]) {
+					hw_ver = vcmd_mgr->module_mgr[param.module_type].dev[0]->hw_version_id;
+				} else if (vcmd_mgr->subsys_num > 0 && vcmd_mgr->dev_ctx) {
+					hw_ver = vcmd_mgr->dev_ctx[0].hw_version_id;
+				}
+				os4.cmdbuf_id = param.cmdbuf_id;
+				os4.cmdbuf_size = xring_k5_vdec_os4_reserve_prologue_words(hw_ver);
+				memset(os4.pad, 0, sizeof(os4.pad));
+				tmp = copy_to_user((struct exchange_parameter_os4 __user *)arg,
+						   &os4, sizeof(os4));
+				if (tmp) {
+					release_cmdbuf(vcmd_mgr, po, param.cmdbuf_id);
+					vcmd_klog(LOGLVL_ERROR, "copy_to_user(os4) failed, returned %li\n", tmp);
+					return -EFAULT;
+				}
+			}
+		} else {
+			memcpy(&param, raw_buf, sizeof(param));
+			ret = reserve_cmdbuf(vcmd_mgr, po, &param);
+			if (ret == 0) {
+				u8 prev_abi = cmpxchg(&po->abi_mode,
+						      XRING_K5_VDEC_ABI_UNKNOWN, abi_mode);
+
+				if (prev_abi != XRING_K5_VDEC_ABI_UNKNOWN &&
+				    prev_abi != abi_mode) {
+					release_cmdbuf(vcmd_mgr, po, param.cmdbuf_id);
+					vcmd_klog(LOGLVL_ERROR,
+						  "VCMD abi_mode mismatch: latched=%u got=%u\n",
+						  prev_abi, abi_mode);
+					return -EINVAL;
+				}
+				tmp = copy_to_user((struct exchange_parameter __user *)arg,
+						   &param, sizeof(param));
+				if (tmp) {
+					release_cmdbuf(vcmd_mgr, po, param.cmdbuf_id);
+					vcmd_klog(LOGLVL_ERROR, "copy_to_user failed, returned %li\n", tmp);
+					return -EFAULT;
 				}
 			}
 		}
-		vcmd_klog(LOGLVL_DEBUG, "VCMD Reserve CMDBUF %d\n", param.cmdbuf_id);
+		if (ret == 0 && param.owner && vcmd_mgr->platformdev) {
+			struct hantrodec_dev *dec_dev =
+				platform_get_drvdata(vcmd_mgr->platformdev);
+
+			if (dec_dev && dec_dev->cm) {
+				int urc = xring_vdec_clk_mgr_update_owner_po(
+					dec_dev->cm, po,
+					(unsigned long)param.owner,
+					param.frequency);
+				if (urc)
+					vcmd_klog(LOGLVL_WARNING,
+						  "update_owner(%p) failed: %d\n",
+						  param.owner, urc);
+			}
+		}
+		vcmd_klog(LOGLVL_DEBUG, "VCMD Reserve CMDBUF %d (abi=%u)\n",
+			  param.cmdbuf_id, abi_mode);
 		return ret;
 	}
 
@@ -4934,6 +5759,45 @@ long hantrovcmd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		struct exchange_parameter param = { 0 };
 		long retVal;
 		struct proc_obj *po = _GET_PO(filp);
+
+		if (!po) {
+			vcmd_klog(LOGLVL_ERROR, "not find process obj!\n");
+			return -EINVAL;
+		}
+
+		if (READ_ONCE(po->abi_mode) == XRING_K5_VDEC_ABI_OS4_56B) {
+			struct exchange_parameter_os4 os4 = { 0 };
+
+			tmp = copy_from_user(&os4,
+					     (const struct exchange_parameter_os4 __user *)arg,
+					     sizeof(os4));
+			if (tmp) {
+				vcmd_klog(LOGLVL_ERROR, "copy_from_user(os4) failed, returned %li\n", tmp);
+				return -EFAULT;
+			}
+			param.owner = (void *)(unsigned long)os4.owner;
+			param.interrupt_ctrl = os4.interrupt_ctrl;
+			param.module_type = os4.module_type;
+			param.cmdbuf_size = os4.cmdbuf_size;
+			param.priority = (os4.flags & VDEC_VCMD_OS4_FLAG_PRIORITY) ?
+					 CMDBUF_PRIORITY_HIGH : CMDBUF_PRIORITY_NORMAL;
+			param.cmdbuf_id = os4.cmdbuf_id;
+			param.core_id = os4.core_id;
+			param.core_mask = os4.core_mask;
+			param.has_end_cmd = (os4.flags & VDEC_VCMD_OS4_FLAG_HAS_END_CMD) ? 1 : 0;
+
+			vcmd_klog(LOGLVL_DEBUG, "VCMD link and run CMDBUF %d (os4)\n", param.cmdbuf_id);
+			retVal = link_and_run_cmdbuf(vcmd_mgr, po, &param, NORMAL_STAGE);
+			os4.core_id = param.core_id;
+			memset(os4.pad, 0, sizeof(os4.pad));
+			tmp = copy_to_user((struct exchange_parameter_os4 __user *)arg,
+					   &os4, sizeof(os4));
+			if (tmp) {
+				vcmd_klog(LOGLVL_ERROR, "copy_to_user(os4) failed, returned %li\n", tmp);
+				return -EFAULT;
+			}
+			return retVal;
+		}
 
 		tmp = copy_from_user(&param,
 				   (struct exchange_parameter __user *)arg,
@@ -5095,10 +5959,15 @@ long hantrovcmd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	case HANTRO_VCMD_IOCH_RELEASE_CMDBUF: {
-		u16 cmdbuf_id;
+		u16 cmdbuf_id = 0;
 		struct proc_obj *po = _GET_PO(filp);
 
-		__get_user(cmdbuf_id, (u16 __user *)arg);
+		if (!po) {
+			vcmd_klog(LOGLVL_ERROR, "not find process obj!\n");
+			return -EINVAL;
+		}
+		if (get_user(cmdbuf_id, (u16 __user *)arg))
+			return -EFAULT;
 		/*16 bits are cmdbuf_id*/
 
 		vcmd_klog(LOGLVL_DEBUG, "VCMD release CMDBUF %d\n", cmdbuf_id);
@@ -5277,17 +6146,27 @@ static int isr_process_node(vcmd_mgr_t *vcmd_mgr,
 	dev->reset_count = 0;
 	dev->wdt_trigger_count = 0;
 	if (obj->cmdbuf_run_done == 0) {
-		obj->cmdbuf_run_done = 1;
+		unsigned long sflags;
+		u16 id = obj->cmdbuf_id;
+		int delinked;
+		bool do_return = false;
+
+		WRITE_ONCE(obj->cmdbuf_run_done, 1);
 		obj->executing_status = exe_status;
 		status_va = obj->status_va + dev->subsys_info->reg_off[SUB_MOD_MAIN] / 2 / 4 + 1;
 		*status_va &= (~VCD_STATUS_SLICE_READY_INT);
-		dev_delink_job(dev, node, vcmd_mgr);
-		spin_lock_irqsave(dev->po_spinlock, flags);
-		proc_add_done_job(vcmd_mgr, obj);
-		obj->cmdbuf_processed = 1;
-		spin_unlock_irqrestore(dev->po_spinlock, flags);
-		if (obj->po && obj->po->in_wait)
-			wake_up_interruptible_all(&obj->po->job_waitq);
+		delinked = dev_delink_job(dev, node, vcmd_mgr);
+		{
+			struct proc_obj *done_po;
+
+			spin_lock_irqsave(dev->po_spinlock, flags);
+			proc_add_done_job(vcmd_mgr, obj);
+			obj->cmdbuf_processed = 1;
+			done_po = READ_ONCE(obj->po);
+			if (done_po && READ_ONCE(done_po->in_wait))
+				wake_up_interruptible_all(&done_po->job_waitq);
+			spin_unlock_irqrestore(dev->po_spinlock, flags);
+		}
 
 #ifdef SUPPORT_DBGFS
 		if (exe_status == CMDBUF_EXE_STATUS_OK) {
@@ -5296,6 +6175,20 @@ static int isr_process_node(vcmd_mgr_t *vcmd_mgr,
 						obj->module_type, dev->hw_feature.has_arbiter);
 		}
 #endif
+		if (delinked) {
+			spin_lock_irqsave(&obj->slot_lock, sflags);
+			if (obj->slot_state == CMDBUF_SLOT_REMOVING &&
+			    obj->po == NULL &&
+			    obj->cmdbuf_linked == 0) {
+				obj->owner = NULL;
+				obj->cmdbuf_need_remove = 0;
+				obj->slot_state = CMDBUF_SLOT_RELEASING;
+				do_return = true;
+			}
+			spin_unlock_irqrestore(&obj->slot_lock, sflags);
+			if (do_return)
+				return_cmdbuf(vcmd_mgr, id);
+		}
 		return 0;
 	} else {
 		vcmd_klog(LOGLVL_DEBUG, "cmdbuf[%d] is already done!!\n",
@@ -5313,6 +6206,236 @@ void process_vcd_slice_outbuf(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev *dev, 
 	dev->slice_send_outbuf_flag = 1;
 	kfifo_in(&dev->send_slice_buffer_queue, &obj->cmdbuf_id, sizeof(u16));
 	_vcmd_kthread_wakeup(vcmd_mgr);
+}
+
+/**
+ * @brief bottom-half recovery for VCD bus-error abnormal IRQ:
+ *   immediately abort stuck VCMD/VCD, reset VCMD core, complete the faulting
+ *   cmdbuf with CMDBUF_EXE_STATUS_BUSERR, and resume remaining queued jobs.
+ */
+static void _vcmd_process_bus_err_bh(vcmd_mgr_t *vcmd_mgr,
+				     struct hantrovcmd_dev *dev)
+{
+	bi_list_node *exec_node = NULL, *curr_node = NULL, *node;
+	struct cmdbuf_obj *curr_obj = NULL;
+	unsigned long flags;
+	u32 prev_abort_mode = 0;
+	u32 work_state;
+	u32 irq_pending;
+	u32 vcd_stat = 0;
+	volatile u8 *vcd_regs;
+	int poll_cnt;
+	bool hw_aborted = false;
+	bool fallback_node = false;
+	bool external_abort = false;
+	bool was_working = false;
+	bool has_next = false;
+
+	down(&dev->work_sem);
+
+	spin_lock_irqsave(dev->spinlock, flags);
+	if (dev->state == VCMD_STATE_POWER_OFF) {
+		spin_unlock_irqrestore(dev->spinlock, flags);
+		up(&dev->work_sem);
+		wake_up_all(dev->abort_waitq);
+		return;
+	}
+	was_working = (dev->state == VCMD_STATE_WORKING);
+
+	_vcmd_del_timer(dev, VCMD_TIMER_BUFFER_EMPTY);
+#ifdef TIMEOUT_IRQ_TIMER
+	_vcmd_del_timer(dev, VCMD_TIMER_TIMEOUT);
+#endif
+#ifdef SUPPORT_WATCHDOG
+	_vcmd_watchdog_stop(dev);
+#endif
+
+	if (dev->abort_waiters > 0)
+		external_abort = true;
+
+	/*
+	 * Validate hardware exec node membership in work_list BEFORE any reset
+	 * or completion loop so a stale/reused HWIF_VCMD_CMDBUF_EXE_ID can
+	 * never falsely mark unexecuted queued cmdbufs as OK.
+	 */
+	exec_node = vcmd_get_exec_node(dev, 0);
+	if (exec_node) {
+		for (node = dev->work_list.head; node; node = node->next) {
+			if (node == exec_node) {
+				if (((struct cmdbuf_obj *)node->data)->cmdbuf_run_done == 0)
+					curr_node = exec_node;
+				break;
+			}
+		}
+	}
+	if (!curr_node) {
+		for (node = dev->work_list.head; node; node = node->next) {
+			if (((struct cmdbuf_obj *)node->data)->cmdbuf_run_done == 0) {
+				curr_node = node;
+				break;
+			}
+		}
+		fallback_node = (curr_node != NULL);
+	}
+
+	/* Stop VCMD immediately so STALL does not hang waiting for aborted VCD. */
+	prev_abort_mode = dev->abort_mode;
+	work_state = vcmd_get_register_value((const void *)dev->hwregs,
+					     dev->reg_mirror,
+					     HWIF_VCMD_WORK_STATE);
+	if (work_state == HW_WORK_STATE_IDLE) {
+		hw_aborted = true;
+	} else {
+		dev->abort_mode = 1;
+		vcmd_set_reg_mirror(dev->reg_mirror, HWIF_VCMD_ABORT_MODE, 1);
+		vcmd_write_register_value((const void *)dev->hwregs,
+					  dev->reg_mirror,
+					  HWIF_VCMD_START_TRIGGER, 0);
+		for (poll_cnt = 0; poll_cnt < 4; poll_cnt++) {
+			work_state = vcmd_get_register_value((const void *)dev->hwregs,
+							     dev->reg_mirror,
+							     HWIF_VCMD_WORK_STATE);
+			if (work_state == HW_WORK_STATE_IDLE) {
+				hw_aborted = true;
+				break;
+			}
+			udelay(50);
+		}
+	}
+
+	for (poll_cnt = 0; !hw_aborted && poll_cnt < 10; poll_cnt++) {
+		spin_unlock_irqrestore(dev->spinlock, flags);
+		usleep_range(1000, 1500);
+		spin_lock_irqsave(dev->spinlock, flags);
+		if (dev->abort_waiters > 0)
+			external_abort = true;
+		if (dev->state == VCMD_STATE_POWER_OFF) {
+			dev->abort_mode = prev_abort_mode;
+			vcmd_set_reg_mirror(dev->reg_mirror, HWIF_VCMD_ABORT_MODE,
+					    prev_abort_mode);
+			spin_unlock_irqrestore(dev->spinlock, flags);
+			up(&dev->work_sem);
+			wake_up_all(dev->abort_waitq);
+			return;
+		}
+		work_state = vcmd_get_register_value((const void *)dev->hwregs,
+						     dev->reg_mirror,
+						     HWIF_VCMD_WORK_STATE);
+		if (work_state == HW_WORK_STATE_IDLE)
+			hw_aborted = true;
+	}
+
+	if (!hw_aborted)
+		vcmd_klog(LOGLVL_WARNING, "%s: vcmd did not reach IDLE after bus-err abort (state=%u)\n",
+			  __func__, work_state);
+
+	/* Clear VCD swreg[1] once DEC_E has drained (up to ~10ms, matching watchdog_stop_vcd). */
+	vcd_regs = dev->subsys_info ? dev->subsys_info->hwregs[SUB_MOD_MAIN] : NULL;
+	if (vcd_regs) {
+		bool vcd_drained = false;
+
+		for (poll_cnt = 0; poll_cnt < 4; poll_cnt++) {
+			vcd_stat = (u32)ioread32((void __iomem *)(vcd_regs + HANTRODEC_IRQ_STAT_DEC_OFF));
+			if ((vcd_stat & HANTRODEC_DEC_E) == 0) {
+				iowrite32(0, (void __iomem *)(vcd_regs + HANTRODEC_IRQ_STAT_DEC_OFF));
+				vcd_drained = true;
+				break;
+			}
+			udelay(50);
+		}
+		for (poll_cnt = 0; !vcd_drained && poll_cnt < 10; poll_cnt++) {
+			spin_unlock_irqrestore(dev->spinlock, flags);
+			usleep_range(1000, 1500);
+			spin_lock_irqsave(dev->spinlock, flags);
+			if (dev->abort_waiters > 0)
+				external_abort = true;
+			if (dev->state == VCMD_STATE_POWER_OFF) {
+				dev->abort_mode = prev_abort_mode;
+				vcmd_set_reg_mirror(dev->reg_mirror, HWIF_VCMD_ABORT_MODE,
+						    prev_abort_mode);
+				spin_unlock_irqrestore(dev->spinlock, flags);
+				up(&dev->work_sem);
+				wake_up_all(dev->abort_waitq);
+				return;
+			}
+			vcd_stat = (u32)ioread32((void __iomem *)(vcd_regs + HANTRODEC_IRQ_STAT_DEC_OFF));
+			if ((vcd_stat & HANTRODEC_DEC_E) == 0) {
+				iowrite32(0, (void __iomem *)(vcd_regs + HANTRODEC_IRQ_STAT_DEC_OFF));
+				vcd_drained = true;
+			}
+		}
+		if (!vcd_drained)
+			vcmd_klog(LOGLVL_WARNING, "%s: vcd DEC_E did not drain after bus-err abort (swreg1=0x%x)\n",
+				  __func__, vcd_stat);
+	}
+
+	/* Clear any VCMD_IRQ_ABORT raised by our immediate abort and reset VCMD core. */
+	irq_pending = vcmd_read_reg((const void *)dev->hwregs,
+				    VCMD_REGISTER_INT_STATUS_OFFSET);
+	if (irq_pending)
+		vcmd_write_reg((const void *)dev->hwregs,
+			       VCMD_REGISTER_INT_STATUS_OFFSET, irq_pending);
+	dev->reg_mirror[VCMD_REGISTER_INT_STATUS_OFFSET / 4] = 0;
+
+	dev->abort_mode = prev_abort_mode;
+	vcmd_set_reg_mirror(dev->reg_mirror, HWIF_VCMD_ABORT_MODE, prev_abort_mode);
+	vcmd_reset_current_asic(dev);
+	if (dev->abort_waiters > 0)
+		external_abort = true;
+	has_next = (curr_node != NULL && curr_node->next != NULL);
+	if (curr_node) {
+		curr_obj = (struct cmdbuf_obj *)curr_node->data;
+		dev->aborted_cmdbuf_id = curr_obj->cmdbuf_id;
+	}
+	/*
+	 * Keep dev->state non-IDLE across isr_process_node() when queued jobs
+	 * follow (dev_delink_job() still delinks because node->next != NULL),
+	 * preventing concurrent release/vcmd_pm_suspend/select_vcmd from
+	 * observing a transient IDLE before we atomically decide whether to
+	 * call vcmd_start(). For the tail node (!has_next), transition to IDLE
+	 * first so dev_delink_job() unlinks the last JMP node, and skip restart.
+	 */
+	if (!has_next)
+		dev->state = VCMD_STATE_IDLE;
+	spin_unlock_irqrestore(dev->spinlock, flags);
+
+	if (curr_node && curr_obj && curr_obj->core_id == dev->core_id &&
+	    curr_obj->cmdbuf_run_done == 0) {
+		if (!fallback_node) {
+			node = dev->work_list.head;
+			while (node && node != curr_node) {
+				bi_list_node *next_node = node->next;
+
+				isr_process_node(vcmd_mgr, node, CMDBUF_EXE_STATUS_OK);
+				node = next_node;
+			}
+			if (node == curr_node)
+				isr_process_node(vcmd_mgr, curr_node, CMDBUF_EXE_STATUS_BUSERR);
+		} else {
+			isr_process_node(vcmd_mgr, curr_node, CMDBUF_EXE_STATUS_BUSERR);
+		}
+	}
+
+	/*
+	 * Restart VCMD for any remaining queued jobs unless an external
+	 * vcmd_abort() (drop_release_cmdbufs / vcmd_pm_suspend / select_vcmd)
+	 * is waiting for IDLE; vcmd_start() restores EXT_INT_GATE.
+	 */
+	spin_lock_irqsave(dev->spinlock, flags);
+	if (dev->abort_waiters > 0)
+		external_abort = true;
+	if (dev->state != VCMD_STATE_POWER_OFF) {
+		dev->state = VCMD_STATE_IDLE;
+		if (was_working && has_next && !external_abort &&
+		    dev->abort_waiters == 0 &&
+		    !waitqueue_active(dev->abort_waitq) &&
+		    dev->work_list.head != NULL)
+			vcmd_start(dev);
+	}
+	spin_unlock_irqrestore(dev->spinlock, flags);
+
+	up(&dev->work_sem);
+	wake_up_all(dev->abort_waitq);
 }
 
 /**
@@ -5339,9 +6462,22 @@ static void _vcmd_irq_bottom_half(struct work_struct *work)
 		vcmd_klog(LOGLVL_WARNING, "vdec th->bh take (%llu)us.\n", us);
 
 	while (1) {
+		bool bus_err_scheduled = false;
+
 		spin_lock_irqsave(dev->spinlock, flags);
 		irq_status = dev->reg_mirror[VCMD_REGISTER_INT_STATUS_OFFSET / 4];
 		dev->reg_mirror[VCMD_REGISTER_INT_STATUS_OFFSET / 4] = 0;
+
+		if (dev->abn_irq_schedule & ABN_IRQ_SCHEDULE_BUS_ERR) {
+			dev->abn_irq_schedule &= (~ABN_IRQ_SCHEDULE_BUS_ERR);
+			dev->abn_irq_schedule &= (~ABN_IRQ_SCHEDULE_BUFFER_EMPTY);
+			bus_err_scheduled = true;
+		}
+		if (bus_err_scheduled) {
+			spin_unlock_irqrestore(dev->spinlock, flags);
+			_vcmd_process_bus_err_bh(vcmd_mgr, dev);
+			continue;
+		}
 
 		/* currently, abn_irq_schedule is just for slice abnormal irq */
 		if (dev->abn_irq_schedule & ABN_IRQ_SCHEDULE_BUFFER_EMPTY) {
@@ -5437,10 +6573,12 @@ static void _vcmd_irq_bottom_half(struct work_struct *work)
 		if (curr_obj->cmdbuf_run_done == 0) {
 			node = dev->work_list.head;
 			while (node && node != curr_node) {
+				bi_list_node *next_node = node->next;
+
 				obj = (struct cmdbuf_obj *)node->data;
 				isr_process_node(vcmd_mgr, node, CMDBUF_EXE_STATUS_OK);
 
-				node = node->next;
+				node = next_node;
 			}
 
 			if (node == NULL) {
@@ -5507,23 +6645,26 @@ static void _vcmd_irq_bottom_half(struct work_struct *work)
 			spin_unlock_irqrestore(dev->spinlock, flags);
 			dev->aborted_cmdbuf_id = curr_id;
 
-			if (dev->abort_mode == 0) {
-				// curr node is done
-				isr_process_node(vcmd_mgr, curr_node, CMDBUF_EXE_STATUS_OK);
-			} else {
-				// curr node is aborted
-				/* if current obj is aborted imedialy in slice decoding pm suspend, set the
-				* executing_status as SLICE_DECODING_SUSPEND.
-				*/
-				dev->reset_count = 0;
-				dev->wdt_trigger_count = 0;
-				curr_obj->executing_status = CMDBUF_EXE_STATUS_ABORTED;
-			}
-		if (atomic_read(&curr_obj->need_restart)) {
-			atomic_set(&curr_obj->need_restart, 0);
-				spin_lock_irqsave(dev->spinlock, flags);
-				vcmd_start(dev);
-				spin_unlock_irqrestore(dev->spinlock, flags);
+			{
+				int need_restart = atomic_xchg(&curr_obj->need_restart, 0);
+
+				if (dev->abort_mode == 0) {
+					// curr node is done
+					isr_process_node(vcmd_mgr, curr_node, CMDBUF_EXE_STATUS_OK);
+				} else {
+					// curr node is aborted
+					/* if current obj is aborted imedialy in slice decoding pm suspend, set the
+					* executing_status as SLICE_DECODING_SUSPEND.
+					*/
+					dev->reset_count = 0;
+					dev->wdt_trigger_count = 0;
+					curr_obj->executing_status = CMDBUF_EXE_STATUS_ABORTED;
+				}
+				if (need_restart) {
+					spin_lock_irqsave(dev->spinlock, flags);
+					vcmd_start(dev);
+					spin_unlock_irqrestore(dev->spinlock, flags);
+				}
 			}
 			up(&dev->work_sem);
 
@@ -5665,7 +6806,24 @@ static irqreturn_t hantrovcmd_isr(int irq, void *dev_id)
 	if (dev->hw_version_id >= HW_ID_1_5_0 && irq_status == 0) {
 		curr_node = vcmd_get_exec_node(dev, 0);
 		if (!curr_node) {
-			vcmd_klog(LOGLVL_ERROR, "%s failed to get executing node!!\n", __func__);
+			u32 intr_src = vcmd_read_reg((const void *)dev->hwregs,
+						     VCMD_REGISTER_SW_EXT_INT_SRC_OFFSET);
+
+			vcmd_klog(LOGLVL_ERROR,
+				  "%s failed to get executing node (ext_int_src=0x%x)!!\n",
+				  __func__, intr_src);
+			if (intr_src & dev->abn_irq_mask) {
+				vcmd_write_reg((const void *)dev->hwregs,
+					       VCMD_REGISTER_EXT_INT_GATE_OFFSET,
+					       dev->intr_gate_mask | dev->abn_irq_mask);
+				process_vcd_abn_irq(vcmd_mgr, dev, NULL);
+				if (dev->abn_irq_schedule) {
+					spin_unlock_irqrestore(dev->spinlock, flags);
+					if (queue_work(dev->wq, &dev->_irq_work))
+						dev->top_half_start = ktime_get();
+					return IRQ_HANDLED;
+				}
+			}
 			spin_unlock_irqrestore(dev->spinlock, flags);
 			return IRQ_HANDLED;
 		}
@@ -5704,7 +6862,7 @@ static irqreturn_t hantrovcmd_isr(int irq, void *dev_id)
 
 	vcmd_write_reg((const void *)hwregs,
 						VCMD_REGISTER_INT_STATUS_OFFSET, irq_status);
-	dev->reg_mirror[VCMD_REGISTER_INT_STATUS_OFFSET / 4] = irq_status;
+	dev->reg_mirror[VCMD_REGISTER_INT_STATUS_OFFSET / 4] |= irq_status;
 
 	spin_unlock_irqrestore(dev->spinlock, flags);
 

@@ -104,5 +104,8 @@
 #define LPIS_ACTRL_SC_RSV_NS_17                             0x07c4
 #define LPIS_ACTRL_SC_RSV_NS_17_SC_RSV_NS_17_SHIFT                                       0
 #define LPIS_ACTRL_SC_RSV_NS_17_SC_RSV_NS_17_MASK                                        0x0000ffff
+#define LPIS_ACTRL_SC_RSV_NS_20                             0x07d0
+#define LPIS_ACTRL_SC_RSV_NS_20_SC_RSV_NS_20_SHIFT                                       0
+#define LPIS_ACTRL_SC_RSV_NS_20_SC_RSV_NS_20_MASK                                        0x0000ffff
 
 #endif

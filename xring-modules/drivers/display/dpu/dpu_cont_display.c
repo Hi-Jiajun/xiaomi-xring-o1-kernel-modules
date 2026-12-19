@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/device.h>
 #include <linux/memblock.h>
+#include <linux/spinlock.h>
 
 #include "dpu_cont_display.h"
 #include "dsi_connector.h"
@@ -26,12 +27,17 @@
 #define SAFE_FRAME_COUNT	4
 
 static u32 g_cont_display_ctrl = 1;
+static u32 g_cont_display_hw_handoff_mask;
+static DEFINE_SPINLOCK(g_cont_display_lock);
 
 void dpu_cont_display_status_get(struct drm_device *drm_dev)
 {
 	struct dpu_drm_device *dpu_drm_dev;
 	struct platform_device *pdev;
 	struct device_node *np;
+	unsigned long flags;
+	u32 cont_ctrl = 0;
+	bool check_dt;
 	int ret;
 
 	if (!drm_dev) {
@@ -44,13 +50,28 @@ void dpu_cont_display_status_get(struct drm_device *drm_dev)
 
 	dpu_drm_dev = to_dpu_drm_dev(drm_dev);
 
-	if (g_cont_display_ctrl) {
-		ret = of_property_read_u32(np, "fastboot-display-continuous", &g_cont_display_ctrl);
-		if (ret)
+	spin_lock_irqsave(&g_cont_display_lock, flags);
+	check_dt = (g_cont_display_ctrl != 0);
+	if (check_dt)
+		g_cont_display_hw_handoff_mask = 0;
+	spin_unlock_irqrestore(&g_cont_display_lock, flags);
+
+	if (check_dt) {
+		ret = of_property_read_u32(np, "fastboot-display-continuous", &cont_ctrl);
+		if (ret) {
 			DPU_ERROR("failed to read fastboot-display-continuous!\n");
+		} else {
+			spin_lock_irqsave(&g_cont_display_lock, flags);
+			if (g_cont_display_ctrl) {
+				WRITE_ONCE(g_cont_display_ctrl, cont_ctrl);
+				if (!cont_ctrl)
+					g_cont_display_hw_handoff_mask = 0;
+			}
+			spin_unlock_irqrestore(&g_cont_display_lock, flags);
+		}
 	}
 
-	DPU_INFO("get fastboot-display-continuous:%d\n", g_cont_display_ctrl);
+	DPU_INFO("get fastboot-display-continuous:%d\n", READ_ONCE(g_cont_display_ctrl));
 }
 
 int dpu_cont_display_init(struct drm_device *drm_dev)
@@ -86,12 +107,52 @@ int dpu_cont_display_init(struct drm_device *drm_dev)
 
 bool is_cont_display_enabled(void)
 {
-	return g_cont_display_ctrl;
+	return READ_ONCE(g_cont_display_ctrl) != 0;
 }
 
 static void dpu_cont_display_disable(void)
 {
-	g_cont_display_ctrl = 0;
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_cont_display_lock, flags);
+	WRITE_ONCE(g_cont_display_ctrl, 0);
+	g_cont_display_hw_handoff_mask = 0;
+	spin_unlock_irqrestore(&g_cont_display_lock, flags);
+}
+
+void dpu_cont_display_invalidate(const char *reason)
+{
+	unsigned long flags;
+	bool was_enabled;
+
+	spin_lock_irqsave(&g_cont_display_lock, flags);
+	was_enabled = (g_cont_display_ctrl != 0);
+	if (was_enabled) {
+		WRITE_ONCE(g_cont_display_ctrl, 0);
+		g_cont_display_hw_handoff_mask = DPU_CONT_DISPLAY_RESET_ALL;
+	}
+	spin_unlock_irqrestore(&g_cont_display_lock, flags);
+
+	if (was_enabled)
+		DPU_WARN("continuous display invalidated (%s), falling back to cold power-on\n",
+				reason ? reason : "unknown");
+}
+
+bool dpu_cont_display_consume_hw_reset(u32 reset_bit)
+{
+	unsigned long flags;
+	bool pending;
+
+	if (!reset_bit)
+		return false;
+
+	spin_lock_irqsave(&g_cont_display_lock, flags);
+	pending = (g_cont_display_hw_handoff_mask & reset_bit) == reset_bit;
+	if (pending)
+		g_cont_display_hw_handoff_mask &= ~reset_bit;
+	spin_unlock_irqrestore(&g_cont_display_lock, flags);
+
+	return pending;
 }
 
 static void release_logo_buffer(void)
@@ -105,12 +166,13 @@ static void release_logo_buffer(void)
 	int ret;
 
 	np = of_find_node_by_path("/reserved-memory/rsv_mem_dpu_logo@20000000");
-	if (IS_ERR(np)) {
+	if (!np) {
 		DPU_ERROR("failed to get reserved-memory\n");
 		return;
 	}
 
 	ret = of_property_read_u64_array(np, "reg", reg, 2);
+	of_node_put(np);
 	if (ret) {
 		DPU_ERROR("failed to read reg property\n");
 		return;

@@ -25,6 +25,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
@@ -138,6 +139,8 @@ struct sc8581_device {
 	bool ovpgate_en;
 	bool i2c_is_working;
 	bool protection_ready;
+	bool shutdown;
+	struct mutex i2c_rw_lock;
 };
 
 union cp_propval {

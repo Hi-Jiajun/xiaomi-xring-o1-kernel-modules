@@ -22,6 +22,7 @@
 
 #define SH_SHM_PRINTF_NUM       0x36
 #define SH_SWITCH_ON            0xAB34
+#define SH_BOOT_DONE_STATE      1
 #define BOARD_APP_INIT_END      0xCB12
 #define SH_SYS_STATUS_BIT       29
 
@@ -96,6 +97,7 @@ bool is_shub_boot_done(void)
 	uint32_t sh_sys_status_val1;
 	uint32_t sh_sys_status_val2;
 	bool sh_sys_status;
+	int boot_state;
 	uint32_t *shmem_sh_sys_status_addr = NULL;
 
 	if (!is_shub_dts_enable())
@@ -114,7 +116,10 @@ bool is_shub_boot_done(void)
 
 	iounmap(shmem_sh_sys_status_addr);
 
-	return ((atomic_read(&g_shub_boot_state) == BOARD_APP_INIT_END) && sh_sys_status);
+	boot_state = atomic_read(&g_shub_boot_state);
+
+	return ((boot_state == SH_BOOT_DONE_STATE ||
+		 boot_state == BOARD_APP_INIT_END) && sh_sys_status);
 }
 EXPORT_SYMBOL(is_shub_boot_done);
 

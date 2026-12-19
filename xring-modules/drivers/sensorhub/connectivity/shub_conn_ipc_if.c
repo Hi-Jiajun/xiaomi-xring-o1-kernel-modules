@@ -107,7 +107,7 @@ static void _regist_shub_ipc_msg_cb(void)
 
 void shub_conn_notify_state(struct conn_to_shub_msg *to_shub_msg)
 {
-	if (to_shub_msg == NULL || to_shub_msg->module >= MODULE_NUM_MAX) {
+	if (to_shub_msg == NULL || to_shub_msg->module < MODULE_GNSS || to_shub_msg->module >= MODULE_NUM_MAX) {
 		pr_err("to_shub_msg invalid\n");
 		return;
 	}

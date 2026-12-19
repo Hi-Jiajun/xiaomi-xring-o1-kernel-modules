@@ -63,9 +63,38 @@ static void cbm_iommu_exit(void)
 
 }
 
-inline bool cbm_avlid(void)
+bool cbm_valid(void)
 {
-	return g_cam_buf_mgr.avalid;
+	if (g_cam_buf_mgr.avalid)
+		return true;
+
+	switch (g_cam_buf_mgr.err_stage) {
+	case CBM_PROBE_ERR_NONE:
+		XRISP_DEV_ERROR(g_cam_buf_mgr.dev, "invalid state none ret = %d",
+				g_cam_buf_mgr.err_ret);
+		break;
+	case CBM_PROBE_ERR_CBT:
+		XRISP_DEV_ERROR(g_cam_buf_mgr.dev, "cbm_cbt_init fail, ret = %d",
+				g_cam_buf_mgr.err_ret);
+		break;
+	case CBM_PROBE_ERR_DMA_MASK:
+		XRISP_DEV_ERROR(g_cam_buf_mgr.dev, "set dma mask fail ret = %d",
+				g_cam_buf_mgr.err_ret);
+		break;
+	case CBM_PROBE_ERR_IOMMU:
+		XRISP_DEV_ERROR(g_cam_buf_mgr.dev, "cbm_iommu_init fail ret = %d",
+				g_cam_buf_mgr.err_ret);
+		break;
+	case CBM_PROBE_ERR_IOVA:
+		XRISP_DEV_ERROR(g_cam_buf_mgr.dev, "cbm_iova_region_init fail ret = %d",
+				g_cam_buf_mgr.err_ret);
+		break;
+	default:
+		XRISP_DEV_ERROR(g_cam_buf_mgr.dev, "unknown status %d, ret = %d",
+				g_cam_buf_mgr.err_stage, g_cam_buf_mgr.err_ret);
+		break;
+	}
+	return false;
 }
 
 static int xrisp_cbm_probe(struct platform_device *pdev)
@@ -76,30 +105,46 @@ static int xrisp_cbm_probe(struct platform_device *pdev)
 	XRISP_DEV_INFO(dev, "probe start");
 
 	g_cam_buf_mgr.dev = dev;
+	g_cam_buf_mgr.err_stage = CBM_PROBE_ERR_NONE;
+	g_cam_buf_mgr.err_ret = 0;
 	platform_set_drvdata(pdev, &g_cam_buf_mgr);
 
 	ret = cbm_cbt_init();
-	if (ret)
+	if (ret) {
+		XRISP_DEV_ERROR(dev, "cbm_cbt_init fail ret = %d", ret);
+		g_cam_buf_mgr.err_stage = CBM_PROBE_ERR_CBT;
+		g_cam_buf_mgr.err_ret = ret;
 		goto exit;
+	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 
 	if (ret) {
 		XRISP_DEV_ERROR(dev, "set dma mask fail ret = %d", ret);
+		g_cam_buf_mgr.err_stage = CBM_PROBE_ERR_DMA_MASK;
+		g_cam_buf_mgr.err_ret = ret;
 		goto cbt_exit;
 	}
 
 	ret = cbm_iommu_init();
-	if (ret)
+	if (ret) {
+		XRISP_DEV_ERROR(dev, "cbm_iommu_init fail ret = %d", ret);
+		g_cam_buf_mgr.err_stage = CBM_PROBE_ERR_IOMMU;
+		g_cam_buf_mgr.err_ret = ret;
 		goto cbt_exit;
+	}
 
 	ret = cbm_iova_region_init();
-	if (ret)
+	if (ret) {
+		XRISP_DEV_ERROR(dev, "cbm_iova_region_init fail ret = %d", ret);
+		g_cam_buf_mgr.err_stage = CBM_PROBE_ERR_IOVA;
+		g_cam_buf_mgr.err_ret = ret;
 		goto iommu_exit;
+	}
 
 	ret = cbm_debugfs_init();
 	if (ret)
-		goto iova_region_exit;
+		XRISP_DEV_ERROR(dev, "cbm_debugfs_init fail ret = %d", ret);
 
 	g_cam_buf_mgr.avalid = true;
 
@@ -107,8 +152,6 @@ static int xrisp_cbm_probe(struct platform_device *pdev)
 
 	return 0;
 
-iova_region_exit:
-	cbm_iova_region_exit();
 iommu_exit:
 	cbm_iommu_exit();
 cbt_exit:

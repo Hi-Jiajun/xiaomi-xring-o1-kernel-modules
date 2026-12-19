@@ -141,9 +141,10 @@ void fk_audio_tool_smem_free(struct acore_stream *ac_strm,
 int fk_audio_tool_dump_read(char __user *buf, size_t len)
 {
 	struct dump_data_list_node *data_node = NULL;
-	struct packetheader *packetheader_t;
+	struct packetheader hdr;
 	struct audio_tool_pdata *pdata = fk_audio_tool_pdata_get();
-	int size, ret = 0;
+	size_t size;
+	int ret = 0;
 
 #ifdef ATRACE_MACRO
 	AUD_TRACE("enter.");
@@ -168,6 +169,14 @@ int fk_audio_tool_dump_read(char __user *buf, size_t len)
 			data_node->p_buf.size);
 
 		size = data_node->p_buf.size;
+		if (!data_node->p_buf.vir_addr || size < sizeof(struct packetheader) || size > INT_MAX) {
+			AUD_LOG_ERR(AUD_COMM, "Invalid dump block size:%zu.", size);
+			list_del(&data_node->data_list);
+			vfree(data_node->p_buf.vir_addr);
+			kfree(data_node);
+			mutex_unlock(&pdata->dump_list_lock);
+			return -EFAULT;
+		}
 		/* Dump data is read in blocks, and the size read by the user must be larger than the block.*/
 		if (len < size) {
 			AUD_LOG_ERR(AUD_COMM, "Invalid user buf.");
@@ -175,10 +184,10 @@ int fk_audio_tool_dump_read(char __user *buf, size_t len)
 			return -EFAULT;
 		}
 
-		packetheader_t = (struct packetheader *)data_node->p_buf.vir_addr;
+		memcpy(&hdr, data_node->p_buf.vir_addr, sizeof(hdr));
 		AUD_LOG_DBG(AUD_COMM, "flag:%d,packet_type:%d,packet_len:%d,packet_wr_num:%d,packet_send_num:%d.",
-			packetheader_t->flag, packetheader_t->packet_type, packetheader_t->packet_len,
-			packetheader_t->packet_wr_num, packetheader_t->packet_send_num);
+			hdr.flag, hdr.packet_type, hdr.packet_len,
+			hdr.packet_wr_num, hdr.packet_send_num);
 
 		ret = copy_to_user(buf, data_node->p_buf.vir_addr, data_node->p_buf.size);
 		if (ret) {
@@ -200,7 +209,7 @@ int fk_audio_tool_dump_read(char __user *buf, size_t len)
 		AUD_TRACE("exit.");
 #endif
 
-		return size;
+		return (int)size;
 	}
 	mutex_unlock(&pdata->dump_list_lock);
 	return -1;
@@ -228,6 +237,7 @@ void fk_audio_tool_dump_copy_put(struct dump_blk p_buf)
 	data_node = kzalloc(sizeof(struct dump_data_list_node), GFP_KERNEL);
 	if (!data_node) {
 		AUD_LOG_ERR(AUD_COMM, "alloc dump data node failure.");
+		vfree(p_buf.vir_addr);
 		return;
 	}
 
@@ -1063,7 +1073,8 @@ static void fk_audio_tool_dsp_log_dump(struct xring_aud_msg *tool_msg)
 	struct dump_info *log_info;
 	struct dump_blk dump_info = {0};
 	int cnt = 0;
-	struct packetheader *packetheader_t;
+	struct packetheader hdr;
+	size_t dump_sz;
 	struct audio_tool_pdata *pdata;
 
 #ifdef ATRACE_MACRO
@@ -1074,28 +1085,39 @@ static void fk_audio_tool_dsp_log_dump(struct xring_aud_msg *tool_msg)
 	log_info = (struct dump_info *)&tool_msg->data[0];
 
 #ifndef AUDIO_TOOL_DEBUG
-	cnt = pdata->log_blk_info.count;
-
-	dump_info.size = log_info->len;
-	dump_info.vir_addr = vmalloc(dump_info.size);
+	dump_sz = log_info->len;
+	if (dump_sz < sizeof(hdr) || dump_sz > DSP_LOG_DUMP_BLK_SIZE) {
+		AUD_LOG_ERR(AUD_COMM, "invalid log dump size:%zu.", dump_sz);
+		return;
+	}
+	dump_info.size = (uint32_t)dump_sz;
+	dump_info.vir_addr = vmalloc(dump_sz);
 	if (!dump_info.vir_addr) {
 		AUD_LOG_ERR(AUD_COMM, "alloc vir addr failure.");
 		return;
 	}
 
 	mutex_lock(&pdata->mem_lock);
-	memcpy(dump_info.vir_addr, pdata->log_blk_info.vir_addr + cnt * DSP_LOG_DUMP_BLK_SIZE,
-		dump_info.size);
+	if (!pdata->log_blk_info.vir_addr) {
+		mutex_unlock(&pdata->mem_lock);
+		vfree(dump_info.vir_addr);
+		return;
+	}
+	cnt = pdata->log_blk_info.count;
+	if (cnt < 0 || cnt >= DSP_LOG_DUMP_BLK_NUM)
+		cnt = 0;
+	memcpy(dump_info.vir_addr,
+		(const uint8_t *)pdata->log_blk_info.vir_addr + (size_t)cnt * DSP_LOG_DUMP_BLK_SIZE,
+		dump_sz);
+	memcpy(&hdr,
+		(const uint8_t *)pdata->log_blk_info.vir_addr + (size_t)cnt * DSP_LOG_DUMP_BLK_SIZE,
+		sizeof(hdr));
+	pdata->log_blk_info.count = (cnt + 1 >= DSP_LOG_DUMP_BLK_NUM) ? 0 : (uint8_t)(cnt + 1);
 	mutex_unlock(&pdata->mem_lock);
 
-	packetheader_t = (struct packetheader *)dump_info.vir_addr;
 	AUD_LOG_DBG(AUD_COMM, "packet_send_num:%d,addr:0x%x,packetlen:%d,blk count:%d,infolen:%d.",
-		packetheader_t->packet_send_num, log_info->phy_addr,
-		packetheader_t->packet_len, pdata->log_blk_info.count, dump_info.size);
-
-	pdata->log_blk_info.count++;
-	if (pdata->log_blk_info.count >= DSP_LOG_DUMP_BLK_NUM)
-		pdata->log_blk_info.count = 0;
+		hdr.packet_send_num, log_info->phy_addr,
+		hdr.packet_len, cnt, dump_info.size);
 
 	fk_audio_tool_dump_copy_put(dump_info);
 #ifdef ATRACE_MACRO
@@ -1222,7 +1244,8 @@ static void fk_audio_tool_dsp_pcm_dump(struct xring_aud_msg *tool_msg)
 	struct dump_info *pcm_info;
 	struct dump_blk dump_info = {0};
 	int cnt = 0;
-	struct packetheader *packetheader_t;
+	struct packetheader hdr;
+	size_t dump_sz;
 	struct audio_tool_pdata *pdata;
 
 #ifdef ATRACE_MACRO
@@ -1231,11 +1254,15 @@ static void fk_audio_tool_dsp_pcm_dump(struct xring_aud_msg *tool_msg)
 
 	pdata = fk_audio_tool_pdata_get();
 	pcm_info = (struct dump_info *)&tool_msg->data[0];
-	cnt = pdata->pcm_blk_info.count;
 
 #ifndef AUDIO_TOOL_DEBUG
-	dump_info.size = pcm_info->len;
-	dump_info.vir_addr = vmalloc(dump_info.size);
+	dump_sz = pcm_info->len;
+	if (dump_sz < sizeof(hdr) || dump_sz > DSP_PCM_DUMP_BLK_SIZE) {
+		AUD_LOG_ERR(AUD_COMM, "invalid pcm dump size:%zu.", dump_sz);
+		return;
+	}
+	dump_info.size = (uint32_t)dump_sz;
+	dump_info.vir_addr = vmalloc(dump_sz);
 	if (!dump_info.vir_addr) {
 		AUD_LOG_ERR(AUD_COMM, "alloc vir addr failure.");
 		return;
@@ -1244,19 +1271,24 @@ static void fk_audio_tool_dsp_pcm_dump(struct xring_aud_msg *tool_msg)
 	mutex_lock(&pdata->mem_lock);
 	if (!pdata->pcm_blk_info.vir_addr) {
 		mutex_unlock(&pdata->mem_lock);
+		vfree(dump_info.vir_addr);
 		return;
 	}
-	memcpy(dump_info.vir_addr, pdata->pcm_blk_info.vir_addr + cnt * DSP_PCM_DUMP_BLK_SIZE,
-		dump_info.size);
+	cnt = pdata->pcm_blk_info.count;
+	if (cnt < 0 || cnt >= DSP_PCM_DUMP_BLK_NUM)
+		cnt = 0;
+	memcpy(dump_info.vir_addr,
+		(const uint8_t *)pdata->pcm_blk_info.vir_addr + (size_t)cnt * DSP_PCM_DUMP_BLK_SIZE,
+		dump_sz);
+	memcpy(&hdr,
+		(const uint8_t *)pdata->pcm_blk_info.vir_addr + (size_t)cnt * DSP_PCM_DUMP_BLK_SIZE,
+		sizeof(hdr));
+	pdata->pcm_blk_info.count = (cnt + 1 >= DSP_PCM_DUMP_BLK_NUM) ? 0 : (uint8_t)(cnt + 1);
 	mutex_unlock(&pdata->mem_lock);
 
-	packetheader_t = (struct packetheader *)dump_info.vir_addr;
 	AUD_LOG_DBG(AUD_COMM, "packet_send_num:%d,addr:0x%x,packetlen:%d,blk count:%d,infolen:%d.",
-		packetheader_t->packet_send_num, pcm_info->phy_addr,
-		packetheader_t->packet_len, pdata->pcm_blk_info.count, dump_info.size);
-	pdata->pcm_blk_info.count++;
-	if (pdata->pcm_blk_info.count >= DSP_PCM_DUMP_BLK_NUM)
-		pdata->pcm_blk_info.count = 0;
+		hdr.packet_send_num, pcm_info->phy_addr,
+		hdr.packet_len, cnt, dump_info.size);
 
 	fk_audio_tool_dump_copy_put(dump_info);
 #ifdef ATRACE_MACRO
@@ -1420,22 +1452,40 @@ static void fk_audio_tool_dsp_reg_dump(struct xring_aud_msg *tool_msg)
 {
 	struct dump_blk dump_info = {0};
 	struct dump_info *reg_info;
+	size_t dump_sz;
 	struct audio_tool_pdata *pdata = fk_audio_tool_pdata_get();
 
 	reg_info = (struct dump_info *)&tool_msg->data[0];
+	dump_sz = reg_info->len;
+	if (dump_sz < sizeof(struct packetheader)) {
+		AUD_LOG_ERR(AUD_COMM, "invalid reg dump size:%zu.", dump_sz);
+		return;
+	}
 
-	dump_info.size = reg_info->len;
-	dump_info.vir_addr = vmalloc(dump_info.size);
+	mutex_lock(&pdata->mem_lock);
+	if (!pdata->reg_blk_info.vir_addr || dump_sz > pdata->reg_blk_info.size) {
+		AUD_LOG_ERR(AUD_COMM, "invalid reg dump buf or size:%zu (max:%u).",
+			dump_sz, pdata->reg_blk_info.size);
+		mutex_unlock(&pdata->mem_lock);
+		return;
+	}
+	mutex_unlock(&pdata->mem_lock);
+
+	dump_info.size = (uint32_t)dump_sz;
+	dump_info.vir_addr = vmalloc(dump_sz);
 	if (!dump_info.vir_addr) {
 		AUD_LOG_ERR(AUD_COMM, "alloc vir addr failure.");
 		return;
 	}
 	AUD_LOG_DBG(AUD_COMM, "vir_addr:0x%llx, size:%u", (uint64_t)dump_info.vir_addr, dump_info.size);
-	if (!pdata->reg_blk_info.vir_addr)
-		return;
 
 	mutex_lock(&pdata->mem_lock);
-	memcpy(dump_info.vir_addr, pdata->reg_blk_info.vir_addr, reg_info->len);
+	if (!pdata->reg_blk_info.vir_addr || dump_sz > pdata->reg_blk_info.size) {
+		mutex_unlock(&pdata->mem_lock);
+		vfree(dump_info.vir_addr);
+		return;
+	}
+	memcpy(dump_info.vir_addr, pdata->reg_blk_info.vir_addr, dump_sz);
 	mutex_unlock(&pdata->mem_lock);
 
 	fk_audio_tool_dump_copy_put(dump_info);

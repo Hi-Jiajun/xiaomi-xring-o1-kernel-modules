@@ -46,7 +46,7 @@ enum {
 #define SH_DFX_MSG_HEAD_KERNEL_ALL  "SH_K:ALL"
 
 #define SH_DFX_NODE_DEV_NAME        "shub_log"
-#define SH_DFX_MAP_MAX_SIZE         (0x480000)
+#define SH_DFX_MAP_MAX_SIZE         (0x478000)
 
 #define SH_RECOVERY_MESSAGE_PART_SHIFT    (24)
 #define SH_BOOT_MESSAGE_PART_MASK         (0xFFFF)

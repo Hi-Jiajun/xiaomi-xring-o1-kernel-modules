@@ -177,19 +177,18 @@ static void dp_hpd_hardware_prepare(struct dp_hpd *hpd)
 	}
 #endif
 
-	ret = hw_ctrl->ops->reset_module(&hw_ctrl->hw, &hw_sctrl->hw,
-			DPTX_MODULE_PHY | DPTX_MODULE_AUX | DPTX_MODULE_CONTROLLER);
-	if (ret) {
-		DP_ERROR("failed to reset dptx modules\n");
-		return;
-	}
+	dp_hw_ctrl_reset_last_link_rate();
 
-	(void)hw_sctrl->ops->pll_request(&hw_sctrl->hw, DP_MAXPCLKREQ_PLL_ON_REF_CLK_ON);
+	ret = hw_ctrl->ops->reset_module(&hw_ctrl->hw, &hw_sctrl->hw,
+			DPTX_MODULE_CONTROLLER);
+	if (ret)
+		DP_WARN("soft reset failed, ret %d\n", ret);
+
+	ret = hw_sctrl->ops->pll_request(&hw_sctrl->hw, DP_MAXPCLKREQ_PLL_ON_REF_CLK_ON);
+	if (ret)
+		DP_WARN("pll request on failed, ret %d\n", ret);
 
 	hw_sctrl->ops->aux_enable(&hw_sctrl->hw, true);
-
-	hw_ctrl->ops->set_per_lane_power_mode(&hw_ctrl->hw, &hw_sctrl->hw,
-		PHY_POWERDOWN_STATE_POWER_ON);
 
 	hw_sctrl->ops->hpd_trigger(&hw_sctrl->hw, 1);
 	hw_ctrl->ops->default_config(&hw_ctrl->hw);
@@ -209,9 +208,21 @@ static void dp_hpd_hardware_release(struct dp_hpd *hpd)
 
 	dp_display_irq_enable(display, false);
 
-	hw_sctrl->ops->hpd_trigger(&hw_sctrl->hw, 0);
+	if (!display->power->is_lpm_enable && display->ctrl &&
+			display->ctrl->link && display->hw_modules.hw_msgbus) {
+		enum dp_lane_count lane_count =
+				display->ctrl->link->phy_status.lane_count;
+
+		if (!lane_count)
+			lane_count = DP_LANE_COUNT_1;
+		(void)hw_ctrl->ops->set_lane_count_link_rate(&hw_ctrl->hw,
+				&hw_sctrl->hw, &display->hw_modules.hw_msgbus->hw,
+				lane_count, DP_LINK_RATE_RBR);
+	}
+
 	hw_ctrl->ops->set_per_lane_power_mode(&hw_ctrl->hw, &hw_sctrl->hw,
 			PHY_POWERDOWN_STATE_POWER_DOWN);
+	hw_sctrl->ops->hpd_trigger(&hw_sctrl->hw, 0);
 
 	hw_sctrl->ops->aux_enable(&hw_sctrl->hw, false);
 
@@ -222,15 +233,41 @@ static void dp_hpd_hardware_release(struct dp_hpd *hpd)
 #endif
 }
 
-static int dp_hpd_link_on(struct dp_hpd *hpd)
+static void dp_hpd_reset_monitor(struct dp_display *display)
+{
+	struct drm_dp_aux *aux = &display->panel->aux->base;
+	ssize_t ret;
+	int i;
+
+	ret = drm_dp_dpcd_writeb(aux, DP_SET_POWER, DP_SET_POWER_D3);
+	if (ret < 1) {
+		DP_WARN("failed to set sink power D3, ret %zd\n", ret);
+		return;
+	}
+
+	DPU_MDELAY(10);
+	for (i = 0; i < 3; i++) {
+		ret = drm_dp_dpcd_writeb(aux, DP_SET_POWER, DP_SET_POWER_D0);
+		if (ret == 1)
+			return;
+		DPU_MDELAY(10);
+	}
+
+	DP_WARN("failed to wake sink to D0 after 3 retries, ret %zd\n", ret);
+}
+
+static int dp_hpd_link_on(struct dp_hpd *hpd, u8 *feature_enum_out)
 {
 	struct dp_display *display = hpd->display;
 	struct dp_panel *panel = display->panel;
 	struct dp_ctrl *ctrl = display->ctrl;
+	int lttpr_cnt;
 	int ret;
 
-	/* read sink capabilites and start link training */
-	ret = panel->funcs->get_caps(panel, display->connector);
+	dp_hpd_reset_monitor(display);
+
+	/* read sink dpcd capabilities before link training (EDID read after training) */
+	ret = dp_panel_get_dpcd_caps(panel, feature_enum_out);
 	if (ret) {
 		DP_ERROR("failed to get dpcd caps, ret %d\n", ret);
 		return ret;
@@ -241,7 +278,8 @@ static int dp_hpd_link_on(struct dp_hpd *hpd)
 	 * Although DP 1.4spec suggests lttprs to set transparent mode by default,
 	 * some devices may behave wrong mode if the mode isn`t set explicitly by TX.
 	 */
-	if (drm_dp_lttpr_count(panel->lttpr_common_dpcd)) {
+	lttpr_cnt = drm_dp_lttpr_count(panel->lttpr_common_dpcd);
+	if (lttpr_cnt > 0) {
 		if (drm_dp_dpcd_writeb(&panel->aux->base, DP_PHY_REPEATER_MODE,
 				DP_PHY_REPEATER_MODE_TRANSPARENT) < 1)
 			DP_WARN("failed to set phy repeater mode to transparent mode\n");
@@ -255,18 +293,28 @@ static int dp_hpd_link_on(struct dp_hpd *hpd)
 static void dp_hpd_handle_plug_in(struct dp_hpd *hpd)
 {
 	struct dp_display *display = hpd->display;
+	bool already_plugged = (display->status.hpd == DP_HPD_EVENT_PLUG_IN);
+	u8 feature_enum_dpcd = 0;
+	int edid_ret;
 	int ret;
 
-	if (display->status.hpd == DP_HPD_EVENT_PLUG_IN) {
+	if (already_plugged && display->status.is_training_done) {
 		DP_INFO("DP is already plugged in\n");
 		return;
 	}
-	display->status.hpd = DP_HPD_EVENT_PLUG_IN;
-	DP_INFO("DisplayPort is plugged in\n");
+	if (already_plugged) {
+		DP_INFO("DP plugged in without trained link, retrying link training\n");
+		dp_hpd_hardware_release(hpd);
+	} else {
+		display->status.hpd = DP_HPD_EVENT_PLUG_IN;
+		DP_INFO("DisplayPort is plugged in (combo=%d orient=%d power=%d)\n",
+				display->status.combo_mode, display->status.orientation,
+				display->power->state);
 
-	/* dpu operation */
-	dpu_idle_enable_ctrl(false);
-	sys_state_doz2nor_vote(VOTER_DOZAP_DP);
+		/* dpu operation */
+		dpu_idle_enable_ctrl(false);
+		sys_state_doz2nor_vote(VOTER_DOZAP_DP);
+	}
 
 	/* source hardware prepare */
 	dp_hpd_hardware_prepare(hpd);
@@ -277,11 +325,17 @@ static void dp_hpd_handle_plug_in(struct dp_hpd *hpd)
 	hpd->last_off = false;
 
 	/* setup link connection */
-	ret = dp_hpd_link_on(hpd);
+	ret = dp_hpd_link_on(hpd, &feature_enum_dpcd);
 	if (ret == 0) {
+		DPU_MDELAY(10);
+		edid_ret = dp_panel_refresh_edid(display->panel,
+				display->connector, feature_enum_dpcd);
+		if (edid_ret)
+			DP_WARN("failed to refresh edid after link training, ret %d; using fallback mode\n",
+					edid_ret);
+		dp_display_update_maxpclk(display);
 		display->status.is_training_done = true;
 		dpu_obuf_scene_trigger_dp_plug(DPU_OBUF_SCENE_DP_PLUG_IN);
-		dp_display_update_maxpclk(display);
 
 		/* send event to userspace */
 		hpd->delayed_work.display = display;
@@ -290,6 +344,9 @@ static void dp_hpd_handle_plug_in(struct dp_hpd *hpd)
 				msecs_to_jiffies(DP_UEVENT_REPORT_DELAY_MS));
 	} else {
 		display->status.is_training_done = false;
+		DP_ERROR("dp_hpd_link_on failed, ret %d (combo=%d orient=%d power=%d)\n",
+				ret, display->status.combo_mode,
+				display->status.orientation, display->power->state);
 	}
 }
 
@@ -415,6 +472,11 @@ static void dp_hpd_handle_irq(struct dp_hpd *hpd)
 
 	if (display->status.hpd == DP_HPD_EVENT_PLUG_OUT) {
 		DP_INFO("DisplayPort is not connected, irq is invalid\n");
+		return;
+	}
+	if (!display->status.is_training_done) {
+		DP_INFO("DisplayPort hpd irq before trained link, retrying plug-in\n");
+		dp_hpd_handle_plug_in(hpd);
 		return;
 	}
 	DP_INFO("DisplayPort hpd irq is triggered\n");

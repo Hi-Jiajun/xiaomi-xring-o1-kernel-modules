@@ -13,6 +13,7 @@
 #include <linux/kdev_t.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/limits.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
@@ -151,6 +152,7 @@ _err_input:
 static void sh_dfx_drv_msg_recv(struct sk_buff *skb)
 {
 	struct nlmsghdr *nlh;
+	unsigned int headlen;
 	char *msg_ptr;
 
 	pr_info("msg_recv\n");
@@ -160,9 +162,20 @@ static void sh_dfx_drv_msg_recv(struct sk_buff *skb)
 	}
 	pr_info("msg_recv len=%u, data_len=%u, size=%u\n", skb->len, skb->data_len, skb->truesize);
 
+	if (skb->data_len > skb->len || skb->len < (unsigned int)NLMSG_HDRLEN) {
+		pr_err("msg_recv short skb len=%u data_len=%u\n", skb->len, skb->data_len);
+		return;
+	}
+
+	headlen = skb_headlen(skb);
+	if (headlen < (unsigned int)NLMSG_HDRLEN || headlen > (unsigned int)INT_MAX) {
+		pr_err("msg_recv short headlen=%u\n", headlen);
+		return;
+	}
+
 	nlh = nlmsg_hdr(skb);
-	if (!nlh) {
-		pr_err("msg_recv nlmsg_hdr err\n");
+	if (!nlh || !nlmsg_ok(nlh, (int)headlen) || nlh->nlmsg_len < (u32)NLMSG_HDRLEN) {
+		pr_err("msg_recv invalid nlmsg headlen=%u\n", headlen);
 		return;
 	}
 
@@ -174,8 +187,14 @@ static void sh_dfx_drv_msg_recv(struct sk_buff *skb)
 	pr_info("msg_recv new_pid=%u\n", g_sh_recv_nl_pid);
 
 	msg_ptr = NLMSG_DATA(nlh);
-	if (msg_ptr != NULL)
-		pr_info("msg_recv msg:%s\n", msg_ptr);
+	if (msg_ptr != NULL) {
+		size_t max_payload = (size_t)headlen - (size_t)NLMSG_HDRLEN;
+		size_t payload_len = min_t(size_t, (size_t)nlmsg_len(nlh), max_payload);
+
+		payload_len = min_t(size_t, SH_DFX_MSG_MAX_LEN, payload_len);
+		if (payload_len > 0)
+			pr_info("msg_recv msg:%.*s\n", (int)payload_len, msg_ptr);
+	}
 }
 
 static const struct file_operations sh_dfx_ddr_op = {

@@ -6,17 +6,44 @@
 #include "inc/shub_adt.h"
 #include "inc/shub_protocol.h"
 #include <linux/align.h>
+#include <linux/build_bug.h>
+#include <linux/completion.h>
 #include <linux/errno.h>
 #include <linux/kthread.h>
+#include <linux/limits.h>
 #include <linux/printk.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/delay.h>
 
-#define MAGIC 0xA
+#define MAGIC 0x5
 #define LPIS_ALIGN 4
 #define ADT_SEND_RETRY_COUNT 5
+#define ADT_DRAIN_COMPLETION_MAX 1024U
+
+static_assert(sizeof(struct adt_packet) == 4,
+	      "struct adt_packet must be 4 bytes");
+static_assert(sizeof(struct msg_meta) == 24,
+	      "struct msg_meta must be 24 bytes");
+static_assert(offsetof(struct msg_meta, msg) == 0x00,
+	      "msg_meta.msg offset must be 0x00");
+static_assert(offsetof(struct msg_meta, msg_len) == 0x08,
+	      "msg_meta.msg_len offset must be 0x08");
+static_assert(offsetof(struct msg_meta, need_rsp) == 0x0a,
+	      "msg_meta.need_rsp offset must be 0x0a");
+static_assert(offsetof(struct msg_meta, is_response) == 0x0b,
+	      "msg_meta.is_response offset must be 0x0b");
+static_assert(offsetof(struct msg_meta, max_latency) == 0x0c,
+	      "msg_meta.max_latency offset must be 0x0c");
+static_assert(offsetof(struct msg_meta, bit_flag) == 0x10,
+	      "msg_meta.bit_flag offset must be 0x10");
+static_assert(offsetof(struct msg_meta, disconnect) == 0x11,
+	      "msg_meta.disconnect offset must be 0x11");
+static_assert(offsetof(struct msg_meta, rsvd_attr0) == 0x12,
+	      "msg_meta.rsvd_attr0 offset must be 0x12");
+static_assert(offsetof(struct msg_meta, rsvd_attr1) == 0x13,
+	      "msg_meta.rsvd_attr1 offset must be 0x13");
 
 struct msg_warpper {
 	void *msg;
@@ -43,11 +70,9 @@ int adt_write_block(struct buffer_state const *const state,
 		       state->first_len, state->second_len, msg_len);
 		return 0;
 	}
-	if (state->first_len) {
-		struct adt_packet *packet =
-			(struct adt_packet *)state->first_clip;
-		packet->type = DISCARD_PACKET;
-	}
+	if (state->first_len)
+		state->first_clip[0] = (uint8_t)((state->first_clip[0] & ~0x0fU) |
+						 DISCARD_PACKET);
 	memcpy(state->second_clip, msg, msg_len);
 	return state->first_len + msg_len;
 }
@@ -69,45 +94,66 @@ static int recv_data(void *msg, uint16_t msg_len, void *arg)
 {
 	struct adt_instance *this = (struct adt_instance *)arg;
 	struct msg_warpper warpper = { .msg = msg, .msg_len = 0 };
-	struct adt_packet *packet;
-	void *r_current = msg;
-	int left = buffer_left(this->rx);
-	int payload_len = 0;
-	int i;
-	int tmp;
+	uint8_t *r_current = (uint8_t *)msg;
+	uint32_t left;
+	uint32_t payload_len = 0;
+	uint32_t i;
+	uint32_t tmp;
+
+	if (!msg || !this || !this->rx || msg_len < sizeof(struct adt_packet))
+		return true;
+	left = buffer_left(this->rx);
 
 	for (i = 0; i < msg_len;) {
-		packet = (struct adt_packet *)r_current;
-		if (packet->magic != MAGIC)
+		struct adt_packet hdr;
+
+		if (msg_len - i < sizeof(struct adt_packet))
 			break;
-		tmp = sizeof(struct adt_packet) + packet->data_len;
-		if (i + tmp > msg_len)
+		memcpy(&hdr, r_current, sizeof(hdr));
+		if (hdr.magic != MAGIC)
+			break;
+		tmp = sizeof(struct adt_packet) + hdr.data_len;
+		if (tmp > msg_len - i)
 			break;
 		i += tmp;
 		r_current += tmp;
 		payload_len += tmp;
 	}
-	warpper.msg_len = payload_len;
+	if (!payload_len)
+		return true;
+	warpper.msg_len = (uint16_t)payload_len;
 	if (left < payload_len) {
-		this->data_missed_num++;
-		if (!data_droped) {
-			need_print = true;
-			data_droped = true;
+		WRITE_ONCE(this->data_missed_num,
+			   READ_ONCE(this->data_missed_num) + 1);
+		if (!READ_ONCE(data_droped)) {
+			WRITE_ONCE(need_print, true);
+			WRITE_ONCE(data_droped, true);
 		}
 		return true;
 	}
-	data_droped = false;
-	buffer_write_with_lock(this->rx, write_rx, (void *)&warpper);
-	complete(&this->rx->ready);
+	WRITE_ONCE(data_droped, false);
+	if (buffer_write_with_lock(this->rx, write_rx, (void *)&warpper) > 0) {
+		/*
+		 * Order ring-buffer end update before checking completion_done();
+		 * handle_rx_data() drains surplus tokens, issues smp_mb(), and
+		 * re-reads the ring buffer so no wakeup can be lost.
+		 */
+		smp_mb();
+		if (!completion_done(&this->rx->ready))
+			complete(&this->rx->ready);
+	}
 	return true;
 }
 
 static void handle_event(struct adt_instance *this, struct adt_packet *packet,
 			 uint16_t packet_size)
 {
-	if (!packet_size)
+	struct adt_packet hdr;
+
+	if (packet_size < sizeof(hdr))
 		return;
-	switch (packet->type) {
+	memcpy(&hdr, packet, sizeof(hdr));
+	switch (hdr.type) {
 	case DISCONNECT_PACKET:
 	case NORMAL_PACKET:
 	case REQUEST_PACKET:
@@ -129,25 +175,29 @@ static uint32_t read_rx(uint8_t *first_clip, uint32_t first_len,
 {
 	struct adt_instance *this = (struct adt_instance *)arg;
 	uint8_t *r_current = first_clip;
-	uint16_t packet_size;
-	int len = first_len;
+	uint32_t packet_size;
+	uint32_t len = first_len;
 	int clip;
-	int i;
+	uint32_t i;
 
 	for (clip = 0; clip < 2; clip++) {
 		for (i = 0; i < len;) {
-			struct adt_packet *packet =
-				(struct adt_packet *)r_current;
-			if (packet->magic != MAGIC)
+			struct adt_packet hdr;
+
+			if (len - i < sizeof(struct adt_packet))
 				break;
-			if (packet->type == DISCARD_PACKET)
+			memcpy(&hdr, r_current, sizeof(hdr));
+			if (hdr.magic != MAGIC)
+				break;
+			if (hdr.type == DISCARD_PACKET)
 				break;
 			packet_size =
-				sizeof(struct adt_packet) + packet->data_len;
+				sizeof(struct adt_packet) + hdr.data_len;
 
-			if (i + packet_size > len)
+			if (packet_size > len - i || packet_size > U16_MAX)
 				break;
-			handle_event(this, packet, packet_size);
+			handle_event(this, (struct adt_packet *)r_current,
+				     (uint16_t)packet_size);
 			i += packet_size;
 			r_current += packet_size;
 		}
@@ -155,6 +205,23 @@ static uint32_t read_rx(uint8_t *first_clip, uint32_t first_len,
 		len = second_len;
 	}
 	return first_len + second_len;
+}
+
+static void adt_drain_completion(struct adt_instance *this,
+				 struct completion *ready)
+{
+	unsigned int drained = 0;
+
+	/*
+	 * Coalesce surplus counting-completion tokens accumulated while the
+	 * worker thread was busy or asleep. Guard against stopping because
+	 * complete_all() sets done = UINT_MAX.
+	 */
+	while (drained < ADT_DRAIN_COMPLETION_MAX &&
+	       !kthread_should_stop() &&
+	       !atomic_read(&this->stopping) &&
+	       try_wait_for_completion(ready))
+		drained++;
 }
 
 static int handle_rx_data(void *arg)
@@ -171,12 +238,20 @@ static int handle_rx_data(void *arg)
 			pr_info("rx sema %d", res);
 			break;
 		}
-		if (need_print) {
-			pr_err_ratelimited("rx overflow missed num:%d\n",
-					   this->data_missed_num);
-			need_print = false;
+		for (;;) {
+			adt_drain_completion(this, &this->rx->ready);
+			if (kthread_should_stop() ||
+			    atomic_read(&this->stopping))
+				break;
+			smp_mb();
+			if (READ_ONCE(need_print)) {
+				pr_err_ratelimited("rx overflow missed num:%d\n",
+						   READ_ONCE(this->data_missed_num));
+				WRITE_ONCE(need_print, false);
+			}
+			if (buffer_read(this->rx, read_rx, arg) <= 0)
+				break;
 		}
-		buffer_read(this->rx, read_rx, arg);
 	}
 	pr_info("rx thread exit\n");
 	return 0;
@@ -186,21 +261,32 @@ static uint32_t read_tx(uint8_t *first_clip, uint32_t first_len,
 			uint8_t *second_clip, uint32_t second_len, void *arg)
 {
 	struct adt_instance *this = (struct adt_instance *)arg;
-	int all_data = 0;
-	int tmp;
+	uint32_t all_data = 0;
+	uint32_t tmp;
 	int clip;
-	int i;
+	uint32_t i;
 	int res;
 	uint8_t *r_current = first_clip;
-	int len = first_len;
+	uint32_t len = first_len;
 
 	for (clip = 0; clip < 2; clip++) {
+		bool truncated = false;
+
 		for (i = 0; i < len;) {
-			struct adt_packet *packet =
-				(struct adt_packet *)r_current;
-			if (packet->type == DISCARD_PACKET)
+			struct adt_packet hdr;
+
+			if (len - i < sizeof(struct adt_packet))
 				break;
-			tmp = sizeof(struct adt_packet) + packet->data_len;
+			memcpy(&hdr, r_current, sizeof(hdr));
+			if (hdr.type == DISCARD_PACKET)
+				break;
+			tmp = sizeof(struct adt_packet) + hdr.data_len;
+			if (tmp > len - i)
+				break;
+			if (tmp > U16_MAX - all_data) {
+				truncated = true;
+				break;
+			}
 			r_current += tmp;
 			all_data += tmp;
 			i += tmp;
@@ -209,17 +295,23 @@ static uint32_t read_tx(uint8_t *first_clip, uint32_t first_len,
 		int retry_cnt = ADT_SEND_RETRY_COUNT;
 
 		while (retry_cnt) {
-			if (all_data)
+			if (all_data && this->port && this->port->send)
 				res = this->port->send(this->service_id,
-							r_current - all_data, all_data);
+						       r_current - all_data,
+						       (uint16_t)all_data);
 
-			if (res < 0) {
+			if (res == -EAGAIN || res == -EBUSY) {
 				msleep(1);
 				retry_cnt--;
 				pr_err("send fail %d, retry:%d times left\n", res, retry_cnt);
-			} else
+			} else {
+				if (res < 0)
+					pr_err("send fail %d, no retry\n", res);
 				break;
+			}
 		}
+		if (truncated)
+			return clip ? (first_len + i) : i;
 		all_data = 0;
 		len = second_len;
 		r_current = second_clip;
@@ -241,7 +333,15 @@ static int handle_tx_data(void *arg)
 			pr_info("tx sema %d", res);
 			break;
 		}
-		buffer_read(this->tx, read_tx, arg);
+		for (;;) {
+			adt_drain_completion(this, &this->tx->ready);
+			if (kthread_should_stop() ||
+			    atomic_read(&this->stopping))
+				break;
+			smp_mb();
+			if (buffer_read(this->tx, read_tx, arg) <= 0)
+				break;
+		}
 	}
 	pr_info("tx thread exit\n");
 	return 0;
@@ -286,19 +386,22 @@ static int close(struct adt_instance *this, const int channel_id, void **arg)
 
 static int adt_create_head(struct msg_meta const *const meta, void *begin)
 {
-	struct adt_packet *packet = (struct adt_packet *)begin;
+	struct adt_packet packet;
 
-	packet->magic = MAGIC;
-	packet->data_len = meta->msg_len;
+	memset(&packet, 0, sizeof(packet));
+	packet.magic = MAGIC;
+	packet.is_wakeup = 0;
+	packet.data_len = meta->msg_len;
 	if (meta->need_rsp)
-		packet->type = REQUEST_PACKET;
+		packet.type = REQUEST_PACKET;
 	else if (meta->is_response)
-		packet->type = RSP_PACKET;
+		packet.type = RSP_PACKET;
 	else if (meta->disconnect)
-		packet->type = DISCONNECT_PACKET;
+		packet.type = DISCONNECT_PACKET;
 	else
-		packet->type = NORMAL_PACKET;
-	packet->bit_flag = meta->bit_flag;
+		packet.type = NORMAL_PACKET;
+	packet.bit_flag = meta->bit_flag;
+	memcpy(begin, &packet, sizeof(packet));
 
 	return 0;
 }
@@ -308,23 +411,26 @@ static uint32_t write_tx(uint8_t *first_clip, uint32_t first_len,
 {
 	struct msg_meta *meta = (struct msg_meta *)arg;
 	int all_len = sizeof(struct adt_packet) + meta->msg_len;
-	struct adt_packet *head;
+
+	if (meta->disconnect)
+		pr_info("ap2sh disconnect. bit_flag:%d\n", meta->bit_flag);
 
 	if (first_len >= all_len) {
 		adt_create_head(meta, first_clip);
-		memcpy(first_clip + sizeof(struct adt_packet), meta->msg,
-		       meta->msg_len);
+		if (meta->msg_len && meta->msg)
+			memcpy(first_clip + sizeof(struct adt_packet),
+			       meta->msg, meta->msg_len);
 		return all_len;
 	}
 	if (second_len < all_len)
 		return 0;
-	if (first_len) {
-		head = (struct adt_packet *)first_clip;
-		head->type = DISCARD_PACKET;
-	}
+	if (first_len)
+		first_clip[0] = (uint8_t)((first_clip[0] & ~0x0fU) |
+					  DISCARD_PACKET);
 	adt_create_head(meta, second_clip);
-	memcpy(second_clip + sizeof(struct adt_packet), meta->msg,
-	       meta->msg_len);
+	if (meta->msg_len && meta->msg)
+		memcpy(second_clip + sizeof(struct adt_packet),
+		       meta->msg, meta->msg_len);
 	return all_len + first_len;
 }
 
@@ -340,7 +446,10 @@ int adt_send(struct adt_instance *this, struct msg_meta const *const meta)
 	int res = 0;
 	unsigned long tmp_time;
 
-	if (!this)
+	if (!this || !this->tx || !meta)
+		return -EINVAL;
+	if ((meta->msg && meta->msg_len == 0) ||
+	    (!meta->msg && meta->msg_len > 0))
 		return -EINVAL;
 	if (meta->need_rsp && meta->is_response)
 		return -EINVAL;
@@ -351,7 +460,7 @@ int adt_send(struct adt_instance *this, struct msg_meta const *const meta)
 	if (res < 0)
 		return res;
 	if (res == 0 || meta->max_latency == 0) {
-		mod_timer(&this->timer, jiffies);
+		adt_flush_tx(this);
 		return res;
 	}
 
@@ -367,13 +476,15 @@ EXPORT_SYMBOL(adt_send);
 
 int adt_flush_tx(struct adt_instance *this)
 {
+	if (!this || !this->tx)
+		return -EINVAL;
 	complete(&this->tx->ready);
 	return 0;
 }
 EXPORT_SYMBOL(adt_flush_tx);
 
-int adt_acquire(struct adt_instance **this,
-		struct adt_meta_s const *const adt_meta, void *arg)
+int adt_create(struct adt_instance **this,
+	       struct adt_meta_s const *const adt_meta, void *arg)
 {
 	struct adt_instance *tmp;
 	int err = 0;
@@ -447,13 +558,6 @@ fail:
 	kfree(tmp);
 	*this = NULL;
 	return err;
-}
-EXPORT_SYMBOL(adt_acquire);
-
-int adt_create(struct adt_instance **this,
-	       struct adt_meta_s const *const adt_meta, void *arg)
-{
-	return adt_acquire(this, adt_meta, arg);
 }
 EXPORT_SYMBOL(adt_create);
 

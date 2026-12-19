@@ -148,6 +148,7 @@ struct xring_pcie {
 	void __iomem		*pci_ctrl;
 	void __iomem		*pcie_phy;
 	void __iomem		*pcie_phy_apb0;
+	void __iomem		*pctrl;
 	int			perstn_gpio;
 	int			ep_pmic_en_gpio;
 	int			port_num;
@@ -163,6 +164,8 @@ struct xring_pcie {
 	bool			soft_off;
 	bool			sysint_mask_flag;
 	bool			clk_enable;
+	bool			pll_enabled;
+	bool			sys_irq_requested;
 	const char		*tbu_name;
 
 	struct xring_pcie_clk	*clk;

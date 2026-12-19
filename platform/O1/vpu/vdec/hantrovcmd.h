@@ -149,6 +149,7 @@ typedef size_t addr_t;
 #define HW_ID_1_1_3                 0x43421103
 #define HW_ID_1_2_1                 0x43421201
 #define HW_ID_1_5_0                 0x43421500
+#define HW_ID_1_5_5                 0x43421505
 
 /* VCD HW ID */
 #define VCD_HW_ID                  0x9001
@@ -312,6 +313,39 @@ struct exchange_parameter {
 	void *owner;
 	/* frequency */
 	u64 frequency;
+};
+
+/*
+ * OS4.0.5.0 xring_vdec.ko (libvpudec.so) 56-byte exchange payload for
+ * HANTRO_VCMD_IOCH_RESERVE_CMDBUF (0xc0087619) and
+ * HANTRO_VCMD_IOCH_LINK_RUN_CMDBUF (0xc008761a). Legacy / U-3a 40-byte
+ * struct exchange_parameter above is preserved intact.
+ */
+#define VDEC_VCMD_OS4_FLAG_PRIORITY     (1U << 0)
+#define VDEC_VCMD_OS4_FLAG_HAS_END_CMD  (1U << 1)
+
+struct vdec_clk_info {
+	u8 boost;
+	u8 secure;
+	u8 pad[2];
+	u32 format;
+	u32 width;
+	u32 height;
+	u32 fps;
+	u32 bitrate;
+};
+
+struct exchange_parameter_os4 {
+	u64 owner;
+	u64 interrupt_ctrl;
+	u16 module_type;
+	u16 cmdbuf_size;
+	u16 cmdbuf_id;
+	u16 core_id;
+	u16 core_mask;
+	u16 flags;
+	struct vdec_clk_info clk_info;
+	u8 pad[4];
 };
 
 /* the wait cmdbuf executing status and id */

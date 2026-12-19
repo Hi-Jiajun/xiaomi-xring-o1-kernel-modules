@@ -507,6 +507,10 @@ struct XO_CFG_PARAM_STRUCT {
 	uint8_t aucData[256];
 	uint16_t u2DataLen;
 };
+
+uint32_t wlanGetXonvMaxLen(void);
+int wlanReadXonvCfgSnapshot(const struct XO_CFG_PARAM_STRUCT *prXo,
+	struct XO_CFG_PARAM_STRUCT *prOut);
 #endif
 
 /*******************************************************************************

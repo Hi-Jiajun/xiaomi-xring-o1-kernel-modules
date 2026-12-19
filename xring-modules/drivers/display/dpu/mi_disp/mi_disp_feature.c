@@ -60,6 +60,9 @@ static int mi_disp_feature_thread_create(struct disp_feature *df, int disp_id)
 
 	dd_ptr = &df->d_display[disp_id];
 
+	init_waitqueue_head(&dd_ptr->pending_wq);
+	atomic_set(&dd_ptr->pending_doze_cnt, 0);
+
 	dd_ptr->worker = kthread_create_worker(0, "disp_feature:%d", disp_id);
 	if (IS_ERR(dd_ptr->worker)) {
 		ret = PTR_ERR(dd_ptr->worker);
@@ -67,11 +70,9 @@ static int mi_disp_feature_thread_create(struct disp_feature *df, int disp_id)
 		DISP_ERROR("failed to create disp_feature:%d kthread\n", disp_id);
 		return ret;
 	}
-	/* set realtime priority */
+	/* set realtime priority and wake worker (6.18 kthread_create_worker starts unstarted in TASK_UNINTERRUPTIBLE) */
 	sched_set_fifo(dd_ptr->worker->task);
-
-	init_waitqueue_head(&dd_ptr->pending_wq);
-	atomic_set(&dd_ptr->pending_doze_cnt, 0);
+	wake_up_process(dd_ptr->worker->task);
 
 	DISP_INFO("create disp_feature:%d kthread success\n", disp_id);
 

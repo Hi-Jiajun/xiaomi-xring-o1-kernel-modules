@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/init.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -454,51 +455,97 @@ EXPORT_SYMBOL(xiaomi_modem_power_irq_unregister);
 
 
 
-int mtk_pwrctl_gpio_request(struct device *dev, const char *label)
+struct gpio_desc *mtk_pwrctl_gpio_request(struct device *dev, const char *label,
+					  enum gpiod_flags flags)
 {
+	struct gpio_desc *desc;
 	int pin;
-	//int ret;
+	int ret;
 
-	pin = of_get_named_gpio(dev->of_node, label, 0);
-	if (pin < 0) {
-                dev_err(dev, "The GPIO <%s> is probed fail, %d\n", label, pin);
-                return -1;
-        }
-	//ret = devm_gpio_request(dev, pin, label);
-	//if (ret) {
-	//	dev_err(dev, "Request GPIO <%s> fail, %d\n", label, ret);
-	//	return -1;
-	//}
+	if (!dev || !label)
+		return ERR_PTR(-EINVAL);
 
-	dev_info(dev, "Request GPIO <%s:%d> success\n", label, pin);
-	return pin;
+	desc = devm_gpiod_get(dev, label, flags);
+	if (IS_ERR(desc) && PTR_ERR(desc) == -ENOENT && dev->of_node) {
+		unsigned long gflags = GPIOF_IN;
+
+		if (flags == GPIOD_OUT_HIGH)
+			gflags = GPIOF_OUT_INIT_HIGH;
+		else if (flags == GPIOD_OUT_LOW)
+			gflags = GPIOF_OUT_INIT_LOW;
+
+		pin = of_get_named_gpio(dev->of_node, label, 0);
+		if (pin < 0) {
+			desc = ERR_PTR(pin);
+		} else {
+			ret = devm_gpio_request_one(dev, pin, gflags, label);
+			if (ret && ret != -EBUSY) {
+				dev_err(dev, "Request GPIO <%s:%d> fail, %d\n",
+					label, pin, ret);
+				return ERR_PTR(ret);
+			}
+
+			desc = gpio_to_desc(pin);
+			if (!desc) {
+				desc = ERR_PTR(-EINVAL);
+			} else if (flags == GPIOD_OUT_HIGH) {
+				ret = gpiod_direction_output(desc, 1);
+				if (ret < 0)
+					desc = ERR_PTR(ret);
+			} else if (flags == GPIOD_OUT_LOW) {
+				ret = gpiod_direction_output(desc, 0);
+				if (ret < 0)
+					desc = ERR_PTR(ret);
+			} else if (flags == GPIOD_IN) {
+				ret = gpiod_direction_input(desc);
+				if (ret < 0)
+					desc = ERR_PTR(ret);
+			}
+		}
+	}
+
+	if (IS_ERR(desc)) {
+		dev_err(dev, "The GPIO <%s> is probed fail, %ld\n",
+			label, PTR_ERR(desc));
+		return desc;
+	}
+
+	dev_info(dev, "Request GPIO <%s:%d> success\n", label, desc_to_gpio(desc));
+	return desc;
 }
 
-int mtk_pwrctl_irq_request(struct device *dev, int pin, irq_handler_t handler,
-				  unsigned long irqflags, bool irq_wake_flag)
+int mtk_pwrctl_irq_request(struct device *dev, struct gpio_desc *desc,
+			   irq_handler_t handler, unsigned long irqflags,
+			   bool irq_wake_flag)
 {
 	int irq;
+	int pin;
 	int ret;
-	if (pin < 0) {
-                dev_err(dev,"Invalid GPIO<%d>\n", pin);
-                return IRQ_NOTCONNECTED;;
-        }
-	irq = gpio_to_irq(pin);
+
+	if (!dev || IS_ERR_OR_NULL(desc)) {
+		if (dev)
+			dev_err(dev, "Invalid GPIO desc\n");
+		return IRQ_NOTCONNECTED;
+	}
+
+	pin = desc_to_gpio(desc);
+	irq = gpiod_to_irq(desc);
 	if (irq < 0) {
-		dev_err(dev,"Failed to get irq of GPIO<%d>\n", pin);
+		dev_err(dev, "Failed to get irq of GPIO<%d>\n", pin);
 		return IRQ_NOTCONNECTED;
 	}
 
-	ret = devm_request_irq(dev,irq, handler,irqflags, "pwrctl", NULL);
+	ret = devm_request_irq(dev, irq, handler, irqflags | IRQF_NO_SUSPEND,
+			       "pwrctl", NULL);
 	if (ret < 0) {
-		dev_err(dev,"Register handler of GPIO<%d> fail, %d\n", pin, ret);
+		dev_err(dev, "Register handler of GPIO<%d> fail, %d\n", pin, ret);
 		return IRQ_NOTCONNECTED;
 	}
 
-	dev_info(dev,"Request irq<%d> and register handler of GPIO<%d> success\n", irq, pin);
+	dev_info(dev, "Request irq<%d> and register handler of GPIO<%d> success\n", irq, pin);
 	if (irq_wake_flag) {
 		ret = enable_irq_wake(irq);
-		dev_info(&mdev->pdev->dev, "Enable IRQ wake of GPIO<%d> %s\n", pin, ret? "fail" : "success");
+		dev_info(dev, "Enable IRQ wake of GPIO<%d> %s\n", pin, ret ? "fail" : "success");
 	}
 
 	return irq;
@@ -506,7 +553,7 @@ int mtk_pwrctl_irq_request(struct device *dev, int pin, irq_handler_t handler,
 
 int mtk_pwrctl_irq_free(struct device *dev, int irq)
 {
-	if (irq == IRQ_NOTCONNECTED)
+	if (!dev || irq == IRQ_NOTCONNECTED || irq < 0)
 		return -EINVAL;
 
 	disable_irq(irq);

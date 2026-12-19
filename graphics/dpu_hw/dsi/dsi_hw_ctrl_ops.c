@@ -1552,11 +1552,15 @@ int dsi_hw_ctrl_init_phy(struct dsi_ctrl_hw_blk *hw, struct dsi_ctrl_cfg *cfg)
 
 void dsi_hw_ctrl_deinit(struct dsi_ctrl_hw_blk *hw, struct dsi_ctrl_cfg *cfg)
 {
-	struct dpu_hw_blk *ctrl_blk;
+	struct dpu_hw_blk *sctrl_blk;
 
-	ctrl_blk = hw->ctrl_blk;
+	if (!hw) {
+		DSI_ERROR("invalid dsi ctrl hw blk\n");
+		return;
+	}
 
-	dsi_ctrl_power_up(ctrl_blk, 0);
+	sctrl_blk = hw->sctrl_blk;
+	dsi_hw_sctrl_phy_reset(sctrl_blk, cfg);
 }
 
 int dsi_hw_ctrl_clk_cfg(struct dsi_ctrl_hw_blk *hw, struct dsi_ctrl_cfg *cfg)

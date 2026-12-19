@@ -15,6 +15,8 @@
 #include <linux/types.h>
 #include <linux/slab.h>
 #include <linux/jiffies.h>
+#include <linux/delay.h>
+#include <linux/ratelimit.h>
 #include "dp_aux.h"
 #include "dpu_hw_common.h"
 #include "dp_display.h"
@@ -184,8 +186,10 @@ static void dp_aux_handle_reply(struct dp_aux *aux, u8 *reply_type, u8 *payload_
 
 static int _dp_aux_rw(struct dp_aux *aux, u8 *reply_type, u8 *payload_size)
 {
+	static DEFINE_RATELIMIT_STATE(aux_timeout_rs, 5 * HZ, 5);
 	struct dp_aux_request_info *rinfo = &aux->request_info;
 	struct dp_hw_ctrl *ctrl = aux->hw_ctrl;
+	bool is_timeout = false;
 	int ret;
 
 	reinit_completion(&aux->reply_completed);
@@ -200,10 +204,22 @@ static int _dp_aux_rw(struct dp_aux *aux, u8 *reply_type, u8 *payload_size)
 	ret = wait_for_completion_timeout(&aux->reply_completed,
 			usecs_to_jiffies(AUX_REPLY_TIMEOUT_32MS));
 	if (!ret) {
+		struct dpu_hw_blk *sctrl_hw = (aux->display &&
+				aux->display->hw_modules.hw_sctrl) ?
+				&aux->display->hw_modules.hw_sctrl->hw : NULL;
+
 		*payload_size = 0;
 		*reply_type = rinfo->is_i2c ? AUX_REPLY_I2C_DEFER : AUX_REPLY_DEFER;
+		is_timeout = true;
 
-		DP_INFO("timeout in waiting aux intr\n");
+		if (__ratelimit(&aux_timeout_rs))
+			DP_WARN("timeout in waiting aux intr (addr=0x%x rw=%s size=%zu)\n",
+					rinfo->address, dp_aux_rw_str[rinfo->rw], rinfo->size);
+
+		ctrl->ops->reset_module(&ctrl->hw, sctrl_hw, DPTX_MODULE_AUX);
+		ctrl->ops->enable_intr(&ctrl->hw, DP_INTR_AUX, false);
+		ctrl->ops->enable_intr(&ctrl->hw, DP_INTR_AUX, true);
+		msleep(100);
 		ret = -ETIMEDOUT;
 		goto error;
 	}
@@ -239,7 +255,8 @@ static int _dp_aux_rw(struct dp_aux *aux, u8 *reply_type, u8 *payload_size)
 	return 0;
 
 error:
-	dp_aux_dump_msg(rinfo, *reply_type, *payload_size);
+	if (!is_timeout)
+		dp_aux_dump_msg(rinfo, *reply_type, *payload_size);
 	return ret;
 }
 

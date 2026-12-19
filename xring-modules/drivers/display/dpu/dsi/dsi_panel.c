@@ -391,6 +391,9 @@ void dsi_panel_mode_update(struct dsi_panel *panel,
 		return;
 	}
 
+	if (!panel->panel_info.old_mode)
+		panel->panel_info.old_mode = new_mode;
+
 	panel->panel_info.current_mode = new_mode;
 }
 
@@ -599,6 +602,12 @@ int dsi_panel_cmd_set_update(struct dsi_cmd_set *cmd_set,
 		return -EINVAL;
 	}
 
+	if (info_index >= cmd_set->num_infos) {
+		DSI_ERROR("info index:%d, num infos:%d\n",
+				info_index, cmd_set->num_infos);
+		return -EINVAL;
+	}
+
 	info = &cmd_set->infos[info_index];
 	if (info->index >= cmd_set->num_cmds) {
 		DSI_ERROR("cmd index:%d, num cmds:%d\n",
@@ -613,9 +622,10 @@ int dsi_panel_cmd_set_update(struct dsi_cmd_set *cmd_set,
 		return -EINVAL;
 	}
 
-	if (tx_buf[0] != info->addr || tx_len < info->len) {
-		DSI_ERROR("buf[0]:0x%X, info addr:0x%X, tx len:%zu, info len:%d",
-				tx_buf[0], info->addr, tx_len, info->len);
+	if (tx_buf[0] != info->addr || info->len > data_len ||
+	    tx_len < 1 || (size_t)info->len > tx_len - 1) {
+		DSI_ERROR("buf[0]:0x%X, info addr:0x%X, tx len:%zu, info len:%d, data len:%u",
+				tx_buf[0], info->addr, tx_len, info->len, data_len);
 		return -EINVAL;
 	}
 
@@ -1373,12 +1383,17 @@ int dsi_panel_exit_lp(struct dsi_panel *panel)
 	dsi_panel_lock(panel);
 
 #ifdef MI_DISPLAY_MODIFY
-	mi_dsi_panel_exit_lp_locked(panel);
+	ret = mi_dsi_panel_exit_lp_locked(panel);
+	if (ret) {
+		DSI_ERROR("failed to exit low power: %d\n", ret);
+		goto exit;
+	}
 #endif
 	dsi_panel_event_notifier_trigger(DRM_PANEL_EVENT_UNBLANK, panel);
 
 	DPU_DEBUG("dsi panel exit low power");
 
+exit:
 	dsi_panel_unlock(panel);
 	return ret;
 }
@@ -3751,11 +3766,14 @@ error:
 	return ret;
 }
 
-static  int dsi_panel_supply_seq_parse(struct device_node *np,
+#define DSI_PANEL_GPIO_PROP_MAX 128
+
+static noinline int dsi_panel_supply_seq_parse(struct device_node *np,
 		const char *seq_name, const char *type_name, int index,
 		struct dsi_panel_power_supply *power_supply_info,
 		struct device *panel_dev)
 {
+	static const char *const gpio_suffixes[] = { "-gpios", "-gpio" };
 	const char *power_name, *power_type;
 	int ret;
 
@@ -3775,16 +3793,74 @@ static  int dsi_panel_supply_seq_parse(struct device_node *np,
 	DSI_DEBUG("index-%d power_type: %s\n", index, power_type);
 
 	if (!strcmp(power_type, "GPIO")) {
+		char gpio_prop[DSI_PANEL_GPIO_PROP_MAX];
+		const char *matched_prop = NULL;
+		bool name_too_long = false;
+		size_t name_len;
+		int gpio = -EINVAL;
+		size_t i;
+
 		power_supply_info->power_type = DSI_PANEL_POWER_TYPE_GPIO;
-		power_supply_info->gpio_id =
-				of_get_named_gpio(np, power_name, 0);
-		if (!gpio_is_valid(power_supply_info->gpio_id)) {
+		power_supply_info->gpio_id = (u32)-EINVAL;
+		if (!power_name || !power_name[0]) {
+			DSI_ERROR("index-%d empty gpio power_name\n", index);
+			return -EINVAL;
+		}
+
+		gpio = of_get_named_gpio(np, power_name, 0);
+		if (gpio_is_valid(gpio)) {
+			matched_prop = power_name;
+		} else if (gpio != -EPROBE_DEFER) {
+			name_len = strlen(power_name);
+			for (i = 0; i < ARRAY_SIZE(gpio_suffixes); ++i) {
+				size_t suffix_len = strlen(gpio_suffixes[i]);
+				int written;
+
+				if (name_len >= sizeof(gpio_prop) ||
+				    suffix_len >= sizeof(gpio_prop) - name_len) {
+					name_too_long = true;
+					continue;
+				}
+				written = snprintf(gpio_prop, sizeof(gpio_prop),
+						"%s%s", power_name,
+						gpio_suffixes[i]);
+				if (written < 0 ||
+				    (size_t)written >= sizeof(gpio_prop)) {
+					name_too_long = true;
+					continue;
+				}
+				gpio = of_get_named_gpio(np, gpio_prop, 0);
+				if (gpio_is_valid(gpio)) {
+					matched_prop = gpio_prop;
+					break;
+				}
+				if (gpio == -EPROBE_DEFER)
+					break;
+			}
+		}
+
+		if (!gpio_is_valid(gpio)) {
+			if (gpio == -EPROBE_DEFER) {
+				power_supply_info->gpio_id = (u32)-EPROBE_DEFER;
+				DSI_WARN("index-%d defer gpio: %s\n",
+						index, power_name);
+				return -EPROBE_DEFER;
+			}
+			if (name_too_long) {
+				power_supply_info->gpio_id = (u32)-ENAMETOOLONG;
+				DSI_ERROR("index-%d gpio name too long: %s\n",
+						index, power_name);
+				return -ENAMETOOLONG;
+			}
+			power_supply_info->gpio_id = (u32)gpio;
 			DSI_ERROR("index-%d invalid gpio: %s\n",
 					index, power_name);
 			return -EINVAL;
 		}
 
-		DSI_DEBUG("index-%d gpio id %d\n", index,
+		power_supply_info->gpio_id = (u32)gpio;
+		DSI_INFO("index-%d gpio %s (%s) id %u\n", index,
+				power_name, matched_prop,
 				power_supply_info->gpio_id);
 	} else if (!strcmp(power_type, "LDO")) {
 		power_supply_info->power_type = DSI_PANEL_POWER_TYPE_LDO;
@@ -4239,6 +4315,106 @@ error:
 	return ret;
 }
 
+static void dsi_panel_validate_cont_display_supplies(struct device_node *np,
+		struct device *panel_dev, bool is_primary)
+{
+	const char *seq_name = "dsi-panel-power-seq";
+	const char *type_name = "dsi-panel-power-type";
+	const char *on_state_name = "dsi-panel-power-on-state";
+	const char *power_name;
+	const char *power_type;
+	struct regulator *reg;
+	int seq_size, type_size, on_state_size;
+	int seq_idx, enabled, ret;
+	u32 on_level;
+
+	if (!is_primary || !is_cont_display_enabled() || !np || !panel_dev)
+		return;
+
+	seq_size = of_property_count_strings(np, seq_name);
+	type_size = of_property_count_strings(np, type_name);
+	on_state_size = of_property_count_u32_elems(np, on_state_name);
+	if (seq_size <= 0 || seq_size != type_size ||
+			on_state_size < 0 || (on_state_size % PANEL_POWER_STATE_SIZE) ||
+			(on_state_size / PANEL_POWER_STATE_SIZE) != seq_size)
+		return;
+
+	for (seq_idx = 0; seq_idx < seq_size; ++seq_idx) {
+		ret = of_property_read_string_index(np, type_name, seq_idx,
+				&power_type);
+		if (ret || !power_type || strcmp(power_type, "LDO") != 0)
+			continue;
+
+		on_level = 0;
+		ret = of_property_read_u32_index(np, on_state_name,
+				seq_idx * PANEL_POWER_STATE_SIZE, &on_level);
+		if (ret || !on_level)
+			continue;
+
+		ret = of_property_read_string_index(np, seq_name, seq_idx,
+				&power_name);
+		if (ret || !power_name || !power_name[0])
+			continue;
+
+		reg = regulator_get_optional(panel_dev, power_name);
+		if (IS_ERR_OR_NULL(reg)) {
+			DSI_WARN("index-%d panel LDO %s unavailable during cont-display check (err=%ld)\n",
+					seq_idx, power_name,
+					IS_ERR(reg) ? PTR_ERR(reg) : 0L);
+			continue;
+		}
+
+		enabled = regulator_is_enabled(reg);
+		regulator_put(reg);
+
+		if (enabled <= 0) {
+			DSI_WARN("index-%d panel LDO %s is disabled (enabled=%d) with fastboot-display-continuous=1\n",
+					seq_idx, power_name, enabled);
+			dpu_cont_display_invalidate(power_name);
+			return;
+		}
+	}
+}
+
+static void dsi_panel_reset_degraded_cont_display_gpios(struct dsi_panel *panel)
+{
+	struct dsi_panel_power_supply *info;
+	struct dsi_panel_power_seq *power_seq;
+	struct dsi_panel_info *panel_info;
+	int i, ret;
+
+	if (!panel || !panel->panel_info.is_primary ||
+			!dpu_cont_display_consume_hw_reset(DPU_CONT_DISPLAY_RESET_PANEL_GPIO))
+		return;
+
+	panel_info = &panel->panel_info;
+	if (panel_info->is_fake_panel)
+		return;
+
+	if (gpio_is_valid(panel_info->reset_ctrl.gpio)) {
+		ret = gpio_direction_output(panel_info->reset_ctrl.gpio, 0);
+		if (ret)
+			DSI_ERROR("failed to pull reset gpio %d low for cold power-on, ret=%d\n",
+					panel_info->reset_ctrl.gpio, ret);
+	}
+
+	power_seq = &panel_info->power_seq;
+	if (!power_seq->power_supply_infos)
+		return;
+	for (i = (int)power_seq->supply_info_num - 1; i >= 0; --i) {
+		info = &power_seq->power_supply_infos[i];
+		if (info->power_type != DSI_PANEL_POWER_TYPE_GPIO ||
+				!gpio_is_valid((int)info->gpio_id))
+			continue;
+		ret = gpio_direction_output(info->gpio_id, info->off_state.level);
+		if (ret)
+			DSI_ERROR("failed to set gpio %s to off level %u, ret=%d\n",
+					info->name, info->off_state.level, ret);
+		else if (info->off_state.delay_ms)
+			mdelay(info->off_state.delay_ms);
+	}
+}
+
 static int dsi_panel_info_parse(struct dsi_panel *panel)
 {
 	struct dsi_panel_info *panel_info = &panel->panel_info;
@@ -4280,6 +4456,9 @@ static int dsi_panel_info_parse(struct dsi_panel *panel)
 	}
 
 	if (!panel_info->is_fake_panel) {
+		dsi_panel_validate_cont_display_supplies(np,
+				&panel->mipi_device.dev, panel_info->is_primary);
+
 		ret = dsi_panel_power_supply_parse(&panel_info->power_seq, np,
 				&panel->mipi_device.dev);
 		if (ret)
@@ -4299,6 +4478,8 @@ static int dsi_panel_info_parse(struct dsi_panel *panel)
 		ret = dsi_panel_gpio_request(panel);
 		if (ret)
 			DSI_ERROR("failed to request panel gpio\n");
+		else
+			dsi_panel_reset_degraded_cont_display_gpios(panel);
 
 	} else {
 		DSI_INFO("bypass the panel IO parse for fake panel\n");
@@ -4693,6 +4874,7 @@ struct dsi_panel *dsi_panel_create(struct device_node *dev_node, bool is_asic,
 		return ERR_PTR(-ENOMEM);
 
 	panel->panel_info.is_asic = is_asic;
+	panel->panel_info.is_primary = (!type || strcmp(type, "primary") == 0);
 	panel_dev = &panel->mipi_device.dev;
 	panel_dev->of_node = dev_node;
 	panel_dev->release = dsi_panel_device_release;
@@ -4735,19 +4917,21 @@ struct dsi_panel *dsi_panel_create(struct device_node *dev_node, bool is_asic,
 	bl_config = &panel->panel_info.bl_config;
 	if (is_cont_display_enabled()) {
 		panel->initialized = true;
-		if (panel->panel_info.num_modes <= PREFERRED_MODE_INDEX) {
-			DSI_WARN("invalid preferred mode index %d, num_modes %d\n",
-					PREFERRED_MODE_INDEX,
-					panel->panel_info.num_modes);
-		} else {
-			dsi_panel_mode_update(panel,
-					&panel->panel_info.modes[PREFERRED_MODE_INDEX]);
-			panel->panel_info.old_mode = panel->panel_info.current_mode;
-		}
 		bl_config->current_brightness = bl_config->brightness_init_level;
 	} else {
 		panel->initialized = false;
 		bl_config->current_brightness = 0;
+	}
+
+	if (panel->panel_info.num_modes <= PREFERRED_MODE_INDEX ||
+			!panel->panel_info.modes) {
+		DSI_WARN("invalid preferred mode index %d, num_modes %d\n",
+				PREFERRED_MODE_INDEX,
+				panel->panel_info.num_modes);
+	} else {
+		dsi_panel_mode_update(panel,
+				&panel->panel_info.modes[PREFERRED_MODE_INDEX]);
+		panel->panel_info.old_mode = panel->panel_info.current_mode;
 	}
 
 	return panel;

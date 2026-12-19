@@ -7,6 +7,7 @@
 #define __APP_ROUTER_MULTIPLEX__
 
 #include "../../app_data_transfer/inc/shub_adt.h"
+#include <linux/device.h>
 #include <linux/mutex.h>
 #include <linux/types.h>
 #include <linux/wait.h>
@@ -24,6 +25,8 @@ struct app_router_multiplex {
 	struct adt_instance *service;
 	struct private_data_s *private_datas[MAX_MULTIPLEX_CLIENT];
 	struct buffer_s *buffers[MAX_MULTIPLEX_CLIENT];
+	atomic_t wakeup_cnt[MAX_MULTIPLEX_CLIENT];
+	struct wakeup_source *ws[MAX_MULTIPLEX_CLIENT];
 	struct mutex lock;
 	atomic_t sensor_framework_states;
 	bool first_flag;
@@ -62,5 +65,17 @@ int app_router_multiplex_report_exception(struct app_router_multiplex *this);
 
 int app_router_multiplex_notify_exit(struct app_router_multiplex *this,
 				     uint32_t index);
+
+void app_router_multiplex_wakeup_dec(struct app_router_multiplex *this,
+				     uint32_t index, uint32_t count);
+
+void app_router_multiplex_wakeup_relax_idle(struct app_router_multiplex *this,
+					    uint32_t index);
+
+void app_router_multiplex_wakeup_force_relax(struct app_router_multiplex *this,
+					     uint32_t index);
+
+bool app_router_multiplex_consume_reset(struct app_router_multiplex *this,
+					uint32_t index);
 
 #endif

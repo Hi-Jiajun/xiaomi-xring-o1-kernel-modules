@@ -1023,7 +1023,7 @@ def _get_b1_unit_specs(repo: Path) -> list[tuple[str, str, list[str], str, list[
         ("b1_vi5301", "xring-modules/drivers/camera/cam_tof/vi5301", [], "", ["vi5301.ko"]),
         ("b1_camera_suite", "xring-modules/drivers/camera",
          ["CONFIG_XRING_ISP=m", "CONFIG_XRING_CAMSKY=m", "CONFIG_XRING_MITEE_SUPPORT=y",
-          "CONFIG_XRING_ISP_EDR_TRACE=y", "CONFIG_XRING_WL28661D_LDO=m", "CONFIG_XRING_WL28681C_LDO=m"],
+          "CONFIG_XRING_ISP_EDR_TRACE=n", "CONFIG_XRING_WL28661D_LDO=m", "CONFIG_XRING_WL28681C_LDO=m"],
          "", ["xr_isp.ko", "cameralog.ko", "xrisp_wl28661d.ko", "xrisp_wl28681c.ko"]),
         ("b1_btmtk_uart_unify", "xring-modules/drivers/connectivity/bt/linux_v2", ["TARGET_BUILD_VARIANT=user"], conn_inc, ["btmtk_uart_unify.ko"]),
         ("b1_mali_kbase", "xring-modules/drivers/gpu/arm/avalon_r49p1-04eac0", mali_args, mali_defs, ["mali_kbase.ko"]),

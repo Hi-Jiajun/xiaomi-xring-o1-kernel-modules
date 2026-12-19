@@ -26,6 +26,7 @@
 #define XRISP_TOF_REG_DEV_ADDR 0x06
 #define XRISP_TOF_REG_PW_CTRL 0x07
 #define XRISP_TOF_REG_SPCIAL_PURP 0x08
+#define XRISP_TOF_REG_REFTOF_BIN 0x09
 #define XRISP_TOF_REG_CMD 0x0A
 #define XRISP_TOF_REG_SIZE 0x0B
 #define XRISP_TOF_REG_SCRATCH_PAD_BASE 0x0C
@@ -62,6 +63,7 @@ struct xrisp_tof_data {
 	struct input_dev *input_dev;
 	struct miscdevice miscdev;
 	struct regulator *dev_regulator;
+	struct regulator *iovdd_regulator;
 	struct mutex work_mutex;
 	struct work_struct tof_work;
 	struct completion is_ready;

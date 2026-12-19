@@ -1437,6 +1437,8 @@ static irqreturn_t mtk_pci_irq_handler(struct mtk_md_dev *mdev, u32 irq_state)
 			if (mtk_cldma_irq_registed) {
 				MTK_ERR(mdev, "Unhandled irq_id=%d, no callback for it.\n", irq_id);
 				MTK_BUG(mdev);
+				mtk_pci_mask_irq(mdev, irq_id);
+				mtk_pci_clear_irq(mdev, irq_id);
 			} else {
 				mtk_pci_mask_irq(mdev, irq_id);
 				mtk_pci_clear_irq(mdev, irq_id);

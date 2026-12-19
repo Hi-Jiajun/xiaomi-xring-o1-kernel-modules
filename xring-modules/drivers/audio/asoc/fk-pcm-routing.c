@@ -39,7 +39,7 @@
 #include "fk-pcm-routing.h"
 #include "../common/audio-trace.h"
 
-#define DRV_NAME "fk-pcm-routing"
+#define DRV_NAME "xr-pcm-routing"
 
 //#define AUDIO_ROUTES_RESERVE
 
@@ -71,56 +71,56 @@ static int fk_channel_map_put(struct snd_kcontrol *kcontrol,
 
 static const struct snd_kcontrol_new fk_aif_fmt_controls[] = {
 	/* audio i2s interface format kcontrol */
-	FK_AIF_FMT_CONTROL("FK_XR_I2S0_RX", FK_XR_I2S0_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S0_TX", FK_XR_I2S0_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S1_RX", FK_XR_I2S1_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S1_TX", FK_XR_I2S1_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S2_RX", FK_XR_I2S2_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S2_TX", FK_XR_I2S2_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S3_RX", FK_XR_I2S3_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S3_TX", FK_XR_I2S3_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S4_RX", FK_XR_I2S4_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S4_TX", FK_XR_I2S4_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S5_RX", FK_XR_I2S5_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S5_TX", FK_XR_I2S5_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S6_RX", FK_XR_I2S6_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S6_TX", FK_XR_I2S6_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S7_RX", FK_XR_I2S7_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S7_TX", FK_XR_I2S7_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S8_RX", FK_XR_I2S8_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S8_TX", FK_XR_I2S8_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S9_RX", FK_XR_I2S9_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_I2S9_TX", FK_XR_I2S9_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S0_RX", FK_XR_I2S0_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S0_TX", FK_XR_I2S0_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S1_RX", FK_XR_I2S1_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S1_TX", FK_XR_I2S1_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S2_RX", FK_XR_I2S2_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S2_TX", FK_XR_I2S2_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S3_RX", FK_XR_I2S3_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S3_TX", FK_XR_I2S3_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S4_RX", FK_XR_I2S4_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S4_TX", FK_XR_I2S4_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S5_RX", FK_XR_I2S5_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S5_TX", FK_XR_I2S5_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S6_RX", FK_XR_I2S6_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S6_TX", FK_XR_I2S6_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S7_RX", FK_XR_I2S7_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S7_TX", FK_XR_I2S7_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S8_RX", FK_XR_I2S8_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S8_TX", FK_XR_I2S8_TX),
+	FK_AIF_FMT_CONTROL("XR_I2S9_RX", FK_XR_I2S9_RX),
+	FK_AIF_FMT_CONTROL("XR_I2S9_TX", FK_XR_I2S9_TX),
 	/* audio vad i2s interface format kcontrol */
-	FK_AIF_FMT_CONTROL("FK_XR_VAD_I2S_TX", FK_XR_VAD_I2S_TX),
+	FK_AIF_FMT_CONTROL("XR_VAD_I2S_TX", FK_XR_VAD_I2S_TX),
 	/*audio mi2s interface format kcontrol*/
-	FK_AIF_FMT_CONTROL("FK_XR_MI2S0_RX", FK_XR_MI2S0_RX),
+	FK_AIF_FMT_CONTROL("XR_MI2S0_RX", FK_XR_MI2S0_RX),
 	/* audio usb interface format kcontrol */
-	FK_AIF_FMT_CONTROL("FK_XR_AUDIO_USB_RX", FK_XR_AUDIO_USB_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_AUDIO_USB_TX", FK_XR_AUDIO_USB_TX),
+	FK_AIF_FMT_CONTROL("XR_AUDIO_USB_RX", FK_XR_AUDIO_USB_RX),
+	FK_AIF_FMT_CONTROL("XR_AUDIO_USB_TX", FK_XR_AUDIO_USB_TX),
 	/* audio tdm interface format kcontrol */
-	FK_AIF_FMT_CONTROL("FK_XR_TDM0_RX", FK_XR_TDM0_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM0_TX", FK_XR_TDM0_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM1_RX", FK_XR_TDM1_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM1_TX", FK_XR_TDM1_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM2_RX", FK_XR_TDM2_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM2_TX", FK_XR_TDM2_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM3_RX", FK_XR_TDM3_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM3_TX", FK_XR_TDM3_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM4_RX", FK_XR_TDM4_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM4_TX", FK_XR_TDM4_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM5_RX", FK_XR_TDM5_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM5_TX", FK_XR_TDM5_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM6_RX", FK_XR_TDM6_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM6_TX", FK_XR_TDM6_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM7_RX", FK_XR_TDM7_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM7_TX", FK_XR_TDM7_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM8_RX", FK_XR_TDM8_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM8_TX", FK_XR_TDM8_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM9_RX", FK_XR_TDM9_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM9_TX", FK_XR_TDM9_TX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM7_8_RX", FK_XR_TDM7_8_RX),
-	FK_AIF_FMT_CONTROL("FK_XR_TDM7_8_TX", FK_XR_TDM7_8_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM0_RX", FK_XR_TDM0_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM0_TX", FK_XR_TDM0_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM1_RX", FK_XR_TDM1_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM1_TX", FK_XR_TDM1_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM2_RX", FK_XR_TDM2_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM2_TX", FK_XR_TDM2_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM3_RX", FK_XR_TDM3_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM3_TX", FK_XR_TDM3_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM4_RX", FK_XR_TDM4_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM4_TX", FK_XR_TDM4_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM5_RX", FK_XR_TDM5_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM5_TX", FK_XR_TDM5_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM6_RX", FK_XR_TDM6_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM6_TX", FK_XR_TDM6_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM7_RX", FK_XR_TDM7_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM7_TX", FK_XR_TDM7_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM8_RX", FK_XR_TDM8_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM8_TX", FK_XR_TDM8_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM9_RX", FK_XR_TDM9_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM9_TX", FK_XR_TDM9_TX),
+	FK_AIF_FMT_CONTROL("XR_TDM7_8_RX", FK_XR_TDM7_8_RX),
+	FK_AIF_FMT_CONTROL("XR_TDM7_8_TX", FK_XR_TDM7_8_TX),
 };
 
 /* Default configuration of rx channel map */
@@ -330,6 +330,7 @@ static struct kctrl_item kctrl_item_talbe[] = {
 		.scene_id = SCENE_HF_CAPTURE, .stream_id = XR_HF,
 		.port_id = FK_XR_I2S4_TX, .port_dir = FK_BE_PORT_TX},
 
+#ifdef AUDIO_ROUTES_RESERVE
 	/*i2s9_tx*/
 	{.name = "XR_voicetrigger Mixer XR_I2S9_TX", .val = 0,
 		.scene_id = SCENE_PCM_CAPTURE, .stream_id = XR_LSM,
@@ -337,6 +338,7 @@ static struct kctrl_item kctrl_item_talbe[] = {
 	{.name = "XR_asr Mixer XR_I2S9_TX", .val = 0,
 		.scene_id = SCENE_PCM_CAPTURE, .stream_id = XR_ASR,
 		.port_id = FK_XR_I2S9_TX, .port_dir = FK_BE_PORT_TX},
+#endif
 
 	/*vad_i2s_tx*/
 	{.name = "XR_voicetrigger Mixer XR_VAD_I2S_TX", .val = 0,
@@ -3223,9 +3225,11 @@ static const struct snd_kcontrol_new xr_vt_tx_mixer_controls[] = {
 	SOC_SINGLE_EXT("XR_TDM9_TX", SND_SOC_NOPM,
 	FK_XR_TDM9_TX, 1, 0, fk_routing_get_single_mixer,
 	fk_routing_put_single_mixer),
+#ifdef AUDIO_ROUTES_RESERVE
 	SOC_SINGLE_EXT("XR_I2S9_TX", SND_SOC_NOPM,
 	FK_XR_I2S9_TX, 5, 0, fk_routing_get_ec_single_mixer,
 	fk_routing_put_ec_single_mixer),
+#endif
 	SOC_SINGLE_EXT("XR_TDM7_TX", SND_SOC_NOPM,
 	FK_XR_TDM7_TX, 5, 0, fk_routing_get_ec_single_mixer,
 	fk_routing_put_ec_single_mixer),
@@ -3238,9 +3242,11 @@ static const struct snd_kcontrol_new xr_asr_tx_mixer_controls[] = {
 	SOC_SINGLE_EXT("XR_TDM9_TX", SND_SOC_NOPM,
 	FK_XR_TDM9_TX, 1, 0, fk_routing_get_single_mixer,
 	fk_routing_put_single_mixer),
+#ifdef AUDIO_ROUTES_RESERVE
 	SOC_SINGLE_EXT("XR_I2S9_TX", SND_SOC_NOPM,
 	FK_XR_I2S9_TX, 5, 0, fk_routing_get_ec_single_mixer,
 	fk_routing_put_ec_single_mixer),
+#endif
 	SOC_SINGLE_EXT("XR_TDM7_TX", SND_SOC_NOPM,
 	FK_XR_TDM7_TX, 5, 0, fk_routing_get_ec_single_mixer,
 	fk_routing_put_ec_single_mixer),
@@ -3377,12 +3383,12 @@ static const struct snd_soc_dapm_widget fk_widgets_i2s[] = {
 	SND_SOC_DAPM_AIF_IN("XR_TDM8_TX", "XR_TDM8 capture", 0, 0, 0, 0),
 	SND_SOC_DAPM_AIF_IN("XR_TDM9_TX", "XR_TDM9 capture", 0, 0, 0, 0),
 	SND_SOC_DAPM_AIF_IN("XR_TDM7_8_TX", "XR_TDM7_8 capture", 0, 0, 0, 0),
-	SND_SOC_DAPM_AIF_IN("XR_I2S9_TX", "XR_I2S9 Capture", 0, 0, 0, 0),
 #ifdef FK_AUDIO_USB_OFFLOAD
 	SND_SOC_DAPM_AIF_IN("XR_AUDIO_USB_TX", "XR_AUDIO_USB Capture", 0, 0, 0, 0),
 #endif
 
 #ifdef AUDIO_ROUTES_RESERVE
+	SND_SOC_DAPM_AIF_IN("XR_I2S9_TX", "XR_I2S9 Capture", 0, 0, 0, 0),
 	SND_SOC_DAPM_AIF_IN("XR_I2S0_TX", "XR_I2S0 Capture", 0, 0, 0, 0),
 	SND_SOC_DAPM_AIF_IN("XR_I2S4_TX", "XR_I2S4 Capture", 0, 0, 0, 0),
 	SND_SOC_DAPM_AIF_IN("XR_I2S5_TX", "XR_I2S5 Capture", 0, 0, 0, 0),
@@ -4029,10 +4035,10 @@ static const struct snd_soc_dapm_route fk_i2s[] = {
 	{"XR_Loopback Mixer", "XR_TDM4_TX", "XR_TDM4_TX"},
 	{"XR_Loopback Mixer", "XR_TDM5_TX", "XR_TDM5_TX"},
 	{"XR_Loopback Mixer", "XR_TDM6_TX", "XR_TDM6_TX"},
-#endif
 /* I2S9_TX TO audio */
 	{"XR_voicetrigger Mixer", "XR_I2S9_TX", "XR_I2S9_TX"},
 	{"XR_asr Mixer", "XR_I2S9_TX", "XR_I2S9_TX"},
+#endif
 
 /*VAD_I2S_TX to VT_UL*/
 	{"XR_voicetrigger Mixer", "XR_VAD_I2S_TX", "XR_VAD_I2S_TX"},
@@ -4417,7 +4423,7 @@ MODULE_DEVICE_TABLE(of, fk_pcm_routing_dt_match);
 
 static struct platform_driver fk_routing_pcm_driver = {
 	.driver = {
-		.name = "fk-pcm-routing",
+		.name = "xr-pcm-routing",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_pcm_routing_dt_match,
 		.suppress_bind_attrs = true,

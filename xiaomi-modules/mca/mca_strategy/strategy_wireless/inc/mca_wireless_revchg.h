@@ -17,6 +17,7 @@
  *
  */
 
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/reboot.h>
 
@@ -87,12 +88,14 @@ enum mca_rev_chg_attr_list {
 	MCA_REV_CHG_WIRELESS_CHIP_FW = 0,
 	MCA_REV_CHG_WLS_FW_STATE,
 	MCA_REV_CHG_REVERSE_CHG_MODE,
-	MCA_REV_CHG_REVERSE_CHG_STATE
+	MCA_REV_CHG_REVERSE_CHG_STATE,
+	MCA_REV_CHG_REVERSE_FOD
 };
 
 struct mca_wireless_rev_proc_data {
 	bool wireless_reverse_closing;
 	bool reverse_chg_en;
+	bool reverse_fod;
 	bool user_reverse_chg;
 	bool bc12_reverse_chg;
 	bool batt_missing;
@@ -141,6 +144,8 @@ struct mca_wireless_revchg {
 	int support_tx_only;
 
 	struct mca_wireless_rev_proc_data proc_data;
+	struct mutex rev_lock;
+	u32 rev_cfg_seq;
 
 	bool is_switching;
 	bool wait_for_reverse_test;

@@ -325,7 +325,7 @@ void cbm_buf_release_all(void)
 	int i;
 	struct cam_buf_element *cbm_buf;
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return;
 
 	for (i = CAM_SHM_STATIC_REGION_IDX_START; i < CAM_SHM_REGION_NUM; i++)
@@ -429,7 +429,7 @@ int cbm_buf_get(struct cam_buf_request *req, struct cam_buf_desc *desc)
 	bool mapio = false;
 	bool mapk = false;
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return -ENODEV;
 
 	if (!req || !desc)
@@ -581,7 +581,7 @@ int cbm_buf_put(struct cam_buf_desc *desc)
 
 	TIME_TRACE_START(4);
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return -ENODEV;
 
 	if (!desc)
@@ -666,7 +666,7 @@ int cbm_buf_map(struct cam_buf_map *map_info, struct cam_buf_desc *desc)
 	struct cam_buf_iomap iomap = { 0 };
 	uint32_t sfd = 0;
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return -ENODEV;
 
 	if (!map_info || !desc)
@@ -905,7 +905,7 @@ int cbm_dma_buf_cache_ops(struct cam_buf_cache *cache)
 	struct cam_buf_handle *hdl;
 	struct cam_buf_element *cbm_buf;
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return -ENODEV;
 
 	if (!cache)
@@ -1222,7 +1222,7 @@ int cbm_buf_get_by_handle(uint64_t buf_handle, struct cam_buf_desc *desc, size_t
 	struct cam_buf_handle *s_handle;
 	struct cam_buf_element *buf_element;
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return -ENODEV;
 
 	s_handle = (struct cam_buf_handle *)&buf_handle;
@@ -1259,7 +1259,7 @@ int xrisp_cbm_buf_need_release(void)
 {
 	int id = 0;
 
-	if (!cbm_avlid())
+	if (!cbm_valid())
 		return -ENODEV;
 	id = find_next_bit(g_cam_buf_mgr.bitmap, CBM_MAX_TABLE_LEN, 1);
 	XRISP_PR_INFO("get first buf id=%d", id);

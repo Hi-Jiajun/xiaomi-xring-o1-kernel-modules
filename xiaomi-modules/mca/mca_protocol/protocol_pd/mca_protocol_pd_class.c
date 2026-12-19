@@ -779,9 +779,14 @@ static int protocol_class_pps_adapter_get_max_power(void *data, unsigned int *ma
 	if (type != XM_CHARGER_TYPE_PPS && type != XM_CHARGER_TYPE_PD_VERIFY)
 		return 0;
 
-	protocol_class_pps_get_pwr_cap(NULL, &pwr_cap);
-	for (i = 0; i < pwr_cap.nums; i++)
-		power = max(power, pwr_cap.cap[i].max_power / 1000);
+	if (protocol_class_pps_get_pwr_cap(NULL, &pwr_cap) != 0 || pwr_cap.nums <= 0)
+		return 0;
+	for (i = 0; i < pwr_cap.nums && i < ADAPTER_CAP_MAX_NR; i++) {
+		if (pwr_cap.cap[i].max_power > 0)
+			power = max(power, pwr_cap.cap[i].max_power / 1000);
+	}
+	if (power <= 0)
+		return 0;
 
 	protocol_class_pps_adapter_get_adv_current(&pwr_cap, MCA_PPS_MAX_VOL_10V, &adv_curr);
 	mca_log_info("device_max_power: %d, max_power: %d, adv_curr: %d\n",
@@ -802,7 +807,7 @@ static int protocol_class_pps_adapter_get_max_power(void *data, unsigned int *ma
 		power = MCA_APDO_MAX_55W;
 	else if (power >= 50 && power < 55)
 		power = MCA_APDO_MAX_50W;
-	else // other such as 40W, we do not show the animaton below 50w
+	else if (type == XM_CHARGER_TYPE_PD_VERIFY) // other such as 40W, we do not show the animaton below 50w
 		power = MCA_APDO_MAX_33W;
 
 	*max_power = min(power, device_max_power);
@@ -912,8 +917,8 @@ static ssize_t pd_class_sysfs_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count);
 
 static struct mca_sysfs_attr_info pd_class_sysfs_field_tbl[] = {
-	mca_sysfs_attr_ro(pd_class_sysfs, 0440, PD_PROP_CC_ORIENTATION, cc_orientation),
-	mca_sysfs_attr_ro(pd_class_sysfs, 0440, PD_PROP_APDO_MAX, apdo_max),
+	mca_sysfs_attr_ro(pd_class_sysfs, 0444, PD_PROP_CC_ORIENTATION, cc_orientation),
+	mca_sysfs_attr_ro(pd_class_sysfs, 0444, PD_PROP_APDO_MAX, apdo_max),
 	mca_sysfs_attr_ro(pd_class_sysfs, 0440, PD_PROP_HAS_DP, has_dp),
 	mca_sysfs_attr_ro(pd_class_sysfs, 0440, PD_PROP_CID_STATUS, cid_status),
 	mca_sysfs_attr_ro(pd_class_sysfs, 0440, PD_PROP_OTG_UI_SUPPORT, otg_ui_support),

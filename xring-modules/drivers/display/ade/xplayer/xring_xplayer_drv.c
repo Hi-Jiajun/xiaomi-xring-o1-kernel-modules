@@ -24,12 +24,22 @@
 #include <linux/cdev.h>
 #include <linux/dma-buf.h>
 #include <linux/slab.h>
+#include <linux/limits.h>
 #include <linux/uaccess.h>
 #include <display/xring_xplayer_uapi.h>
 #include "xring_xplayer_drv.h"
 
 #define WFD_SOURCE_FIFO_SIZE 16
 #define XPLAYER_VALID_FLAGS (XPLAYER_FLAG_SINK | XPLAYER_FLAG_SOURCE | XPLAYER_FLAG_EVENT)
+
+_Static_assert(XPLAYER_TEST_BUF_FD == 0x40085807U,
+		"XPLAYER_TEST_BUF_FD must match OS4 0x40085807");
+_Static_assert(sizeof(struct xplayer_iommu_format_info) == 16,
+		"xplayer_iommu_format_info ABI size mismatch");
+_Static_assert(offsetof(struct xplayer_iommu_format_info, is_afbc) == 12,
+		"xplayer_iommu_format_info.is_afbc offset mismatch");
+_Static_assert(sizeof(struct xplayer_info) == 32,
+		"xplayer_info ABI size mismatch");
 
 static struct platform_device *g_xplayer_device;
 static DEFINE_SPINLOCK(g_xplayer_lock);
@@ -86,6 +96,11 @@ static void xplayer_sink_work(struct work_struct *arg)
 			dma_buf_put(buf);
 		return;
 	}
+	if (tlb_index < 0 || tlb_index >= XPLAYER_WFD_TLB_MAX) {
+		XRING_XPLAYER_ERR("invalid tlb_index %d", tlb_index);
+		dma_buf_put(buf);
+		return;
+	}
 
 	attach = dma_buf_attach(buf, &priv->pdev->dev);
 	if (IS_ERR(attach)) {
@@ -132,6 +147,11 @@ static int xplayer_slice_init(struct xplayer_data *priv, uint32_t flags)
 		return -ENODEV;
 	if (flags == 0U || (flags & ~XPLAYER_VALID_FLAGS) != 0U)
 		return -EINVAL;
+	if ((flags & (XPLAYER_FLAG_SINK | XPLAYER_FLAG_SOURCE)) ==
+	    (XPLAYER_FLAG_SINK | XPLAYER_FLAG_SOURCE)) {
+		XRING_XPLAYER_WARN("source and sink can't be opened at the same time");
+		return -EINVAL;
+	}
 
 	mutex_lock(&priv->state_lock);
 	if (priv->removing) {
@@ -276,6 +296,14 @@ static int xring_xplayer_open(struct inode *inode, struct file *filp)
 		xplayer_put_priv(priv);
 		return -EBUSY;
 	}
+	mutex_lock(&priv->state_lock);
+	if (priv->removing) {
+		mutex_unlock(&priv->state_lock);
+		atomic_set(&priv->unique_opened, 0);
+		xplayer_put_priv(priv);
+		return -ENODEV;
+	}
+	mutex_unlock(&priv->state_lock);
 
 	filp->private_data = priv;
 
@@ -305,6 +333,75 @@ static int xring_xplayer_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+static int xplayer_test_buf_fd(struct xplayer_data *priv, uint64_t arg)
+{
+	struct xplayer_iommu_format_info iommu_info;
+	struct dma_buf *buf;
+	int tlb_index = -1;
+	int fd;
+	int ret;
+
+	if (!priv)
+		return -ENODEV;
+
+	mutex_lock(&priv->state_lock);
+	if (priv->removing) {
+		mutex_unlock(&priv->state_lock);
+		return -ENODEV;
+	}
+	if (priv->flags == 0U) {
+		mutex_unlock(&priv->state_lock);
+		XRING_XPLAYER_ERR("xplayer not initialized");
+		return -EINVAL;
+	}
+	if (!(priv->flags & XPLAYER_FLAG_SINK) || (priv->flags & XPLAYER_FLAG_SOURCE)) {
+		mutex_unlock(&priv->state_lock);
+		XRING_XPLAYER_ERR("xplayer source can't test buf fd");
+		return -EINVAL;
+	}
+	mutex_unlock(&priv->state_lock);
+
+	if ((arg >> 33) != 0ULL) {
+		XRING_XPLAYER_ERR("invalid reserved bits in test buf fd arg");
+		return -EINVAL;
+	}
+
+	fd = (int)(arg & 0xffffffffULL);
+	if (fd < 0) {
+		XRING_XPLAYER_ERR("invalid dma_buf fd %d", fd);
+		return -EBADF;
+	}
+
+	buf = dma_buf_get(fd);
+	if (IS_ERR_OR_NULL(buf)) {
+		ret = IS_ERR(buf) ? (int)PTR_ERR(buf) : -EINVAL;
+		XRING_XPLAYER_ERR("dma_buf_get failed, fd %d", fd);
+		return ret;
+	}
+
+	memset(&iommu_info, 0, sizeof(iommu_info));
+	iommu_info.is_afbc = ((arg >> 32) & 1ULL) != 0ULL;
+
+	mutex_lock(&priv->state_lock);
+	if (priv->removing) {
+		XRING_XPLAYER_WARN("xplayer removing during test buf fd");
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (!(priv->flags & XPLAYER_FLAG_SINK) || (priv->flags & XPLAYER_FLAG_SOURCE)) {
+		XRING_XPLAYER_WARN("xplayer sink closed during test buf fd");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	dpu_wfd_sink_get_tlb_index(&tlb_index);
+	ret = xplayer_sink_enqueue_buf(priv, buf, tlb_index, &iommu_info);
+
+out_unlock:
+	mutex_unlock(&priv->state_lock);
+	dma_buf_put(buf);
+	return ret;
+}
+
 static long xring_xplayer_ioctl(struct file *filp, uint32_t cmd, unsigned long arg)
 {
 	struct xplayer_data *priv;
@@ -317,15 +414,29 @@ static long xring_xplayer_ioctl(struct file *filp, uint32_t cmd, unsigned long a
 
 	switch (cmd) {
 	case XPLAYER_SLICE_INIT:
+		if (arg > U32_MAX) {
+			XRING_XPLAYER_ERR("invalid slice init flags overflow");
+			return -EINVAL;
+		}
 		return xplayer_slice_init(priv, (uint32_t)arg);
 	case XPLAYER_SLICE_DEINIT:
 		xplayer_slice_deinit(priv, false);
 		break;
 	case XPLAYER_SLICE_PRESENT_INDEX:
-		if (READ_ONCE(priv->removing))
+		if (arg > U8_MAX) {
+			XRING_XPLAYER_ERR("invalid present index overflow");
+			return -EINVAL;
+		}
+		mutex_lock(&priv->state_lock);
+		if (priv->removing) {
+			mutex_unlock(&priv->state_lock);
 			return -ENODEV;
+		}
 		dpu_wfd_sink_set_present_index((u8)arg);
+		mutex_unlock(&priv->state_lock);
 		break;
+	case XPLAYER_TEST_BUF_FD:
+		return xplayer_test_buf_fd(priv, (uint64_t)arg);
 	default:
 		XRING_XPLAYER_WARN("unknown cmd, check it! cmd is %u", cmd);
 		ret = -ENOTTY;
@@ -398,6 +509,13 @@ static ssize_t xring_xplayer_read(struct file *filp, char __user *buf, size_t le
 	if (tmp.info.type == XPLAYER_INFO_ENC_SLICE) {
 		if (!tmp.buf)
 			return -EINVAL;
+		tmp.info.slice_info.fd = -1;
+		if (copy_to_user((struct xplayer_info __user *)buf, &tmp.info,
+				sizeof(struct xplayer_info))) {
+			dma_buf_put(tmp.buf);
+			XRING_XPLAYER_ERR("copy to user precheck failed");
+			return -EFAULT;
+		}
 		fd = dma_buf_fd(tmp.buf, O_CLOEXEC);
 		if (fd < 0) {
 			dma_buf_put(tmp.buf);
@@ -415,6 +533,9 @@ static ssize_t xring_xplayer_read(struct file *filp, char __user *buf, size_t le
 	ret = copy_to_user((struct xplayer_info __user *)buf, &tmp.info,
 			sizeof(struct xplayer_info));
 	if (ret) {
+		if (tmp.info.type == XPLAYER_INFO_ENC_SLICE)
+			XRING_XPLAYER_WARN("copy to user faulted after fd %d install",
+					tmp.info.slice_info.fd);
 		XRING_XPLAYER_ERR("copy to user failed ret:%d", ret);
 		return -EFAULT;
 	}
@@ -569,28 +690,41 @@ static struct platform_driver xring_xplayer_driver = {
 
 int xplayer_drv_register(void)
 {
+	struct platform_device *pdev;
+	struct xplayer_data *probed;
 	int ret;
 
 	XRING_XPLAYER_DBG("enter");
 
-	g_xplayer_device = platform_device_alloc("xplayer", -1);
-	xplayer_check_and_return(!g_xplayer_device, -ENOMEM, "Failed to allocate device for xplayer");
+	pdev = platform_device_alloc("xplayer", -1);
+	xplayer_check_and_return(!pdev, -ENOMEM, "Failed to allocate device for xplayer");
+	WRITE_ONCE(g_xplayer_device, pdev);
 
-	ret = platform_device_add(g_xplayer_device);
+	ret = platform_device_add(pdev);
 	if (ret != 0) {
 		XRING_XPLAYER_ERR("Failed to add xplayer device\n");
-		platform_device_put(g_xplayer_device);
-		g_xplayer_device = NULL;
+		WRITE_ONCE(g_xplayer_device, NULL);
+		platform_device_put(pdev);
 		return ret;
 	}
 
 	ret = platform_driver_register(&xring_xplayer_driver);
 	if (ret != 0) {
 		XRING_XPLAYER_ERR("xplayer register fail\n");
-		platform_device_unregister(g_xplayer_device);
-		g_xplayer_device = NULL;
+		WRITE_ONCE(g_xplayer_device, NULL);
+		platform_device_unregister(pdev);
 		return ret;
 	}
+
+	probed = xplayer_get_priv();
+	if (!probed) {
+		XRING_XPLAYER_ERR("xplayer probe did not bind\n");
+		platform_driver_unregister(&xring_xplayer_driver);
+		WRITE_ONCE(g_xplayer_device, NULL);
+		platform_device_unregister(pdev);
+		return -ENODEV;
+	}
+	xplayer_put_priv(probed);
 	XRING_XPLAYER_DBG("exit");
 
 	return 0;
@@ -598,16 +732,19 @@ int xplayer_drv_register(void)
 
 void xplayer_drv_unregister(void)
 {
+	struct platform_device *pdev;
+
 	XRING_XPLAYER_DBG("enter");
 	platform_driver_unregister(&xring_xplayer_driver);
-	if (g_xplayer_device) {
-		platform_device_unregister(g_xplayer_device);
-		g_xplayer_device = NULL;
+	pdev = READ_ONCE(g_xplayer_device);
+	if (pdev) {
+		WRITE_ONCE(g_xplayer_device, NULL);
+		platform_device_unregister(pdev);
 	}
 	XRING_XPLAYER_DBG("exit");
 }
 
 struct platform_device *xplayer_get_device(void)
 {
-	return g_xplayer_device;
+	return READ_ONCE(g_xplayer_device);
 }

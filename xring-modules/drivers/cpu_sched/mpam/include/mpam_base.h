@@ -78,6 +78,8 @@ union mpam_error_state {
 	u64 reg;
 };
 
+struct mpam_partid_kobj;
+
 struct mpam_msc {
 	int id;
 	struct platform_device *pdev;
@@ -106,6 +108,9 @@ struct mpam_msc {
 	int err_irq;
 	bool probed;
 	bool config_lock;
+
+	struct mpam_partid_kobj **partid_kobjs;
+	u32 partid_kobj_cnt;
 };
 
 #define mpam_msc_dev(x) (&x->pdev->dev)

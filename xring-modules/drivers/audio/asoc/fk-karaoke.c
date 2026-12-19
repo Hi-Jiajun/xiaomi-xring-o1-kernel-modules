@@ -38,7 +38,7 @@
 #include "../common/fk-audio-log.h"
 #include "fk-karaoke.h"
 
-#define DRV_NAME "fk-karaoke"
+#define DRV_NAME "xr-karaoke"
 
 #define PLAYBACK_MIN_NUM_PERIODS    2
 #define PLAYBACK_MAX_NUM_PERIODS    8
@@ -407,7 +407,7 @@ MODULE_DEVICE_TABLE(of, fk_karaoke_dt_match);
 
 static struct platform_driver fk_karaoke_driver = {
 	.driver = {
-		.name = "fk-karaoke",
+		.name = "xr-karaoke",
 		.owner = THIS_MODULE,
 		.of_match_table = fk_karaoke_dt_match,
 		.suppress_bind_attrs = true,

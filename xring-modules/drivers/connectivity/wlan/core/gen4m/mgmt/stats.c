@@ -318,7 +318,7 @@ static void statsParseARPInfo(void *pvPacket, uint8_t *pucArp,
 		GLUE_SET_INDEPENDENT_PKT(pvPacket, TRUE);
 		GLUE_SET_PKT_FLAG(pvPacket, ENUM_PKT_ARP);
 		if (u2OpCode == ARP_OPERATION_REQUEST)
-			DBGLOG(RX, INFO,
+			DBGLOG(RX, TRACE,
 			   "<RX> ARP Req DA=" MACSTR
 			   " SRC MAC/IP[" MACSTR "]/[" IPV4STR
 			   "], TAR MAC/IP[" MACSTR "]/[" IPV4STR "], SeqNo: %d",
@@ -329,7 +329,7 @@ static void statsParseARPInfo(void *pvPacket, uint8_t *pucArp,
 			   IPV4TOSTR(prArp->aucTargetIPaddr),
 			   u2SSN);
 		else if (u2OpCode == ARP_OPERATION_RESPONSE)
-			DBGLOG(RX, INFO,
+			DBGLOG(RX, TRACE,
 			   "<RX> ARP Rsp DA=" MACSTR
 			   " SRC MAC/IP[" MACSTR "]/[" IPV4STR
 			   "], TAR MAC/IP[" MACSTR "]/[" IPV4STR "], SeqNo: %d",
@@ -340,7 +340,7 @@ static void statsParseARPInfo(void *pvPacket, uint8_t *pucArp,
 			   IPV4TOSTR(prArp->aucTargetIPaddr),
 			   u2SSN);
 	} else { /* EVENT_TX */
-		DBGLOG(TX, INFO,
+		DBGLOG(TX, TRACE,
 			"<TX> ARP %s DA=" MACSTR
 			" SRC MAC/IP[" MACSTR "]/[" IPV4STR
 			"], TAR MAC/IP[" MACSTR "]/[" IPV4STR "], SeqNo: %d\n",
@@ -716,7 +716,7 @@ static void statsParseIPV6Info(void *pvPacket, uint8_t *pucIPv6,
 			switch (ucIpv6UDPSrcPort) {
 			case IPV6_UDP_PORT_DHCPC:
 			case IPV6_UDP_PORT_DHCPS:
-				DBGLOG(RX, INFO,
+				DBGLOG(RX, TRACE,
 				       "<RX><IPv6> DHCP packet SSN:%u\n",
 				       u2SSN);
 				GLUE_SET_INDEPENDENT_PKT(pvPacket, TRUE);
@@ -744,11 +744,11 @@ static void statsParseIPV6Info(void *pvPacket, uint8_t *pucIPv6,
 	case IPV6_PROTOCOL_HOP_BY_HOP:
 		if (eventType == EVENT_RX) {
 			GLUE_SET_INDEPENDENT_PKT(pvPacket, TRUE);
-			DBGLOG_LIMITED(RX, INFO,
+			DBGLOG_LIMITED(RX, TRACE,
 				       "<RX><IPv6> hop-by-hop packet, SSN:%u\n",
 				       u2SSN);
 		} else { /* EVENT_TX */
-			DBGLOG_LIMITED(TX, INFO,
+			DBGLOG_LIMITED(TX, TRACE,
 				       "<TX><IPv6> hop-by-hop packet\n");
 		}
 		break;

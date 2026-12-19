@@ -91,6 +91,7 @@ struct hif_ops {
 	int (*trb_process)(void *dev, struct sk_buff *skb);
 	void (*fsm_state_listener)(struct mtk_fsm_param *param, struct mtk_ctrl_trans *trans);
 	void (*dump)(struct mtk_ctrl_trans *trans);
+	int (*get_tx_budget)(void *dev, struct virtq *vq);
 };
 
 struct mtk_ctrl_trans {

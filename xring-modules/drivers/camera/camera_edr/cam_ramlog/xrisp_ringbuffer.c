@@ -371,7 +371,7 @@ static int desc_read_finalized_seq(struct lrb_desc_ring *desc_ring,
 static int lrb_read(struct ramlog_ringbuffer *rb, u64 seq,
 		    struct lrb_record *r, unsigned int *line_count)
 {
-	if (atomic_read(&rproc_stop) == 1)
+	if (atomic_read(&rproc_stop) == 1 || !rb)
 		return -ENXIO;
 
 	struct lrb_desc_ring *desc_ring = &rb->desc_ring;
@@ -422,17 +422,21 @@ static int lrb_read(struct ramlog_ringbuffer *rb, u64 seq,
 /* Get the sequence number of the tail descriptor. */
 static u64 lrb_first_seq(struct ramlog_ringbuffer *rb)
 {
-	struct lrb_desc_ring *desc_ring = &rb->desc_ring;
+	struct lrb_desc_ring *desc_ring;
 	enum desc_state d_state;
 	struct lrb_desc desc;
 	unsigned long start_id;
 	u64 seq = 0;
 
-	for (;;) {
-		start_id = rb->desc_ring.tail_id;
+	if (atomic_read(&rproc_stop) == 1 || !atomic_read(&ramlog_init_done) || !rb)
+		return 0;
 
-		if (atomic_read(&rproc_stop) == 1)
+	desc_ring = &rb->desc_ring;
+	for (;;) {
+		if (atomic_read(&rproc_stop) == 1 || !atomic_read(&ramlog_init_done))
 			break;
+
+		start_id = desc_ring->tail_id;
 
 		if (DESC_ID_PREV_WRAP(desc_ring, desc_ring->head_id + 1)
 				== desc_ring->tail_id) {
@@ -474,12 +478,12 @@ static bool _lrb_read_valid(struct ramlog_ringbuffer *rb, u64 *seq,
 	u64 tail_seq;
 	int err;
 
+	if (atomic_read(&rproc_stop) == 1)
+		return false;
 	if (rb == NULL) {
 		ramlog_info("rb is null, return");
 		return false;
 	}
-	if (atomic_read(&rproc_stop) == 1)
-		return false;
 	while ((err = lrb_read(rb, *seq, r, line_count))) {
 		if (signal_pending(current) && check_and_handle_signals(current)) {
 			ramlog_info("receive signal, exit lrb read");
@@ -579,6 +583,9 @@ bool lrb_read_valid_info(struct ramlog_ringbuffer *rb, u64 seq,
 {
 	struct lrb_record r;
 
+	if (atomic_read(&rproc_stop) == 1 || !rb)
+		return false;
+
 	lrb_rec_init_rd(&r, info, NULL, 0);
 
 	return _lrb_read_valid(rb, &seq, &r, line_count);
@@ -624,11 +631,15 @@ u64 lrb_first_valid_seq(struct ramlog_ringbuffer *rb)
  */
 u64 lrb_next_seq(struct ramlog_ringbuffer *rb)
 {
-	struct lrb_desc_ring *desc_ring = &rb->desc_ring;
+	struct lrb_desc_ring *desc_ring;
 	enum desc_state d_state;
 	unsigned long id;
 	u64 seq;
 
+	if (atomic_read(&rproc_stop) == 1 || !rb)
+		return 0;
+
+	desc_ring = &rb->desc_ring;
 	/* Check if the cached @id still points to a valid @seq. */
 	id = desc_ring->last_finalized_id;
 	d_state = desc_read(desc_ring, id, NULL, &seq, NULL);
@@ -665,16 +676,20 @@ u64 lrb_next_seq(struct ramlog_ringbuffer *rb)
 
 u64 lrb_get_first_seq(struct ramlog_ringbuffer *rb)
 {
+	if (atomic_read(&rproc_stop) == 1 || !atomic_read(&ramlog_init_done) || !rb)
+		return 0;
+
 	ramlog_info("head_id:0x%lx, tail_id:0x%lx, last_finalized_id:0x%lx\n",
 			rb->desc_ring.head_id, rb->desc_ring.tail_id,
 			rb->desc_ring.last_finalized_id);
+	if (atomic_read(&rproc_stop) == 1 || !atomic_read(&ramlog_init_done))
+		return 0;
 	if (rb->reset_flag && !rb->ack_flag) {
 		rb->ack_flag = 1;
 		ramlog_info("ISP reset occur, set syslog_seq to 0\n");
 		return 0;
-	} else {
-		return lrb_first_seq(rb);
 	}
+	return lrb_first_seq(rb);
 }
 
 /*

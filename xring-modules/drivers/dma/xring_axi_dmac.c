@@ -667,7 +667,7 @@ static int dw_axi_dma_set_hw_desc(struct axi_dma_chan *chan,
 	dev_dbg(chan2dev(chan), "%s, mem_width:0x%08x\n",
 		axi_chan_name(chan), mem_width);
 
-	if (!IS_ALIGNED(mem_addr, XR_MEM_DEV_ADDR_ALIGN_BYTE)) {
+	if (!IS_ALIGNED(mem_addr, BIT(mem_width))) {
 		dev_err(chan->chip->dev, "invalid buffer alignment\n");
 		return -EINVAL;
 	}

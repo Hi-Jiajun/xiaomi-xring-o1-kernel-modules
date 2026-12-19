@@ -26,6 +26,9 @@
 #include "gl_wext.h"
 #include "gl_cfg80211.h"
 #include "precomp.h"
+#ifdef MT6639
+#include "mt6639.h"
+#endif
 #if ((CFG_SUPPORT_AGPS_ASSIST) || (CFG_VOLT_INFO == 1))
 #include "gl_kal.h"
 #endif
@@ -109,6 +112,91 @@ uint8_t g_aucNvram[MAX_CFG_FILE_WIFI_REC_SIZE];
 uint8_t g_aucNvram_OnlyPreCal[MAX_CFG_FILE_WIFI_RECAL_SIZE];
 #if CFG_SUPPORT_XONVRAM
 struct XO_CFG_PARAM_STRUCT g_rXonvCfg;
+static DEFINE_MUTEX(g_XonvCfgMutex);
+
+uint32_t wlanGetXonvMaxLen(void)
+{
+	uint32_t u4Max = (uint32_t)sizeof(g_rXonvCfg.aucData);
+
+#if CFG_SUPPORT_CONNAC3X
+	{
+		struct mt66xx_chip_info *prChipInfo = NULL;
+
+#ifdef CONNAC3X_PLAT_CFG_SIZE
+		if ((uint32_t)CONNAC3X_PLAT_CFG_SIZE > 0U &&
+		    (uint32_t)CONNAC3X_PLAT_CFG_SIZE < u4Max)
+			u4Max = (uint32_t)CONNAC3X_PLAT_CFG_SIZE;
+#endif
+		glGetChipInfo((void **)&prChipInfo);
+		if (prChipInfo != NULL &&
+		    prChipInfo->rPlatcfgInfraSysram.size > 0U &&
+		    prChipInfo->rPlatcfgInfraSysram.size < u4Max)
+			u4Max = prChipInfo->rPlatcfgInfraSysram.size;
+	}
+#endif
+	if (u4Max > 0xFFFFU)
+		u4Max = 0xFFFFU;
+	return u4Max;
+}
+
+static uint16_t wlanGetXonvCfgLenLockedSafe(void)
+{
+	uint16_t u2Len;
+
+	mutex_lock(&g_XonvCfgMutex);
+	u2Len = g_rXonvCfg.u2DataLen;
+	mutex_unlock(&g_XonvCfgMutex);
+	return u2Len;
+}
+
+int wlanReadXonvCfgSnapshot(const struct XO_CFG_PARAM_STRUCT *prXo,
+	struct XO_CFG_PARAM_STRUCT *prOut)
+{
+	uint32_t u4Max;
+
+	if (prOut == NULL)
+		return -EINVAL;
+
+	kalMemZero(prOut, sizeof(*prOut));
+	if (prXo == NULL)
+		return 0;
+
+	if (prXo == &g_rXonvCfg) {
+		mutex_lock(&g_XonvCfgMutex);
+		*prOut = g_rXonvCfg;
+		mutex_unlock(&g_XonvCfgMutex);
+	} else {
+		*prOut = *prXo;
+	}
+
+	u4Max = wlanGetXonvMaxLen();
+	if (prOut->u2DataLen > sizeof(prOut->aucData) ||
+	    (uint32_t)prOut->u2DataLen > u4Max) {
+		kalMemZero(prOut, sizeof(*prOut));
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int wlanCommitXonvCfg(const uint8_t *pucData, size_t u4Len)
+{
+	struct XO_CFG_PARAM_STRUCT rNext;
+	uint32_t u4Max = wlanGetXonvMaxLen();
+
+	if (pucData == NULL || u4Len == 0)
+		return -EINVAL;
+	if (u4Len > sizeof(g_rXonvCfg.aucData) || u4Len > (size_t)u4Max)
+		return -EINVAL;
+
+	kalMemZero(&rNext, sizeof(rNext));
+	kalMemCopy(rNext.aucData, pucData, u4Len);
+	rNext.u2DataLen = (uint16_t)u4Len;
+
+	mutex_lock(&g_XonvCfgMutex);
+	g_rXonvCfg = rNext;
+	mutex_unlock(&g_XonvCfgMutex);
+	return 0;
+}
 #endif
 struct wireless_dev *gprWdev[KAL_AIS_NUM];
 #if CFG_MTK_ANDROID_WMT
@@ -174,6 +262,7 @@ MODULE_SUPPORTED_DEVICE(NIC_NAME);
 
 /* MODULE_LICENSE("MTK Propietary"); */
 MODULE_LICENSE("Dual BSD/GPL");
+MODULE_VERSION("mt6639-r2");
 
 #ifdef CFG_DRIVER_INF_NAME_CHANGE
 char *gprifnamesta = "";
@@ -2583,21 +2672,28 @@ static void glLoadNvram(struct GLUE_INFO *prGlueInfo,
 	prNvramSettings = prRegInfo->prNvramSettings;
 
 #if CFG_SUPPORT_XONVRAM
-	if (gprifnamexonv != NULL) {
+	if (gprifnamexonv != NULL && gprifnamexonv[0] != '\0') {
 		err = request_firmware(&fw, gprifnamexonv, prGlueInfo->prDev);
-		if (!err) {
+		if (!err && fw != NULL) {
 			DBGLOG(INIT, INFO,
-				"Find xo nvram : %s by insmod data:0x%p,size:%lu\n",
+				"Find xo nvram : %s by insmod data:0x%p,size:%zu\n",
 				gprifnamexonv,
 				fw->data,
 				fw->size);
 
-			if ((fw->size > 0)
-				&& (fw->size <= sizeof(g_rXonvCfg.aucData))) {
-				kalMemCopy(g_rXonvCfg.aucData,
-					fw->data, fw->size);
+			if (wlanCommitXonvCfg(fw->data, fw->size) != 0) {
+				DBGLOG(INIT, ERROR,
+					"Reject invalid xo nvram %s (size=%zu max=%u); retain len=%u\n",
+					gprifnamexonv,
+					fw->size,
+					wlanGetXonvMaxLen(),
+					wlanGetXonvCfgLenLockedSafe());
 			}
 			release_firmware(fw);
+		} else if (!err) {
+			DBGLOG(INIT, ERROR,
+				"Invalid NULL firmware for xo nvram %s; retain len=%u\n",
+				gprifnamexonv, wlanGetXonvCfgLenLockedSafe());
 		}
 	}
 	prRegInfo->prXonvCfg = &g_rXonvCfg;
@@ -4740,28 +4836,42 @@ static uint8_t wlanXonvBufHandler(void *ctx,
 	}
 
 #if CFG_SUPPORT_XONVRAM
-	DBGLOG(INIT, INFO, "buf = %p, length = %u\n", buf, length);
-	if (buf == NULL || length <= 0) {
-		ret = -EFAULT;
-		goto out;
-	}
+	{
+		uint8_t aucXonvTmp[sizeof(g_rXonvCfg.aucData)];
+		uint32_t u4Max = wlanGetXonvMaxLen();
 
-	if (length > sizeof(g_rXonvCfg.aucData)) {
-		DBGLOG(INIT, ERROR, "is over nvrm size %zu\n",
-			sizeof(g_rXonvCfg.aucData));
-		ret = -EINVAL;
-		goto out;
-	}
+		DBGLOG(INIT, INFO, "buf = %p, length = %u\n", buf, length);
+		if (buf == NULL || length == 0) {
+			ret = -EFAULT;
+			goto out;
+		}
 
-	kalMemZero(&g_rXonvCfg.aucData, sizeof(g_rXonvCfg.aucData));
-	if (copy_from_user(g_rXonvCfg.aucData, buf, length)) {
-		DBGLOG(INIT, ERROR, "copy xo nvram fail\n");
-		ret = -EINVAL;
-		goto out;
-	}
-	g_rXonvCfg.u2DataLen = length;
+		if ((uint32_t)length > u4Max ||
+		    length > sizeof(g_rXonvCfg.aucData)) {
+			DBGLOG(INIT, ERROR, "is over xonv plat max size %u\n",
+				u4Max);
+			ret = -EINVAL;
+			goto out;
+		}
 
-	DBGLOG(INIT, INFO, "Copy %d bytes from xo nvram\n", length);
+		if (copy_from_user(aucXonvTmp, buf, length)) {
+			DBGLOG(INIT, ERROR,
+				"copy xo nvram fail; retain len=%u\n",
+				wlanGetXonvCfgLenLockedSafe());
+			ret = -EFAULT;
+			goto out;
+		}
+
+		ret = wlanCommitXonvCfg(aucXonvTmp, length);
+		if (ret != 0) {
+			DBGLOG(INIT, ERROR,
+				"commit xo nvram fail (%d); retain len=%u\n",
+				ret, wlanGetXonvCfgLenLockedSafe());
+			goto out;
+		}
+
+		DBGLOG(INIT, INFO, "Copy %u bytes from xo nvram\n", length);
+	}
 #endif
 out:
 	atomic_dec(&g_wlanFileBufActive);

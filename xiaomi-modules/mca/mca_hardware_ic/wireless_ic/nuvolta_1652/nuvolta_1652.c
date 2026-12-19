@@ -266,6 +266,35 @@ static bool nuvolta_1652_check_rx_ready(struct nuvolta_1652_chg *chip)
 	return nuvolta_1652_check_cmd_free(chip, REG_RX_REV_DATA5);
 }
 
+static int nuvolta_1652_read_rx_buf_locked(struct nuvolta_1652_chg *chip,
+	u16 addr, u8 *buf, int len)
+{
+	int ret;
+
+	if (!nuvolta_1652_check_rx_ready(chip))
+		return -EBUSY;
+
+	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
+	if (ret < 0)
+		return ret;
+
+	if (!nuvolta_1652_check_buffer_ready(chip))
+		return -EBUSY;
+
+	return rx1652_read_buffer(chip, buf, addr, len);
+}
+
+static int nuvolta_1652_read_rx_buf(struct nuvolta_1652_chg *chip,
+	u16 addr, u8 *buf, int len)
+{
+	int ret;
+
+	mutex_lock(&chip->data_transfer_lock);
+	ret = nuvolta_1652_read_rx_buf_locked(chip, addr, buf, len);
+	mutex_unlock(&chip->data_transfer_lock);
+	return ret;
+}
+
 static u8 nuvolta_1652_get_boot_fw_version(struct nuvolta_1652_chg *chip)
 {
 	if (chip->project_vendor == WLS_CHIP_VENDOR_FUDA1665)
@@ -1029,33 +1058,19 @@ static int nuvolta_1652_is_present(int *present, void *data)
 	return ret;
 }
 
-static int nuvolta_1652_get_cep_value(u8 *cep, void *data)
+static int nuvolta_1652_get_cep_value_locked(struct nuvolta_1652_chg *chip, u8 *cep)
 {
-	int ret = 0;
-	bool status = true;
-	u8 read_buf[128];
-	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
+	int ret;
+	u8 read_buf[30];
 
-	ret = nuvolta_1652_check_rx_ready(chip);
-	if (!ret)
-		return ret;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, 30);
+	ret = nuvolta_1652_read_rx_buf_locked(chip, RX_DATA_INFO, read_buf, sizeof(read_buf));
 	if (ret < 0)
 		return ret;
 
 	*cep = read_buf[10];
 	mca_log_info("cep: %d\n", *cep);
 
-	return ret;
+	return 0;
 }
 
 static int nuvolta_1652_enable_reverse_fod(bool enable, void *data)
@@ -1121,8 +1136,9 @@ static int nuvolta_1652_set_vout(int vout, void *data)
 	msleep(20);
 
 	if (chip->proc_data.parallel_charge == true) {
-		ret = nuvolta_1652_get_cep_value(&cep, chip);
-		if (ABS(cep) > ABS_CEP_VALUE) {
+		cep = 0;
+		ret = nuvolta_1652_get_cep_value_locked(chip, &cep);
+		if (ret == 0 && ABS(cep) > ABS_CEP_VALUE) {
 			mca_log_info("vol:%d ,cep %d, not set\n", vout, cep);
 			goto exit;
 		}
@@ -1171,7 +1187,6 @@ exit:
 static int nuvolta_1652_get_vout(int *vout, void *data)
 {
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 	u8 cep = 0;
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
@@ -1181,24 +1196,13 @@ static int nuvolta_1652_get_vout(int *vout, void *data)
 		return ret;
 	}
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return ret;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, I2C_READ_RX_BUF_LENGTH);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, I2C_READ_RX_BUF_LENGTH);
 	if (ret < 0)
 		return ret;
 
 	*vout = read_buf[GET_VOUT_SHIFT1] * 256 + read_buf[GET_VOUT_SHIFT0];
 	cep = read_buf[GET_CEP_SHIFT];
+	(void)cep;
 
 	mca_log_info("wls_get_vout: %d\n", *vout);
 
@@ -1208,7 +1212,6 @@ static int nuvolta_1652_get_vout(int *vout, void *data)
 static int nuvolta_1652_get_iout(int *iout, void *data)
 {
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
@@ -1218,19 +1221,7 @@ static int nuvolta_1652_get_iout(int *iout, void *data)
 		return ret;
 	}
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, I2C_READ_RX_BUF_LENGTH);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, I2C_READ_RX_BUF_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1244,7 +1235,6 @@ static int nuvolta_1652_get_iout(int *iout, void *data)
 static int nuvolta_1652_get_vrect(int *vrect, void *data)
 {
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
@@ -1254,19 +1244,7 @@ static int nuvolta_1652_get_vrect(int *vrect, void *data)
 		return ret;
 	}
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, I2C_READ_RX_BUF_LENGTH);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, I2C_READ_RX_BUF_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1279,7 +1257,6 @@ static int nuvolta_1652_get_vrect(int *vrect, void *data)
 static int nuvolta_1652_get_temp(int *temp, void *data)
 {
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
@@ -1289,19 +1266,7 @@ static int nuvolta_1652_get_temp(int *temp, void *data)
 		return ret;
 	}
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, I2C_READ_RX_BUF_LENGTH);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, I2C_READ_RX_BUF_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1329,7 +1294,6 @@ static int nuvolta_1652_get_tx_adapter_by_i2c(int *adapter, void *data)
 {
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[40];
 
 	if (!chip->proc_data.power_good_flag) {
@@ -1337,19 +1301,7 @@ static int nuvolta_1652_get_tx_adapter_by_i2c(int *adapter, void *data)
 		return ret;
 	}
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return -1;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return -1;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, RX_AUTH_DATA_LENGTH);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, RX_AUTH_DATA_LENGTH);
 	if (ret < 0)
 		return ret;
 	/*  adapter type */
@@ -1416,24 +1368,13 @@ static int nuvolta_1652_get_rx_int_flag(int *int_flag, void *data)
 static int nuvolta_1652_get_rx_power_mode(u8 *power_mode, void *data)
 {
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
-
 	u8 read_buf[5] = {0};
-	bool status = true;
 	int ret = 0;
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return -1;
+	if (!chip->proc_data.power_good_flag)
+		return -ENODEV;
 
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return -1;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, 5);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, 5);
 	if (ret < 0)
 		return ret;
 
@@ -1448,24 +1389,13 @@ static int nuvolta_1652_get_rx_power_mode(u8 *power_mode, void *data)
 static int nuvolta_1652_get_tx_max_power(u8 *max_power, void *data)
 {
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
-
 	u8 read_buf[6] = {0};
-	bool status = true;
 	int ret = 0;
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return -1;
+	if (!chip->proc_data.power_good_flag)
+		return -ENODEV;
 
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return -1;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, 6);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, 6);
 	if (ret < 0)
 		return ret;
 
@@ -1479,26 +1409,21 @@ static int nuvolta_1652_get_auth_value(int *value, void *data)
 {
 	u8 read_buf[RX_AUTH_DATA_LENGTH];
 	u8 auth_data = 0;
-	bool status = true;
 	int ret = 0;
 
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return auth_data;
+	mutex_lock(&chip->data_transfer_lock);
+	if (!chip->proc_data.power_good_flag) {
+		mutex_unlock(&chip->data_transfer_lock);
+		return -ENODEV;
+	}
 
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return auth_data;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return auth_data;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, RX_AUTH_DATA_LENGTH);
-	if (ret < 0)
-		return auth_data;
+	ret = nuvolta_1652_read_rx_buf_locked(chip, RX_DATA_INFO, read_buf, RX_AUTH_DATA_LENGTH);
+	if (ret < 0) {
+		mutex_unlock(&chip->data_transfer_lock);
+		return ret;
+	}
 
 	auth_data = read_buf[8];
 	mca_log_info("auth_data = 0x%x\n", auth_data);
@@ -1519,13 +1444,14 @@ static int nuvolta_1652_get_auth_value(int *value, void *data)
 		chip->proc_data.uuid[3] = read_buf[UUID3_SHIFT];
 	}
 
-	*value = auth_data;
-
 	mca_log_info("tx_id_l: 0x%x, tx_id_h: 0x%x\n",
 		chip->proc_data.epp_tx_id_l, chip->proc_data.epp_tx_id_h);
 	mca_log_info("adapter type: %d\n", chip->proc_data.adapter_type);
 	mca_log_info("uuid: 0x%x, 0x%x, 0x%x, 0x%x\n",
 		chip->proc_data.uuid[0], chip->proc_data.uuid[1], chip->proc_data.uuid[2], chip->proc_data.uuid[3]);
+	mutex_unlock(&chip->data_transfer_lock);
+
+	*value = auth_data;
 
 	return 0;
 }
@@ -1768,28 +1694,24 @@ static int nuvolta_1652_get_rx_fastcharge_status(u8 *fc_flag, void *data)
 {
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 	u8 fastchg_result = 0;
-	bool status = true;
 	int ret = 0;
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return fastchg_result;
+	mutex_lock(&chip->data_transfer_lock);
+	if (!chip->proc_data.power_good_flag) {
+		mutex_unlock(&chip->data_transfer_lock);
+		return -ENODEV;
+	}
 
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return fastchg_result;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return fastchg_result;
-
-	ret = rx1652_read(chip, &fastchg_result, RX_FASTCHG_RESULT);
-	if (ret < 0)
-		return fastchg_result;
-
-	*fc_flag = fastchg_result;
+	ret = nuvolta_1652_read_rx_buf_locked(chip, RX_FASTCHG_RESULT, &fastchg_result, 1);
+	if (ret < 0) {
+		mutex_unlock(&chip->data_transfer_lock);
+		return ret;
+	}
 
 	chip->proc_data.fc_flag = fastchg_result;
+	mutex_unlock(&chip->data_transfer_lock);
+
+	*fc_flag = fastchg_result;
 
 	mca_log_info("fastch result: %d\n", *fc_flag);
 
@@ -1805,19 +1727,7 @@ static int nuvolta_1652_receive_transparent_data(u8 *rcv_value, int buff_len,
 	int i;
 	u8 rsp_len = 0;
 
-	ret = nuvolta_1652_check_rx_ready(chip);
-	if (!ret)
-		return -1;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return -1;
-
-	ret = nuvolta_1652_check_buffer_ready(chip);
-	if (!ret)
-		return -1;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, RECEIVE_DATA_MAX_COUNT);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, RECEIVE_DATA_MAX_COUNT);
 	if (ret < 0)
 		return ret;
 
@@ -1900,19 +1810,10 @@ static int nuvolta_1652_rcv_product_test_cmd(u8 *rev_data, int *length, void *da
 	u8 max_data_length = 15;
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
-	ret = nuvolta_1652_check_rx_ready(chip);
-	if (ret < 0)
-		return ret;
+	if (!chip->proc_data.power_good_flag)
+		return -ENODEV;
 
-	ret = rx1652_write(chip, 0x88, 0x0062);
-	if (ret < 0)
-		return ret;
-
-	ret = nuvolta_1652_check_buffer_ready(chip);
-	if (!ret)
-		return ret;
-
-	ret = rx1652_read_buffer(chip, read_buf, (0x1200 + 0x38), 16);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO + 0x38, read_buf, sizeof(read_buf));
 	if (ret < 0)
 		return ret;
 
@@ -1937,8 +1838,8 @@ static int nuvolta_1652_process_factory_cmd(u8 cmd, void *data)
 	u8 send_data[8];
 	u8 data_h;
 	u8 data_l;
-	int rx_iout;
-	int rx_vout;
+	int rx_iout = 0;
+	int rx_vout = 0;
 	u8 index = 0;
 
 	switch (cmd) {
@@ -2019,23 +1920,11 @@ static int nuvolta_1652_get_ss_voltage(int *ss_voltage, void *data)
 		return ret;
 	}
 
-	ret = nuvolta_1652_check_rx_ready(chip);
-	if (!ret)
-		return -1;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_SS_VOLTAGE, read_buf, 2);
 	if (ret < 0) {
 		*ss_voltage = 0;
-		return -1;
-	}
-
-	ret = nuvolta_1652_check_buffer_ready(chip);
-	if (!ret)
-		return -1;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_SS_VOLTAGE, 2);
-	if (ret < 0)
 		return ret;
+	}
 
 	*ss_voltage = ((int)read_buf[1] << 8) + (int)read_buf[0];
 	chip->proc_data.ss_voltage = *ss_voltage;
@@ -2220,25 +2109,12 @@ static int nuvolta_1652_check_firmware_state(bool *update, void *data)
 {
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 
 	if (!chip->proc_data.power_good_flag)
 		return -1;
 
-	ret = nuvolta_1652_check_rx_ready(chip);
-	if (!ret)
-		goto err;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		goto err;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, 30);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, 30);
 	if (ret < 0)
 		goto err;
 
@@ -2428,23 +2304,10 @@ static int nuvolta_1652_get_debug_fod_type(WLS_DEBUG_SET_FOD_TYPE *type, void *d
 static int nuvolta_1652_get_trx_isense(int *isense, void *data)
 {
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return ret;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, RECEIVE_DATA_MAX_COUNT);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, RECEIVE_DATA_MAX_COUNT);
 	if (ret < 0)
 		return ret;
 
@@ -2458,23 +2321,10 @@ static int nuvolta_1652_get_trx_isense(int *isense, void *data)
 static int nuvolta_1652_get_trx_vrect(int *vrect, void *data)
 {
 	int ret = 0;
-	bool status = true;
 	u8 read_buf[128];
 	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 
-	status = nuvolta_1652_check_rx_ready(chip);
-	if (!status)
-		return ret;
-
-	ret = rx1652_write(chip, RX_CMD_START_READ, REG_RX_INT_2);
-	if (ret < 0)
-		return ret;
-
-	status = nuvolta_1652_check_buffer_ready(chip);
-	if (!status)
-		return 0;
-
-	ret = rx1652_read_buffer(chip, read_buf, RX_DATA_INFO, RECEIVE_DATA_MAX_COUNT);
+	ret = nuvolta_1652_read_rx_buf(chip, RX_DATA_INFO, read_buf, RECEIVE_DATA_MAX_COUNT);
 	if (ret < 0)
 		return ret;
 
@@ -2485,7 +2335,7 @@ static int nuvolta_1652_get_trx_vrect(int *vrect, void *data)
 	return ret;
 }
 
-static int nuvolta_1652_set_cp_status(int status, void *data)
+static int nuvolta_1652_set_cp_status_locked(int status, void *data)
 {
   	int ret = 0;
   	bool rdy = true;
@@ -2514,6 +2364,17 @@ static int nuvolta_1652_set_cp_status(int status, void *data)
   		return ret;
   	mca_log_info("set cp status: %d\n", status);
   	return ret;
+}
+
+static int nuvolta_1652_set_cp_status(int status, void *data)
+{
+	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
+	int ret;
+
+	mutex_lock(&chip->data_transfer_lock);
+	ret = nuvolta_1652_set_cp_status_locked(status, data);
+	mutex_unlock(&chip->data_transfer_lock);
+	return ret;
 }
 
 static struct platform_class_wireless_ops nuvolta_1652_wls_ops = {
@@ -2577,21 +2438,21 @@ static struct platform_class_wireless_ops nuvolta_1652_wls_ops = {
 
 //-------------------------irq & work---------------------------
 static int_map_t rx_irq_map[] = {
+	DECL_INTERRUPT_MAP(RX_IRQ_POWER_ON, RX_INT_POWER_ON),
 	DECL_INTERRUPT_MAP(RX_IRQ_LDO_ON, RX_INT_LDO_ON),
-	DECL_INTERRUPT_MAP(RX_IRQ_FAST_CHARGE, RX_INT_FAST_CHARGE),
+	DECL_INTERRUPT_MAP(RX_IRQ_OOB_GOOD, RX_INT_OOB_GOOD),
+	DECL_INTERRUPT_MAP(RX_IRQ_FIRST_AUTHEN, RX_INT_FIRST_AUTHEN),
 	DECL_INTERRUPT_MAP(RX_IRQ_AUTHEN_FINISH, RX_INT_AUTHEN_FINISH),
 	DECL_INTERRUPT_MAP(RX_IRQ_RENEGO_DONE, RX_INT_RENEGO_DONE),
+	DECL_INTERRUPT_MAP(RX_IRQ_FAST_CHARGE, RX_INT_FAST_CHARGE),
 	DECL_INTERRUPT_MAP(RX_IRQ_ALARM_SUCCESS, RX_INT_ALARM_SUCCESS),
 	DECL_INTERRUPT_MAP(RX_IRQ_ALARM_FAIL, RX_INT_ALARM_FAIL),
-	DECL_INTERRUPT_MAP(RX_IRQ_OOB_GOOD, RX_INT_OOB_GOOD),
 	DECL_INTERRUPT_MAP(RX_IRQ_RPP, RX_INT_RPP),
 	DECL_INTERRUPT_MAP(RX_IRQ_TRANSPARENT_SUCCESS, RX_INT_TRANSPARENT_SUCCESS),
 	DECL_INTERRUPT_MAP(RX_IRQ_TRANSPARENT_FAIL, RX_INT_TRANSPARENT_FAIL),
 	DECL_INTERRUPT_MAP(RX_IRQ_FACTORY_TEST, RX_INT_FACTORY_TEST),
 	DECL_INTERRUPT_MAP(RX_IRQ_OCP_OTP_ALARM, RX_INT_OCP_OTP_ALARM),
-	DECL_INTERRUPT_MAP(RX_IRQ_FIRST_AUTHEN, RX_INT_FIRST_AUTHEN),
 	DECL_INTERRUPT_MAP(RX_IRQ_POWER_OFF, RX_INT_POWER_OFF),
-	DECL_INTERRUPT_MAP(RX_IRQ_POWER_OFF, RX_INT_POWER_ON),
 };
 
 static int_map_t rtx_irq_map[] = {
@@ -2605,30 +2466,6 @@ static int_map_t rtx_irq_map[] = {
 	DECL_INTERRUPT_MAP(RTX_IRQ_REVERSE_TEST_DONE, RTX_INT_REVERSE_TEST_DONE),
 	DECL_INTERRUPT_MAP(RTX_IRQ_FOD, RTX_INT_FOD),
 };
-
-static int nuvolta_1652_config_rx_int_flag(u16 int_flag)
-{
-	int i = 0;
-
-	for (i = 0; i < ARRAY_SIZE(rx_irq_map); i++) {
-		if (rx_irq_map[i].irq_regval & int_flag)
-			return rx_irq_map[i].irq_flag;
-	}
-
-	return RX_INT_UNKNOWN;
-}
-
-static int nuvolta_1652_config_rtx_int_flag(u16 int_flag)
-{
-	int i = 0;
-
-	for (i = 0; i < ARRAY_SIZE(rtx_irq_map); i++) {
-		if (rtx_irq_map[i].irq_regval & int_flag)
-			return rtx_irq_map[i].irq_flag;
-	}
-
-	return RTX_INT_UNKNOWN;
-}
 
 static void nuvolta_1652_init_detect_work(struct work_struct *work)
 {
@@ -2697,6 +2534,7 @@ static void nuvolta_1652_interrupt_work(struct work_struct *work)
 	node = kmalloc(sizeof(struct int_flag_lis_node), GFP_ATOMIC);
 	if (!node) {
 		mca_log_err("create node error, return\n");
+		mutex_unlock(&chip->wireless_chg_int_lock);
 		return;
 	}
 
@@ -2738,14 +2576,37 @@ static irqreturn_t nuvolta_1652_interrupt_handler(int irq, void *dev_id)
 
 static void nuvolta_1652_process_int_func(struct nuvolta_1652_chg *chip, int trx_mode, u16 int_val)
 {
+	size_t i;
+	bool dispatched = false;
+
 	if (trx_mode) {
-		chip->proc_data.int_flag = nuvolta_1652_config_rtx_int_flag(int_val);
-		mca_strategy_func_process(STRATEGY_FUNC_TYPE_REV_WIRELESS,
-			MCA_EVENT_WIRELESS_INT_CHANGE, chip->proc_data.int_flag);
+		for (i = 0; i < ARRAY_SIZE(rtx_irq_map); i++) {
+			if (rtx_irq_map[i].irq_regval & int_val) {
+				chip->proc_data.int_flag = rtx_irq_map[i].irq_flag;
+				mca_strategy_func_process(STRATEGY_FUNC_TYPE_REV_WIRELESS,
+					MCA_EVENT_WIRELESS_INT_CHANGE, chip->proc_data.int_flag);
+				dispatched = true;
+			}
+		}
+		if (!dispatched) {
+			chip->proc_data.int_flag = RTX_INT_UNKNOWN;
+			mca_strategy_func_process(STRATEGY_FUNC_TYPE_REV_WIRELESS,
+				MCA_EVENT_WIRELESS_INT_CHANGE, chip->proc_data.int_flag);
+		}
 	} else {
-		chip->proc_data.int_flag = nuvolta_1652_config_rx_int_flag(int_val);
-		mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
-			MCA_EVENT_WIRELESS_INT_CHANGE, chip->proc_data.int_flag);
+		for (i = 0; i < ARRAY_SIZE(rx_irq_map); i++) {
+			if (rx_irq_map[i].irq_regval & int_val) {
+				chip->proc_data.int_flag = rx_irq_map[i].irq_flag;
+				mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					MCA_EVENT_WIRELESS_INT_CHANGE, chip->proc_data.int_flag);
+				dispatched = true;
+			}
+		}
+		if (!dispatched) {
+			chip->proc_data.int_flag = RX_INT_UNKNOWN;
+			mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+				MCA_EVENT_WIRELESS_INT_CHANGE, chip->proc_data.int_flag);
+		}
 	}
 	mca_log_info("int_flag: 0x%x deal_done\n", int_val);
 
@@ -2754,22 +2615,21 @@ static void nuvolta_1652_process_int_func(struct nuvolta_1652_chg *chip, int trx
 
 static void nuvolta_1652_process_int(struct nuvolta_1652_chg *chip)
 {
-	struct int_flag_lis_node *cur_node = NULL;
-	struct int_flag_lis_node *temp_node = NULL;
+	for (;;) {
+		struct int_flag_lis_node *cur_node;
 
-	while (!list_empty(&chip->header)) {
 		spin_lock(&chip->list_lock);
-		list_for_each_entry_safe(cur_node, temp_node, &chip->header, lnode) {
-			list_del(&cur_node->lnode);
+		if (list_empty(&chip->header)) {
 			spin_unlock(&chip->list_lock);
-
-			mca_log_info("cur_node: trx_mode: %d, int_flag: 0x%x\n", cur_node->trx_mode, cur_node->int_flag);
-			nuvolta_1652_process_int_func(chip, cur_node->trx_mode, cur_node->int_flag);
-
-			spin_lock(&chip->list_lock);
-			kfree(cur_node);
+			break;
 		}
+		cur_node = list_first_entry(&chip->header, struct int_flag_lis_node, lnode);
+		list_del(&cur_node->lnode);
 		spin_unlock(&chip->list_lock);
+
+		mca_log_info("cur_node: trx_mode: %d, int_flag: 0x%x\n", cur_node->trx_mode, cur_node->int_flag);
+		nuvolta_1652_process_int_func(chip, cur_node->trx_mode, cur_node->int_flag);
+		kfree(cur_node);
 	}
 }
 

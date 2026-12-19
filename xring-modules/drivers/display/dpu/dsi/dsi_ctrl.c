@@ -445,6 +445,23 @@ int dsi_ctrl_hw_init(struct dsi_ctrl *ctrl, struct dsi_ctrl_cfg *cfg)
 	return 0;
 }
 
+int dsi_ctrl_hw_deinit(struct dsi_ctrl *ctrl)
+{
+	struct dsi_ctrl_hw *ctrl_hw;
+
+	if (!ctrl) {
+		DSI_ERROR("invalid parameter, %pK\n", ctrl);
+		return -EINVAL;
+	}
+
+	ctrl_hw = &ctrl->ctrl_hw;
+
+	if (ctrl_hw->ops.deinit)
+		ctrl_hw->ops.deinit(&ctrl_hw->ctrl_blks, NULL);
+
+	return 0;
+}
+
 int dsi_ctrl_hw_wait_ready(struct dsi_ctrl *ctrl, struct dsi_ctrl_cfg *cfg)
 {
 	struct dsi_ctrl_hw *ctrl_hw;
@@ -564,17 +581,22 @@ struct dsi_ctrl *of_find_dsi_ctrl(const struct device_node *np)
 
 int dsi_ctrl_obj_init(struct dsi_ctrl *ctrl, struct platform_device *pdev)
 {
+	int ret;
+
 	if (!of_device_is_available(pdev->dev.of_node))
 		return -ENODEV;
 
-	if (dsi_ctrl_hw_parse(pdev, &ctrl->ctrl_hw)) {
-		DSI_ERROR("failed to parse ctrl hardware info\n");
-		return -EINVAL;
+	ret = dsi_ctrl_hw_parse(pdev, &ctrl->ctrl_hw);
+	if (ret) {
+		DSI_ERROR("failed to parse ctrl hardware info, ret=%d\n", ret);
+		return ret;
 	}
 
-	if (dsi_ctrl_version_ctrl(&ctrl->ctrl_hw)) {
-		DSI_ERROR("failed to process version ctrl\n");
-		return -EINVAL;
+	ret = dsi_ctrl_version_ctrl(&ctrl->ctrl_hw);
+	if (ret) {
+		DSI_ERROR("failed to process version ctrl, ret=%d\n", ret);
+		dsi_ctrl_hw_blk_unmap(&ctrl->ctrl_hw);
+		return ret;
 	}
 
 	mutex_init(&ctrl->ctrl_lock);
@@ -586,10 +608,12 @@ int dsi_ctrl_obj_init(struct dsi_ctrl *ctrl, struct platform_device *pdev)
 
 /**
  * dsi_ctrl_obj_deinit - release dsi ctrl reserved resource
- * @ctrl: the dsi phy pointer
+ * @ctrl: the dsi ctrl pointer
  */
 static inline void dsi_ctrl_obj_deinit(struct dsi_ctrl *ctrl)
 {
+	if (ctrl)
+		dsi_ctrl_hw_blk_unmap(&ctrl->ctrl_hw);
 }
 
 static int dsi_ctrl_pdev_probe(struct platform_device *pdev)

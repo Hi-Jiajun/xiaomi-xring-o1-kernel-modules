@@ -4,9 +4,11 @@
  */
 
 #include "../xrse_internal.h"
+#include <linux/gfp.h>
 #include <linux/kernel.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
 #include <linux/module.h>
-#include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/version.h>
 #include <tee_drv.h>
@@ -107,16 +109,20 @@ static void secboot_set_invoke_arg(struct tee_ioctl_invoke_arg *arg, u8 cmd)
 	arg->num_params = TEE_NUM_PARAMS;
 }
 
-static inline void *kzalloc_page_align(size_t size, gfp_t flags)
+static inline void *alloc_pages_exact_zeroed(size_t size, gfp_t flags)
 {
-	uint32_t num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-	void *ptr;
-
-	ptr = kzalloc(num_pages * PAGE_SIZE, flags);
-	if (!ptr)
+	if (size == 0 || size > SIZE_MAX - PAGE_SIZE + 1)
 		return NULL;
 
-	return ptr;
+	return alloc_pages_exact(PAGE_ALIGN(size), flags | __GFP_ZERO);
+}
+
+static inline void free_pages_exact_align(void *ptr, size_t size)
+{
+	if (!ptr || size == 0 || size > SIZE_MAX - PAGE_SIZE + 1)
+		return;
+
+	free_pages_exact(ptr, PAGE_ALIGN(size));
 }
 
 static int secboot_alloc_shared_mem(struct sb_addr_info *data,
@@ -124,9 +130,15 @@ static int secboot_alloc_shared_mem(struct sb_addr_info *data,
 				u8 **pbuf,
 				struct tee_shm **pshm)
 {
-	*pbuf = (u8 *)kzalloc_page_align(size, GFP_KERNEL);
+	if (!pbuf || !pshm || size == 0)
+		return -EINVAL;
+
+	*pbuf = NULL;
+	*pshm = NULL;
+
+	*pbuf = (u8 *)alloc_pages_exact_zeroed(size, GFP_KERNEL);
 	if (*pbuf == NULL) {
-		xrse_err("kzalloc_page_align() failed\n");
+		xrse_err("alloc_pages_exact_zeroed() failed\n");
 		return -ENOMEM;
 	}
 
@@ -134,8 +146,10 @@ static int secboot_alloc_shared_mem(struct sb_addr_info *data,
 				 (unsigned long)*pbuf,
 				 size,
 				 TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
-	if (IS_ERR(*pshm)) {
-		kfree(*pbuf);
+	if (IS_ERR_OR_NULL(*pshm)) {
+		free_pages_exact_align(*pbuf, size);
+		*pbuf = NULL;
+		*pshm = NULL;
 		xrse_err("tee_shm_register() failed\n");
 		return -EINVAL;
 	}
@@ -146,10 +160,11 @@ static int secboot_alloc_shared_mem(struct sb_addr_info *data,
 	return 0;
 }
 
-static void secboot_free_shared_mem(u8 *buf, struct tee_shm *shm)
+static void secboot_free_shared_mem(u8 *buf, u32 size, struct tee_shm *shm)
 {
-	tee_shm_free(shm);
-	kfree(buf);
+	if (!IS_ERR_OR_NULL(shm))
+		tee_shm_free(shm);
+	free_pages_exact_align(buf, size);
 }
 
 static int xrse_secboot_verify_core(u8 cmd, u32 image_id, u32 subimage_id,
@@ -158,7 +173,7 @@ static int xrse_secboot_verify_core(u8 cmd, u32 image_id, u32 subimage_id,
 	int ret;
 	u8 *sb_buf = NULL;
 	struct tee_shm *sb_shm = NULL;
-	int shm_length;
+	u32 shm_length;
 	struct tee_ioctl_invoke_arg inv_arg;
 	struct tee_param param[TEE_NUM_PARAMS];
 	bool retried = false;
@@ -209,7 +224,7 @@ retry:
 	}
 
 free_mem:
-	secboot_free_shared_mem(sb_buf, sb_shm);
+	secboot_free_shared_mem(sb_buf, shm_length, sb_shm);
 
 	return ret;
 }

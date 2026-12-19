@@ -152,6 +152,7 @@ static void dp_hw_ctrl_prepare_combo_mode(struct dpu_hw_blk *ctrl_hw,
 	_dp_hw_sctrl_set_aux_orientation(sctrl_hw);
 #endif
 	dp_hw_sctrl_aux_enable(sctrl_hw, false);
+	_dp_hw_sctrl_set_ipi_src(sctrl_hw);
 	_dp_hw_ctrl_set_lane_count(ctrl_hw, DP_LANE_COUNT_4);
 }
 
@@ -173,14 +174,21 @@ static int dp_hw_ctrl_reset_module(struct dpu_hw_blk *ctrl_hw,
 {
 	int ret = 0;
 
-	_dp_hw_ctrl_reset_module(ctrl_hw,
-			DPTX_MODULE_PHY | DPTX_MODULE_AUX | DPTX_MODULE_CONTROLLER);
-
 #ifdef ASIC
-	ret = _dp_hw_sctrl_wait_phy_status(sctrl_hw);
-#elif defined FPGA
-	ret = _dp_hw_ctrl_wait_phy_busy(ctrl_hw);
+	if ((modules & DPTX_MODULE_CONTROLLER) && sctrl_hw)
+		_dp_hw_sctrl_reset_module(sctrl_hw);
 #endif
+
+	_dp_hw_ctrl_reset_module(ctrl_hw, modules);
+
+	if (modules & (DPTX_MODULE_CONTROLLER | DPTX_MODULE_PHY)) {
+#ifdef ASIC
+		if (sctrl_hw)
+			ret = _dp_hw_sctrl_wait_phy_status(sctrl_hw);
+#elif defined FPGA
+		ret = _dp_hw_ctrl_wait_phy_busy(ctrl_hw);
+#endif
+	}
 
 	return ret;
 }
@@ -214,6 +222,7 @@ static struct dp_hw_ctrl_ops dp_hw_ctrl_ops = {
 	.disable_ssc                   = dp_hw_ctrl_disable_ssc,
 	.set_per_lane_power_mode       = dp_hw_ctrl_set_per_lane_power_mode,
 	.enable_fec                    = dp_hw_ctrl_enable_fec,
+	.enable_enhance_framing        = dp_hw_ctrl_enable_enhance_framing,
 	.enable_enhance_frame_with_fec = dp_hw_ctrl_enable_enhance_frame_with_fec,
 	.close_combo_mode              = dp_hw_ctrl_close_combo_mode,
 	.prepare_combo_mode            = dp_hw_ctrl_prepare_combo_mode,

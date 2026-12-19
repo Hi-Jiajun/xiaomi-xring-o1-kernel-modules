@@ -224,6 +224,13 @@ struct dp_hw_ctrl_ops {
 	void (*enable_fec)(struct dpu_hw_blk *hw, bool enable);
 
 	/**
+	 * enable_enhance_framing - enable enhance framing of dptx
+	 * @hw: hardware memory address
+	 * @enable: true or false
+	 */
+	void (*enable_enhance_framing)(struct dpu_hw_blk *hw, bool enable);
+
+	/**
 	 * enable_enhance_frame_with_fec - enable enhance_frame_with_fec of dptx
 	 * @hw: hardware memory address
 	 * @enable: true or false

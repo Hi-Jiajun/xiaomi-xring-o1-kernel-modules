@@ -6,12 +6,126 @@
 #include "inc/shub_app_router_multiplex.h"
 #include "../app_data_transfer/inc/shub_adt.h"
 #include "../app_data_transfer/private_inc/shub_buffer.h"
+#include <linux/build_bug.h>
 #include <linux/errno.h>
+#include <linux/limits.h>
 #include <linux/printk.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/wait.h>
+
+static_assert(offsetof(struct app_router_multiplex, wakeup_cnt) == 0x88,
+	      "app_router_multiplex.wakeup_cnt offset must be 0x88");
+static_assert(offsetof(struct app_router_multiplex, ws) == 0xa8,
+	      "app_router_multiplex.ws offset must be 0xa8");
+static_assert(offsetof(struct app_router_multiplex, lock) == 0xe8,
+	      "app_router_multiplex.lock offset must be 0xe8");
+
+#define APPROUTER_WS_NAME_LEN 30
+
+static void app_router_wakeup_hold_locked(struct app_router_multiplex *this,
+					  uint32_t index)
+{
+	int cnt;
+
+	if (index >= MAX_MULTIPLEX_CLIENT)
+		return;
+	cnt = atomic_read(&this->wakeup_cnt[index]);
+	if (cnt <= 0) {
+		atomic_set(&this->wakeup_cnt[index], 2);
+		if (this->ws[index])
+			__pm_stay_awake(this->ws[index]);
+	} else if (cnt < INT_MAX) {
+		atomic_inc(&this->wakeup_cnt[index]);
+	}
+}
+
+static void app_router_wakeup_dec_locked(struct app_router_multiplex *this,
+					 uint32_t index, uint32_t count)
+{
+	int cnt;
+	int next;
+
+	if (index >= MAX_MULTIPLEX_CLIENT || !count)
+		return;
+	cnt = atomic_read(&this->wakeup_cnt[index]);
+	if (cnt <= 0) {
+		pr_err("hal client dec to 0!\n");
+		return;
+	}
+	next = (count >= (uint32_t)cnt) ? 0 : (cnt - (int)count);
+	atomic_set(&this->wakeup_cnt[index], next);
+	if (next == 0) {
+		pr_err("hal client dec to 0!\n");
+		if (this->ws[index])
+			__pm_relax(this->ws[index]);
+	}
+}
+
+static void app_router_wakeup_force_relax_locked(struct app_router_multiplex *this,
+						 uint32_t index)
+{
+	if (index >= MAX_MULTIPLEX_CLIENT)
+		return;
+	if (atomic_read(&this->wakeup_cnt[index]) >= 1) {
+		if (this->ws[index])
+			__pm_relax(this->ws[index]);
+		atomic_set(&this->wakeup_cnt[index], 0);
+	}
+}
+
+void app_router_multiplex_wakeup_dec(struct app_router_multiplex *this,
+				     uint32_t index, uint32_t count)
+{
+	if (!this || index >= MAX_MULTIPLEX_CLIENT || !count)
+		return;
+	mutex_lock(&this->lock);
+	app_router_wakeup_dec_locked(this, index, count);
+	mutex_unlock(&this->lock);
+}
+
+void app_router_multiplex_wakeup_relax_idle(struct app_router_multiplex *this,
+					    uint32_t index)
+{
+	if (!this || index >= MAX_MULTIPLEX_CLIENT)
+		return;
+	mutex_lock(&this->lock);
+	if (atomic_read(&this->wakeup_cnt[index]) == 1) {
+		if (this->ws[index])
+			__pm_relax(this->ws[index]);
+		atomic_dec(&this->wakeup_cnt[index]);
+	}
+	mutex_unlock(&this->lock);
+}
+
+void app_router_multiplex_wakeup_force_relax(struct app_router_multiplex *this,
+					     uint32_t index)
+{
+	if (!this || index >= MAX_MULTIPLEX_CLIENT)
+		return;
+	mutex_lock(&this->lock);
+	app_router_wakeup_force_relax_locked(this, index);
+	mutex_unlock(&this->lock);
+}
+
+bool app_router_multiplex_consume_reset(struct app_router_multiplex *this,
+					uint32_t index)
+{
+	bool was_reset = false;
+
+	if (!this || index >= MAX_MULTIPLEX_CLIENT)
+		return false;
+	mutex_lock(&this->lock);
+	if (this->private_datas[index] &&
+	    this->private_datas[index]->sensor_reset) {
+		this->private_datas[index]->sensor_reset = false;
+		app_router_wakeup_dec_locked(this, index, 1);
+		was_reset = true;
+	}
+	mutex_unlock(&this->lock);
+	return was_reset;
+}
 
 struct packet_warpper {
 	struct adt_packet *packet;
@@ -38,12 +152,18 @@ static void handle_event(struct adt_packet *packet, uint16_t packet_size,
 	int i;
 	int tmp_states;
 	struct buffer_s *buffer;
+	struct adt_packet hdr;
 	struct packet_warpper warpper = { .packet = packet,
 					  .packet_size = packet_size };
 
-	if (packet->type == CONNECT_PACKET) {
+	if (!packet || packet_size < sizeof(hdr))
+		return;
+	memcpy(&hdr, packet, sizeof(hdr));
+	if (hdr.type == CONNECT_PACKET) {
 		tmp_states = atomic_read(&this->sensor_framework_states);
 		atomic_set(&this->sensor_framework_states, STATES_READY);
+		pr_info("%s get sh ok event and set sensor_fw ready. first_connect:%d (prev:%d)\n",
+			__func__, this->first_flag, tmp_states);
 		if (!this->first_flag)
 			app_router_multiplex_report_exception(this);
 		this->first_flag = false;
@@ -51,19 +171,28 @@ static void handle_event(struct adt_packet *packet, uint16_t packet_size,
 		return;
 	}
 
+	if (this->first_flag) {
+		pr_info("%s missed first connect packet, must set first_flag false\n",
+			__func__);
+		atomic_set(&this->sensor_framework_states, STATES_READY);
+		this->first_flag = false;
+	}
+
 	mutex_lock(&this->lock);
 	for (i = 0; i < MAX_MULTIPLEX_CLIENT; i++) {
 		index = 1u << i;
 
-		if (packet->bit_flag & index) {
+		if (hdr.bit_flag & index) {
 			buffer = this->buffers[i];
-			if (!buffer)
+			if (!buffer || !this->private_datas[i])
 				continue;
 			if (buffer_left(buffer) < packet_size)
 				continue;
 			res = buffer_write(buffer, write_data,
 					   (void *)&warpper);
 			if (res > 0) {
+				if (hdr.is_wakeup)
+					app_router_wakeup_hold_locked(this, i);
 				wake_up_interruptible(
 					&this->private_datas[i]->ready);
 			}
@@ -89,6 +218,8 @@ int app_router_multiplex_init(struct app_router_multiplex **this,
 			      const uint32_t rx_buf_size, const int service_id)
 {
 	int err = 0;
+	int i;
+	char ws_name[APPROUTER_WS_NAME_LEN];
 	struct adt_api api = { .event_cb = handle_event,
 			       .rsp_cb = handle_event };
 	struct app_router_multiplex *tmp;
@@ -106,6 +237,15 @@ int app_router_multiplex_init(struct app_router_multiplex **this,
 	tmp->first_flag = true;
 	mutex_init(&tmp->lock);
 	atomic_set(&tmp->sensor_framework_states, STATES_READY);
+	for (i = 0; i < MAX_MULTIPLEX_CLIENT; i++) {
+		atomic_set(&tmp->wakeup_cnt[i], 0);
+		snprintf(ws_name, sizeof(ws_name), "approuter_event_wakeup%d", i);
+		tmp->ws[i] = wakeup_source_register(NULL, ws_name);
+		if (!tmp->ws[i]) {
+			err = -ENOMEM;
+			goto ws_fail;
+		}
+	}
 
 	*this = tmp;
 	adt_meta.api = &api;
@@ -114,14 +254,20 @@ int app_router_multiplex_init(struct app_router_multiplex **this,
 	adt_meta.tx_buf_size = tx_buf_size;
 	adt_meta.rx_buf_size = rx_buf_size;
 
-	err = adt_acquire(&tmp->service, &adt_meta, (void *)*this);
-	if (err) {
-		mutex_destroy(&tmp->lock);
-		goto fail;
-	}
+	err = adt_create(&tmp->service, &adt_meta, (void *)*this);
+	if (err)
+		goto ws_fail;
 
 	return 0;
 
+ws_fail:
+	for (i = 0; i < MAX_MULTIPLEX_CLIENT; i++) {
+		if (tmp->ws[i]) {
+			wakeup_source_unregister(tmp->ws[i]);
+			tmp->ws[i] = NULL;
+		}
+	}
+	mutex_destroy(&tmp->lock);
 fail:
 	kfree(tmp);
 	*this = NULL;
@@ -160,12 +306,19 @@ int app_router_multiplex_deinit(struct app_router_multiplex *this)
 {
 	int i;
 
+	if (!this)
+		return 0;
 	adt_release(this->service, NULL);
-	mutex_destroy(&this->lock);
 	for (i = 0; i < MAX_MULTIPLEX_CLIENT; i++) {
+		app_router_wakeup_force_relax_locked(this, i);
+		if (this->ws[i]) {
+			wakeup_source_unregister(this->ws[i]);
+			this->ws[i] = NULL;
+		}
 		buffer_deinit(this->buffers[i]);
 		deinit_private_data(this->private_datas[i]);
 	}
+	mutex_destroy(&this->lock);
 	kfree(this);
 	return 0;
 }
@@ -220,11 +373,14 @@ int app_router_multiplex_reg_hal(struct app_router_multiplex *this,
 	err = init_private_data(this, &this->private_datas[index]);
 	if (err)
 		goto fail;
+	app_router_wakeup_force_relax_locked(this, index);
+	atomic_set(&this->wakeup_cnt[index], 0);
 	mutex_unlock(&this->lock);
 	return err;
 
 fail:
 	buffer_deinit(this->buffers[index]);
+	this->buffers[index] = NULL;
 buffer_init_fail:
 	mutex_unlock(&this->lock);
 	return err;
@@ -246,6 +402,7 @@ int app_router_multiplex_unreg_hal(struct app_router_multiplex *this,
 	if (this->buffers[index])
 		buffer_deinit(this->buffers[index]);
 	this->buffers[index] = NULL;
+	app_router_wakeup_force_relax_locked(this, index);
 	mutex_unlock(&this->lock);
 	return 0;
 }
@@ -257,7 +414,10 @@ int app_router_multiplex_report_exception(struct app_router_multiplex *this)
 	mutex_lock(&this->lock);
 	for (i = 0; i < MAX_MULTIPLEX_CLIENT; i++) {
 		if (this->private_datas[i]) {
-			this->private_datas[i]->sensor_reset = true;
+			if (!this->private_datas[i]->sensor_reset) {
+				this->private_datas[i]->sensor_reset = true;
+				app_router_wakeup_hold_locked(this, i);
+			}
 			wake_up_interruptible(&this->private_datas[i]->ready);
 		}
 	}
@@ -273,9 +433,11 @@ int app_router_multiplex_notify_exit(struct app_router_multiplex *this,
 		.msg_len = 0,
 		.need_rsp = false,
 		.is_response = false,
-		.bit_flag = (1 << index),
 		.max_latency = 0,
+		.bit_flag = (uint8_t)(1U << index),
 		.disconnect = true,
+		.rsvd_attr0 = false,
+		.rsvd_attr1 = false,
 	};
 
 	if (!this || index >= MAX_MULTIPLEX_CLIENT)

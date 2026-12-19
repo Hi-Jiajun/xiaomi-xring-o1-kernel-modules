@@ -77,6 +77,7 @@ struct protocol_pd_manager {
 	int sink_mv_pd;
 	int sink_ma_pd;
 	uint8_t pd_connect_state;
+	bool dp_hpd_high;
 
 	struct typec_capability typec_caps;
 	struct typec_port *typec_port;
@@ -618,6 +619,8 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 
 		if (new_state == TYPEC_UNATTACHED) {
 			val.intval = 0;
+			ppm->dp_hpd_high = false;
+			protocol_class_pd_set_has_dp(TYPEC_PORT_0, false);
 			protocol_class_pd_set_usb_suspend_supported(TYPEC_PORT_0, val.intval);
 			protocol_class_pd_set_pd_active(TYPEC_PORT_0, val.intval);
 			protocol_class_pd_set_typec_mode(TYPEC_PORT_0, val.intval);
@@ -745,6 +748,8 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			ppm->usb_dr = DR_HOST_TO_DEVICE;
 			schedule_delayed_work(&ppm->usb_dwork, 0);
 			typec_set_data_role(ppm->typec_port, TYPEC_DEVICE);
+			ppm->dp_hpd_high = false;
+			protocol_class_pd_set_has_dp(TYPEC_PORT_0, false);
 			mca_xr_usb_data_role_to_device();
 		} else if (noti->swap_state.new_role == PD_ROLE_DFP) {
 			mca_log_info("%s swap data role to host\n",
@@ -819,6 +824,7 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 		switch (noti->hreset_state.state) {
 		case TCP_HRESET_SIGNAL_SEND:
 		case TCP_HRESET_SIGNAL_RECV:
+			ppm->dp_hpd_high = false;
 			val.intval = 1;
 			break;
 		default:
@@ -838,12 +844,17 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			unsigned int dp_mode = DP_MODE;
 
 			protocol_class_pd_set_has_dp(TYPEC_PORT_0, true);
+			ppm->dp_hpd_high = false;
 
-			if (noti->ama_dp_state.pin_assignment == MODE_DP_PIN_D)
+			if (noti->ama_dp_state.pin_assignment == MODE_DP_PIN_D ||
+			    noti->ama_dp_state.pin_assignment == MODE_DP_PIN_F)
 				dp_mode = USBDP_MODE;
 
 			mca_xr_usb_queue_host_on(noti->ama_dp_state.polarity,
 											dp_mode, DP_HPD_EVENT_PLUG_OUT);
+		} else {
+			ppm->dp_hpd_high = false;
+			protocol_class_pd_set_has_dp(TYPEC_PORT_0, false);
 		}
 		break;
 	case TCP_NOTIFY_AMA_DP_ATTENTION:
@@ -852,18 +863,22 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 
 		break;
 	case TCP_NOTIFY_AMA_DP_HPD_STATE:
-		{
-			enum dp_hpd_event hpd_event = DP_HPD_EVENT_PLUG_OUT;
+		mca_log_info("%s dp_hpd irq = 0x%02x state = 0x%02x prev_high = %d\n",
+			__func__, noti->ama_dp_hpd_state.irq,
+			noti->ama_dp_hpd_state.state, ppm->dp_hpd_high);
 
-			mca_log_info("%s dp_hpd irq = 0x%02x state = 0x%02x\n",
-				__func__, noti->ama_dp_hpd_state.irq, noti->ama_dp_hpd_state.state);
-
-			if (noti->ama_dp_hpd_state.state)
-				hpd_event = DP_HPD_EVENT_PLUG_IN;
+		if (!noti->ama_dp_hpd_state.state) {
+			ppm->dp_hpd_high = false;
+			mca_xr_usb_queue_dp_hpd(DP_HPD_EVENT_PLUG_OUT);
+		} else if (!ppm->dp_hpd_high) {
+			ppm->dp_hpd_high = true;
+			mca_xr_usb_queue_dp_hpd(DP_HPD_EVENT_PLUG_IN);
 			if (noti->ama_dp_hpd_state.irq)
-				hpd_event = DP_HPD_EVENT_IRQ;
-
-			mca_xr_usb_queue_dp_hpd(hpd_event);
+				mca_xr_usb_queue_dp_hpd(DP_HPD_EVENT_IRQ);
+		} else if (noti->ama_dp_hpd_state.irq) {
+			mca_xr_usb_queue_dp_hpd(DP_HPD_EVENT_IRQ);
+		} else {
+			mca_xr_usb_queue_dp_hpd(DP_HPD_EVENT_PLUG_IN);
 		}
 		break;
 	case TCP_NOTIFY_RECV_SRC_CAP:

@@ -97,20 +97,36 @@ struct dpu_idle_ops {
 
 enum idle_mode {
 	IDLE_NONE                   = 0,
-	IDLE_DSC_SELF_FLUSH         = BIT(0), /* self flush depends on dsc-wdma and dsc-rdma，for video panel */
-	IDLE_ISR_OFF                = BIT(1), /* close first-level interrupt response */
-	IDLE_MIPI_ULPS              = BIT(2), /* enter ulps between frames */
-	IDLE_P0_CLK_OFF             = BIT(3), /* clks in dpu-part0 */
-	IDLE_P1_CLK_OFF             = BIT(4), /* clks in dpu-part1, no use */
-	IDLE_P2_CLK_OFF             = BIT(5), /* clks in dpu-part2, no use */
-	IDLE_DSI_CLK_OFF            = BIT(6), /* clk_dpu_dsi 0/1 */
-	IDLE_P0_POWER_OFF           = BIT(7),
-	IDLE_P1_POWER_OFF           = BIT(8),
-	IDLE_P2_POWER_OFF           = BIT(9),
-	IDLE_DSI_POWER_OFF          = BIT(10), /* no use */
-	IDLE_DPU_CLK_RATE_ADJUST    = BIT(11), /* no use */
-	IDLE_DDR_RATE_ADJUST        = BIT(12), /* no use */
+	IDLE_DSC_SELF_FLUSH         = BIT(0), /* self flush depends on dsc-wdma and dsc-rdma, for video panel */
+	IDLE_VIDEO_RESERVED         = BIT(1), /* video idle aux bit in OS4 */
+	IDLE_ISR_OFF                = BIT(2), /* close first-level interrupt response */
+	IDLE_MIPI_ULPS              = BIT(3), /* enter ulps between frames */
+	IDLE_DSI_POWER_OFF          = BIT(4), /* dsi_power_put/get in OS4 (0x1f4) */
+	IDLE_P0_POWER_OFF           = BIT(5),
+	IDLE_P1_POWER_OFF           = BIT(6),
+	IDLE_P2_POWER_OFF           = BIT(7),
+	IDLE_OS4_AUX_RESERVED       = BIT(8), /* stock OS4 high-tier flag (0x1ec/0x1f4), unused here */
+	IDLE_P0_CLK_OFF             = BIT(9), /* legacy OS3 placeholder, non-overlapping with OS4 bits 0..8 */
+	IDLE_P1_CLK_OFF             = BIT(10), /* legacy OS3 placeholder, non-overlapping with OS4 bits 0..8 */
+	IDLE_P2_CLK_OFF             = BIT(11), /* legacy OS3 placeholder, non-overlapping with OS4 bits 0..8 */
+	IDLE_DSI_CLK_OFF            = BIT(12), /* legacy OS3 clk_dpu_dsi 0/1, non-overlapping with OS4 BIT(4) */
+	IDLE_DPU_CLK_RATE_ADJUST    = BIT(13), /* no use */
+	IDLE_DDR_RATE_ADJUST        = BIT(14), /* no use */
 };
+
+/* Legacy OS3 DT idle-policy masks normalized onto OS4 bit layout */
+#define IDLE_POLICY_OS3_BASIC       (BIT(1) | BIT(2))
+#define IDLE_POLICY_OS3_FULL        (BIT(1) | BIT(2) | BIT(7) | BIT(8) | BIT(9))
+
+static inline u32 dpu_idle_normalize_policy(u32 policy)
+{
+	if (policy == IDLE_POLICY_OS3_FULL)
+		return IDLE_ISR_OFF | IDLE_MIPI_ULPS |
+			IDLE_P0_POWER_OFF | IDLE_P1_POWER_OFF | IDLE_P2_POWER_OFF;
+	if (policy == IDLE_POLICY_OS3_BASIC)
+		return IDLE_ISR_OFF | IDLE_MIPI_ULPS;
+	return policy;
+}
 
 enum idle_restore_policy {
 	NO_NEED_RESTORE             = 0,

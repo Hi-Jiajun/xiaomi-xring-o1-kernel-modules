@@ -47,7 +47,7 @@ int shm_manager_init(void)
 	}
 
 	if (!base) {
-		base = ioremap_wc(XRING_SHUB_SHM_PHYS, XRING_SHUB_SHM_SIZE);
+		base = ioremap(XRING_SHUB_SHM_PHYS, XRING_SHUB_SHM_SIZE);
 		if (!base) {
 			mutex_unlock(&g_shm_init_lock);
 			return -ENOMEM;

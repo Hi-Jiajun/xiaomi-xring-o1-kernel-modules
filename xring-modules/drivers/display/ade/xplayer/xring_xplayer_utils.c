@@ -79,14 +79,46 @@ void xplayer_slice_enc_done(struct dma_buf *buf, int offset,
 }
 EXPORT_SYMBOL(xplayer_slice_enc_done);
 
+int xplayer_sink_enqueue_buf(struct xplayer_data *priv, struct dma_buf *buf,
+		int tlb_index, const struct xplayer_iommu_format_info *iommu_info)
+{
+	struct dma_buf *old_buf = NULL;
+	unsigned long irq_flags;
+
+	if (!priv || !buf || !iommu_info)
+		return -EINVAL;
+	if (tlb_index < 0 || tlb_index >= XPLAYER_WFD_TLB_MAX) {
+		XRING_XPLAYER_ERR("invalid tlb_index %d", tlb_index);
+		return -EINVAL;
+	}
+
+	get_dma_buf(buf);
+	spin_lock_irqsave(&priv->sink_lock, irq_flags);
+	if (READ_ONCE(priv->removing) || !priv->wq ||
+	    !(READ_ONCE(priv->flags) & XPLAYER_FLAG_SINK)) {
+		spin_unlock_irqrestore(&priv->sink_lock, irq_flags);
+		dma_buf_put(buf);
+		return READ_ONCE(priv->removing) ? -ENODEV : -EINVAL;
+	}
+	old_buf = priv->sink_work.data.buf;
+	priv->sink_work.data.buf = buf;
+	priv->sink_work.data.tlb_index = tlb_index;
+	memcpy(&priv->sink_work.data.iommu_info, iommu_info, sizeof(*iommu_info));
+	queue_work(priv->wq, &priv->sink_work.work);
+	spin_unlock_irqrestore(&priv->sink_lock, irq_flags);
+
+	if (old_buf)
+		dma_buf_put(old_buf);
+
+	return 0;
+}
+
 void xplayer_set_display_dma_buf(struct dma_buf *buf,
 		struct xplayer_cmdlist_config *config,
 		struct xplayer_iommu_format_info *iommu_info)
 {
-	struct dma_buf *old_buf = NULL;
 	struct xplayer_data *priv;
-	unsigned long irq_flags;
-	int tlb_index = 0;
+	int tlb_index = -1;
 
 	priv = xplayer_get_priv();
 	if (!priv)
@@ -108,25 +140,8 @@ void xplayer_set_display_dma_buf(struct dma_buf *buf,
 	else
 		dpu_wfd_sink_get_tlb_index(&tlb_index);
 
-	get_dma_buf(buf);
-	spin_lock_irqsave(&priv->sink_lock, irq_flags);
-	if (!priv->wq || !(READ_ONCE(priv->flags) & XPLAYER_FLAG_SINK)) {
-		spin_unlock_irqrestore(&priv->sink_lock, irq_flags);
-		dma_buf_put(buf);
-		xplayer_put_priv(priv);
-		return;
-	}
-	old_buf = priv->sink_work.data.buf;
-	priv->sink_work.data.buf = buf;
-	priv->sink_work.data.tlb_index = tlb_index;
-	memcpy(&priv->sink_work.data.iommu_info, iommu_info, sizeof(*iommu_info));
-	queue_work(priv->wq, &priv->sink_work.work);
-	spin_unlock_irqrestore(&priv->sink_lock, irq_flags);
-
-	if (old_buf)
-		dma_buf_put(old_buf);
-
-	XRING_XPLAYER_DBG("buf: %p, tlb index: %d", buf, tlb_index);
+	if (xplayer_sink_enqueue_buf(priv, buf, tlb_index, iommu_info) == 0)
+		XRING_XPLAYER_DBG("buf: %p, tlb index: %d", buf, tlb_index);
 	xplayer_put_priv(priv);
 }
 EXPORT_SYMBOL(xplayer_set_display_dma_buf);

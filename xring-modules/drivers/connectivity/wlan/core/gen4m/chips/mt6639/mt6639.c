@@ -2652,12 +2652,12 @@ exit:
                 HAL_MCR_WR(prGlueInfo->prAdapter, 0x74030194, 0xf0f);
                 udelay(10);
                 HAL_MCR_WR(prGlueInfo->prAdapter, 0x74030194, 0xf);
-                DBGLOG(HAL, STATE, "Enable aspm L1.1/L1.2..\n");
+                DBGLOG(HAL, TRACE, "Enable aspm L1.1/L1.2..\n");
         } else {
                 HAL_MCR_WR(prGlueInfo->prAdapter, 0x74030194, 0xf0f);
                 udelay(10);
                 HAL_MCR_WR(prGlueInfo->prAdapter, 0x74030194, 0xc0f);
-                DBGLOG(HAL, STATE, "disable aspm L1.1/L1.2..\n");
+                DBGLOG(HAL, TRACE, "disable aspm L1.1/L1.2..\n");
         }
 	return 0;
 #endif

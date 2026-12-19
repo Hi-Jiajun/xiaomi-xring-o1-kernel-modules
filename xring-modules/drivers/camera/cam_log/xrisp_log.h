@@ -10,6 +10,7 @@
 
 enum xrisp_log_level_e {
 	XRISP_LOG_ERROR = 0,
+	XRISP_LOG_KEY,
 	XRISP_LOG_WARN,
 	XRISP_LOG_INFO,
 	XRISP_LOG_DEBUG,
@@ -17,6 +18,8 @@ enum xrisp_log_level_e {
 
 #define XRISP_PR_ERROR(fmt, ...) \
 	(cam_log_get_level() >= XRISP_LOG_ERROR ? pr_err(fmt, ##__VA_ARGS__) : 0)
+#define XRISP_PR_KEY(fmt, ...) \
+	(cam_log_get_level() >= XRISP_LOG_KEY ? pr_info(fmt, ##__VA_ARGS__) : 0)
 #define XRISP_PR_WARN(fmt, ...) \
 	(cam_log_get_level() >= XRISP_LOG_WARN ? pr_warn(fmt, ##__VA_ARGS__) : 0)
 #define XRISP_PR_INFO(fmt, ...) \
@@ -26,6 +29,8 @@ enum xrisp_log_level_e {
 
 #define XRISP_DEV_ERROR(fmt, ...) \
 	(cam_log_get_level() >= XRISP_LOG_ERROR ? dev_err(fmt, ##__VA_ARGS__) : 0)
+#define XRISP_DEV_KEY(fmt, ...) \
+	(cam_log_get_level() >= XRISP_LOG_KEY ? dev_info(fmt, ##__VA_ARGS__) : 0)
 #define XRISP_DEV_WARN(fmt, ...) \
 	(cam_log_get_level() >= XRISP_LOG_WARN ? dev_warn(fmt, ##__VA_ARGS__) : 0)
 #define XRISP_DEV_INFO(fmt, ...) \

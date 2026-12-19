@@ -223,6 +223,7 @@ int drm_dp_dpcd_read_link_status(struct drm_dp_aux *aux, u8 status[DP_LINK_STATU
 	(void)aux;
 	if (status)
 		memset(status, 0, DP_LINK_STATUS_SIZE);
+	/* Linux 6.18 returns 0 on 6-byte success, -EPROTO on short read, or negative errno. */
 	return -ENODEV;
 }
 EXPORT_SYMBOL(drm_dp_dpcd_read_link_status);

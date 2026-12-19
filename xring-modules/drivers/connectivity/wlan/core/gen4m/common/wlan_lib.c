@@ -1185,32 +1185,51 @@ void wlanOnPostFirmwareReady(struct ADAPTER *prAdapter,
 /*----------------------------------------------------------------------------*/
 static uint32_t
 wlanCopyXonvramToSysram(struct GLUE_INFO *prGlueInfo,
-	struct XO_CFG_PARAM_STRUCT *prXo, struct platcfg_infra_sysram *prPlat)
+	struct XO_CFG_PARAM_STRUCT *prXo, struct platcfg_infra_sysram *prPlat,
+	uint32_t u4ReservedTail, uint16_t *pu2CopiedLen)
 {
+	if (pu2CopiedLen != NULL)
+		*pu2CopiedLen = 0;
+
 #if defined(_HIF_PCIE)
-	ASSERT(prGlueInfo);
-	ASSERT(prPlat);
+	{
+		struct XO_CFG_PARAM_STRUCT rXoSnap;
+		uint16_t u2Len;
 
-	if (prXo == NULL) {
-		DBGLOG(INIT, TRACE, "Unsupport xo nvram\n");
-		return WLAN_STATUS_SUCCESS;
-	}
+		ASSERT(prGlueInfo);
+		ASSERT(prPlat);
 
-	if (prXo->u2DataLen == 0) {
-		DBGLOG(INIT, TRACE, "Xo nvram length is zero\n");
-		return WLAN_STATUS_SUCCESS;
-	}
+		if (prXo == NULL) {
+			DBGLOG(INIT, TRACE, "Unsupport xo nvram\n");
+			return WLAN_STATUS_SUCCESS;
+		}
 
-	if (prPlat->size < prXo->u2DataLen) {
-		DBGLOG(INIT, WARN, "Invalid length : %d, %d\n"
-				, prPlat->size, prXo->u2DataLen);
-		return WLAN_STATUS_FAILURE;
-	}
+		if (wlanReadXonvCfgSnapshot(prXo, &rXoSnap) != 0) {
+			DBGLOG(INIT, WARN, "Invalid xo nvram snapshot\n");
+			return WLAN_STATUS_FAILURE;
+		}
+		u2Len = rXoSnap.u2DataLen;
+		if (u2Len == 0) {
+			DBGLOG(INIT, TRACE, "Xo nvram length is zero\n");
+			return WLAN_STATUS_SUCCESS;
+		}
 
-	if (kalDevRegWriteRange(prGlueInfo, prPlat->addr,
-		prXo, prXo->u2DataLen) == FALSE) {
-		DBGLOG(INIT, WARN, "Fail to copy XO to infra sysram\n");
-		return WLAN_STATUS_FAILURE;
+		if (u4ReservedTail > prPlat->size ||
+		    (uint32_t)u2Len > (prPlat->size - u4ReservedTail) ||
+		    u2Len > sizeof(rXoSnap.aucData)) {
+			DBGLOG(INIT, WARN,
+				"Invalid length : plat=%u xo=%u reserved=%u\n",
+				prPlat->size, u2Len, u4ReservedTail);
+			return WLAN_STATUS_FAILURE;
+		}
+
+		if (kalDevRegWriteRange(prGlueInfo, prPlat->addr,
+			rXoSnap.aucData, u2Len) == FALSE) {
+			DBGLOG(INIT, WARN, "Fail to copy XO to infra sysram\n");
+			return WLAN_STATUS_FAILURE;
+		}
+		if (pu2CopiedLen != NULL)
+			*pu2CopiedLen = u2Len;
 	}
 #endif
 	return WLAN_STATUS_SUCCESS;
@@ -1236,9 +1255,13 @@ wlanCopyPlatCfgToSysram(struct ADAPTER *prAdapter, struct REG_INFO *prRegInfo)
 {
 	struct GLUE_INFO *prGlueInfo;
 	struct platcfg_infra_sysram *prPlatCfg;
+	uint32_t u4Size = 0;
+#if CFG_SUPPORT_XONVRAM
+	uint16_t u2XoLen = 0;
+#endif
 #if defined(CFG_MTK_WIFI_CONNV3_SUPPORT)
-	uint32_t u4Addr, u4Size;
-	uint8_t *pu1Cfg;
+	uint32_t u4Addr;
+	uint8_t *pu1Cfg = NULL;
 #endif
 
 	ASSERT(prAdapter);
@@ -1251,25 +1274,37 @@ wlanCopyPlatCfgToSysram(struct ADAPTER *prAdapter, struct REG_INFO *prRegInfo)
 		return WLAN_STATUS_SUCCESS;
 	}
 
+#if defined(CFG_MTK_WIFI_CONNV3_SUPPORT)
+	pu1Cfg = connv3_get_plat_config(&u4Size);
+	if (pu1Cfg == NULL)
+		u4Size = 0;
+	if (u4Size > prPlatCfg->size) {
+		DBGLOG(INIT, WARN, "Plat cfg size %u exceeds sysram %u\n",
+			u4Size, prPlatCfg->size);
+		return WLAN_STATUS_FAILURE;
+	}
+#endif
+
 #if CFG_SUPPORT_XONVRAM
-	if (wlanCopyXonvramToSysram(prGlueInfo, prRegInfo->prXonvCfg, prPlatCfg)
-		!= WLAN_STATUS_SUCCESS) {
+	if (wlanCopyXonvramToSysram(prGlueInfo, prRegInfo->prXonvCfg, prPlatCfg,
+		u4Size, &u2XoLen) != WLAN_STATUS_SUCCESS) {
 		DBGLOG(INIT, TRACE, "Fail to copy xo nvram\n");
 		return WLAN_STATUS_FAILURE;
 	}
 #endif
 
 #if defined(CFG_MTK_WIFI_CONNV3_SUPPORT)
-	pu1Cfg = connv3_get_plat_config(&u4Size);
-	if (u4Size == 0) {
+	if (u4Size == 0 || pu1Cfg == NULL) {
 		DBGLOG(INIT, TRACE, "No need to copy plat config\n");
 		return WLAN_STATUS_SUCCESS;
 	}
 
-	if ((u4Size + prRegInfo->prXonvCfg->u2DataLen) > prPlatCfg->size) {
+#if CFG_SUPPORT_XONVRAM
+	if ((uint32_t)u2XoLen > (prPlatCfg->size - u4Size)) {
 		DBGLOG(INIT, TRACE, "No enough size for plat cfg\n");
 		return WLAN_STATUS_FAILURE;
 	}
+#endif
 
 	u4Addr = prPlatCfg->addr + prPlatCfg->size - u4Size;
 	if (kalDevRegWriteRange(prGlueInfo, u4Addr, pu1Cfg, u4Size) == FALSE) {

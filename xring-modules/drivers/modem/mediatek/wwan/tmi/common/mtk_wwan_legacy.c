@@ -160,6 +160,9 @@ static int mtk_wwan_data_recv(struct mtk_data_blk *data_blk, struct sk_buff *skb
 		goto err_rx;
 	}
 
+	if (unlikely(!pskb_may_pull(skb, 1)))
+		goto err_rx;
+
 	mtk_wwan_set_skb(skb, wwan_inst->netdev);
 
 	trace_mtk_tput_data_rx(q_id, "rx p4");
@@ -176,7 +179,29 @@ static int mtk_wwan_data_recv(struct mtk_data_blk *data_blk, struct sk_buff *skb
 #ifdef CONFIG_DATA_CPU_LOADING_OPTIMIZE
 	local_bh_disable();
 #ifdef CONFIG_MTK_ENABLE_WQ_GRO
-	napi_gro_receive(&wwan_inst->wq_napis[q_id], skb);
+	{
+		bool is_udp = false;
+
+		if (pskb_may_pull(skb, 1)) {
+			u8 ver = skb->data[0] & 0xF0;
+
+			if (ver == IPV4_VERSION &&
+			    pskb_may_pull(skb, sizeof(struct iphdr))) {
+				const struct iphdr *iph = (const struct iphdr *)skb->data;
+
+				is_udp = (iph->protocol == IPPROTO_UDP);
+			} else if (ver == IPV6_VERSION &&
+				   pskb_may_pull(skb, sizeof(struct ipv6hdr))) {
+				const struct ipv6hdr *ip6h = (const struct ipv6hdr *)skb->data;
+
+				is_udp = (ip6h->nexthdr == IPPROTO_UDP);
+			}
+		}
+		if (is_udp)
+			netif_receive_skb(skb);
+		else
+			napi_gro_receive(&wwan_inst->wq_napis[q_id], skb);
+	}
 #else
 	netif_receive_skb(skb);
 #endif
@@ -270,7 +295,7 @@ extern int g_xiaomi_debug_level;
 #define DDR_DVFS_HW_VOTE_MODEM 10
 extern void xiaomi_modem_cpu_cfg_set(int level);
 extern void xiaomi_modem_rx_reload(struct mtk_dpmaif_ctlb *dcb);
-#define NET_NUM_MAX  (2)
+#define NET_NUM_MAX  (4)
 static struct net_device *xiaomi_modem_net_st[NET_NUM_MAX] = {NULL};
 
 static void xiaomi_napi_affinity(struct mtk_wwan_ctlb *wcb)
@@ -444,12 +469,12 @@ static int mtk_wwan_open(struct net_device *dev)
 #ifdef CONFIG_DATA_CPU_LOADING_OPTIMIZE
 	{
 		for (int j = 0; j < NET_NUM_MAX; j++) {
-			if (xiaomi_modem_net_st[j] != NULL) {
+			if (xiaomi_modem_net_st[j] == NULL) {
+				xiaomi_modem_net_st[j] = dev;
 				MTK_INFO(wcb->mdev, "xiaomi_modem_net_st[%d]->name =%s\n",
-					j, xiaomi_modem_net_st[j]->name);
-				continue;
+					 j, xiaomi_modem_net_st[j]->name);
+				break;
 			}
-			xiaomi_modem_net_st[j] = dev;
 		}
 	}
 #endif
@@ -477,6 +502,20 @@ static int mtk_wwan_stop(struct net_device *dev)
 
 	netif_carrier_off(dev);
 	netif_tx_disable(dev);
+/***********************************xiaomi modem driver optimize API start***/
+#ifdef CONFIG_DATA_CPU_LOADING_OPTIMIZE
+	{
+		for (int j = 0; j < NET_NUM_MAX; j++) {
+			if (xiaomi_modem_net_st[j] != NULL &&
+			    strcmp(xiaomi_modem_net_st[j]->name, dev->name) == 0) {
+				MTK_INFO(wcb->mdev, "xiaomi_modem_net_st[%d]->name =%s\n",
+					 j, xiaomi_modem_net_st[j]->name);
+				xiaomi_modem_net_st[j] = NULL;
+			}
+		}
+	}
+#endif
+/***********************************xiaomi modem driver optimize API end***/
 
 	if (wcb->active_cnt == 1) {
 		trans_ctl.enable = false;
@@ -487,20 +526,6 @@ static int mtk_wwan_stop(struct net_device *dev)
 		mtk_wwan_napi_disable(wcb);
 	}
 	wcb->active_cnt--;
-/***********************************xiaomi modem driver optimize API start***/
-#ifdef CONFIG_DATA_CPU_LOADING_OPTIMIZE
-	{
-		//wait all net device stop
-		if (wcb->active_cnt == 0) {
-			for (int j = 0; j < NET_NUM_MAX; j++) {
-				MTK_INFO(wcb->mdev, "xiaomi_modem_net_st[%d]->name =%s\n",
-					j, xiaomi_modem_net_st[j]->name);
-				xiaomi_modem_net_st[j] = NULL;
-			}
-		}
-	}
-#endif
-/***********************************xiaomi modem driver optimize API end***/
 	return 0;
 }
 

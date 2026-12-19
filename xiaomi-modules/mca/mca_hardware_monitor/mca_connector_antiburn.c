@@ -266,18 +266,25 @@ static void connector_antiburn_ensure_vbus_sense5V(struct connector_antiburn *co
 	int sense_vbus_default = 6000;
 	int vbus_disable_volt = 3600;
 	unsigned int data;
+	int ret;
 
 	platform_class_cp_enable_adc(CP_ROLE_MASTER, true);
 	for (i = 0; i < MAX_COUNT; i++) {
-		protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &real_type);
+		ret = protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &real_type);
+		if (ret < 0) {
+			mca_log_err("get adapter type failed: %d\n", ret);
+			break;
+		}
 		mca_log_err("real_type is %d, bus_volt is %d", real_type, bus_volt);
 		switch (real_type) {
 		case XM_CHARGER_TYPE_HVDCP2:
 		case XM_CHARGER_TYPE_HVDCP3:
 		case XM_CHARGER_TYPE_HVDCP3_B:
 		case XM_CHARGER_TYPE_HVDCP3P5:
-			platform_class_cp_get_bus_voltage(CP_ROLE_MASTER, &bus_volt);
-			if (bus_volt < sense_vbus_default) {
+			ret = platform_class_cp_get_bus_voltage(CP_ROLE_MASTER, &bus_volt);
+			if (ret < 0) {
+				mca_log_err("get cp bus voltage failed: %d, keep stepping down\n", ret);
+			} else if (bus_volt < sense_vbus_default) {
 				platform_class_cp_enable_adc(CP_ROLE_MASTER, false);
 				return;
 			}
@@ -289,8 +296,10 @@ static void connector_antiburn_ensure_vbus_sense5V(struct connector_antiburn *co
 		case XM_CHARGER_TYPE_PD_VERIFY:
 			protocol_class_pd_request_vdm_cmd(TYPEC_PORT_0, cmd, &data, 0);
 			msleep(200);
-			platform_class_cp_get_bus_voltage(CP_ROLE_MASTER, &bus_volt);
-			if (bus_volt < sense_vbus_default) {
+			ret = platform_class_cp_get_bus_voltage(CP_ROLE_MASTER, &bus_volt);
+			if (ret < 0) {
+				mca_log_err("get cp bus voltage failed: %d, keep stepping down\n", ret);
+			} else if (bus_volt < sense_vbus_default) {
 				if (bus_volt < vbus_disable_volt) {
 					conn->is_reset_vsafe0V = 1;
 					adapter_reset_vsafe0V_uevent(conn->is_reset_vsafe0V);
@@ -301,6 +310,7 @@ static void connector_antiburn_ensure_vbus_sense5V(struct connector_antiburn *co
 			protocol_class_set_adapter_volt_and_curr(ADAPTER_PROTOCOL_PD, target_volt, target_curr);
 			break;
 		default:
+			platform_class_cp_enable_adc(CP_ROLE_MASTER, false);
 			return;
 		}
 
@@ -327,6 +337,8 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 	bool can_recover = false;
 	int cid_ret;
 	int adc_ret;
+	int online_ret;
+	int otg_ret;
 
 	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++) {
 		if (conn->temp_valid[i]) {
@@ -352,8 +364,8 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 	if (conn->support_base_flip && all_temps_valid)
 		connector_temp = min(conn->temperature[0], conn->temperature[1]);
 
-	protocol_class_pd_get_otg_plugin_status(TYPEC_PORT_0, &conn->otg_plugin_status);
-	platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &conn->usb_online);
+	otg_ret = protocol_class_pd_get_otg_plugin_status(TYPEC_PORT_0, &conn->otg_plugin_status);
+	online_ret = platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &conn->usb_online);
 	cid_ret = platform_class_buckchg_ops_get_cid_status_strict(MAIN_BUCK_CHARGER, &conn->cid_status);
 	adc_ret = platform_class_buckchg_ops_get_adc_enable(MAIN_BUCK_CHARGER, &adc_en);
 
@@ -410,8 +422,8 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 			__pm_relax(conn->anti_wake_lock);
 			mca_log_err("triggering hw anti burn");
 			msleep(VBUS_DEALY_TIME);
-			(void)platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus_uv);
-			if (vbus_uv >= VBUS_UV_THRESHOLD)
+			if (platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus_uv) < 0 ||
+			    vbus_uv >= VBUS_UV_THRESHOLD)
 				mca_charge_mievent_report(CHARGE_DFX_ANTIBURN_ERR, NULL, 0);
 		}
 	} else if (can_recover &&
@@ -421,6 +433,7 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 		conn->is_reset_vsafe0V = 0;
 		mca_log_err("recovery antiburn conn->usb_online is %d, conn->otg_plugin_status is %d, conn->cid_status is %d\n",
 			conn->usb_online, conn->otg_plugin_status, conn->cid_status);
+		connector_temp_uevent(connector_temp * 10);
 		adapter_reset_vsafe0V_uevent(conn->is_reset_vsafe0V);
 		if (conn->support_hw_antiburn) {
 			xr_pmic_gpio_set_value(XRING_PMIC_GPIO_NUM, 0);
@@ -439,6 +452,7 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 		connector_ntc_alarm_uevent(conn->ntc_alarm);
 	}
 	if (conn->triggered || !all_temps_valid || cid_ret != 0 ||
+	    online_ret < 0 || otg_ret < 0 ||
 	    conn->otg_plugin_status == 1 || conn->usb_online == 1)
 		conn->monitor_interval = CONNECTOR_ANTIBURN_WORK_INTERVAL_FAST;//interval 1s
 	else
@@ -580,11 +594,11 @@ static ssize_t antiburn_sysfs_show(struct device *dev,
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		antiburn_sysfs_field_tbl, ANTIBURN_SYSFS_ATTRS_SIZE);
 	if (!attr_info)
-		return -1;
+		return -EINVAL;
 
 	if (!conn) {
 		mca_log_err("%s dev_driverdata is null\n", __func__);
-		return -1;
+		return -ENODEV;
 	}
 	switch (attr_info->sysfs_attr_name) {
 	case CONNECTOR_PROP_TEMP_1:
@@ -622,11 +636,11 @@ static ssize_t antiburn_sysfs_store(struct device *dev,
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		antiburn_sysfs_field_tbl, ANTIBURN_SYSFS_ATTRS_SIZE);
 	if (!attr_info)
-		return -1;
+		return -EINVAL;
 
 	if (!conn) {
 		mca_log_err("%s dev_driverdata is null\n", __func__);
-		return -1;
+		return -ENODEV;
 	}
 
 	if (kstrtoint(buf, 10, &val))

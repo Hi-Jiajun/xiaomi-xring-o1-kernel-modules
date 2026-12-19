@@ -19,3 +19,4 @@ int xring_pcie_disable_data_trans(int port);
 
 int xring_pcie_set_speed(struct pci_dev *dev, int speed);
 int xring_pcie_app_l1sub_cfg(int port, bool enable);
+int xring_pcie_disable_ordering(int port);

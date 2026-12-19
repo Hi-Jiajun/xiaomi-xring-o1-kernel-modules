@@ -55,6 +55,7 @@
 #include <asm/io.h>
 #include <linux/sched.h>
 #include <linux/wait.h>
+#include <dt-bindings/xring/platform-specific/vpu/vdec/hantrodec_defs.h>
 #include "hantroabnormalirq.h"
 #include "vdec_trace.h"
 
@@ -84,10 +85,50 @@ static void process_vcd_line_cnt_irq(vcmd_mgr_t *vcmd_mgr, struct hantrovcmd_dev
 /**
  * process vcd bus-err abnormal irq
  */
-static void process_vcd_bus_err_irq(struct hantrovcmd_dev *dev, volatile void *hwregs, u32 irq)
+static noinline void process_vcd_bus_err_irq(struct hantrovcmd_dev *dev,
+					     struct cmdbuf_obj *obj,
+					     volatile void *hwregs, u32 irq)
 {
-	irq &= IRQ_BIT_MASK(VCD_STATUS_BUS_ERR_INT);
-	iowrite32(irq, (void __iomem *)(hwregs + 4*1));
+	u32 clear_irq;
+
+	/*
+	 * Gate VCD abnormal IRQ in VCMD first so a level-triggered bus-error
+	 * interrupt cannot re-enter GICv3 in a tight storm loop.
+	 */
+	if (dev && dev->hwregs) {
+		vcmd_write_reg((const void *)dev->hwregs,
+			       VCMD_REGISTER_EXT_INT_GATE_OFFSET,
+			       dev->intr_gate_mask | dev->abn_irq_mask);
+	}
+
+	/*
+	 * Record raw bus-error status into both the main swreg[1] slot (with
+	 * sw_dec_irq bit 8 cleared, matching process_vcd_slice_irq) and the
+	 * tail status word (matching stock OS4 process_vcd_bus_err_irq).
+	 */
+	if (obj && obj->status_va && dev && dev->subsys_info) {
+		u32 max_words = obj->status_size / sizeof(u32);
+		u32 main_idx = dev->subsys_info->reg_off[SUB_MOD_MAIN] / 2 / 4 + 1;
+
+		if (main_idx < max_words)
+			obj->status_va[main_idx] = irq & (~HANTRODEC_DEC_IRQ);
+		if (max_words > 0)
+			obj->status_va[max_words - 1] = irq;
+	}
+
+	/*
+	 * VC9000D swreg[1] IRQ status bits [25:8] are RW0C. Clearing only
+	 * VCD_STATUS_BUS_ERR_INT while leaving HANTRODEC_DEC_IRQ (0x100) and
+	 * HANTRODEC_DEC_E (0x1) active re-triggers SMMU translation faults and
+	 * IRQ storms. Clear both bit 13 and bit 8, mask VCD IRQ, and issue an
+	 * AXI-safe DEC_ABORT when DEC_E is set so DMA stops cleanly.
+	 */
+	clear_irq = irq & ~(VCD_STATUS_BUS_ERR_INT | VCD_STATUS_SLICE_READY_INT | HANTRODEC_DEC_IRQ);
+	if (clear_irq & HANTRODEC_DEC_E)
+		clear_irq |= HANTRODEC_DEC_ABORT | HANTRODEC_DEC_IRQ_DISABLE;
+	else
+		clear_irq |= HANTRODEC_DEC_IRQ_DISABLE;
+	iowrite32(clear_irq, (void __iomem *)(hwregs + 4 * 1));
 
 	/* Mark VCMD tail-page reg buffer dirty and immediately refresh swreg[309]
 	 * (0x1fc000 + main_off + 0x4d4) in IRQ-safe context to prevent cross-session
@@ -96,7 +137,19 @@ static void process_vcd_bus_err_irq(struct hantrovcmd_dev *dev, volatile void *h
 	vcmd_mark_dev_bus_err(dev);
 	vcmd_refresh_dev_hw_build_id(dev, true, "bus_err_irq");
 
-	vcmd_klog(LOGLVL_WARNING, "VCD has a bus err interrupt.\n");
+	/* Schedule bottom-half to abort the stuck VCMD cmdbuf with BUSERR. */
+	if (dev && !(dev->abn_irq_schedule & ABN_IRQ_SCHEDULE_BUS_ERR) &&
+	    ((obj && obj->cmdbuf_run_done == 0) ||
+	     (!obj && dev->state == VCMD_STATE_WORKING))) {
+		dev->abn_irq_schedule |= ABN_IRQ_SCHEDULE_BUS_ERR;
+#ifdef SUPPORT_WATCHDOG
+		if (dev->watchdog_state == WD_STATE_ACTIVE)
+			_vcmd_watchdog_pause(dev);
+#endif
+	}
+
+	vcmd_klog(LOGLVL_WARNING, "VCD has a bus err interrupt (swreg1=0x%x, cleared=0x%x).\n",
+		  irq, clear_irq);
 	if (vsi_dumplvl >= DUMP_REGISTER_LEVEL_BRIEF_ONERROR)
 		dump_brief_regs(dev, DUMP_STATE_REG | DUMP_BASE_INFO);
 	else
@@ -157,12 +210,17 @@ static void process_vcd_slice_irq(vcmd_mgr_t *vcmd_mgr,
 void process_vcd_abn_irq(vcmd_mgr_t *vcmd_mgr,
 						struct hantrovcmd_dev *dev, struct cmdbuf_obj *obj)
 {
-	struct vcmd_subsys_info *subsys = dev->subsys_info;
+	struct vcmd_subsys_info *subsys;
 	volatile void *hwregs;
 	unsigned long flags;
 	u32 irq;
 
+	if (!dev || !dev->subsys_info)
+		return;
+	subsys = dev->subsys_info;
 	hwregs = subsys->hwregs[SUB_MOD_MAIN];
+	if (!hwregs)
+		return;
 
 	// read VCD int_status
 	spin_lock_irqsave(&dev->abn_irq_lock, flags);
@@ -170,17 +228,26 @@ void process_vcd_abn_irq(vcmd_mgr_t *vcmd_mgr,
 	vcmd_klog(LOGLVL_VERBOSE, "abnormal irq is 0x%x\n", irq);
 	if (irq & VCD_STATUS_LINE_CNT_INT) {
 		/* pp line counter irq */
-		process_vcd_line_cnt_irq(vcmd_mgr, dev, obj, irq);
+		if (obj)
+			process_vcd_line_cnt_irq(vcmd_mgr, dev, obj, irq);
 	}
 
 	if (irq & VCD_STATUS_BUS_ERR_INT) {
 		/* bus-error irq */
-		process_vcd_bus_err_irq(dev, hwregs, irq);
-	}
-
-	if (irq & VCD_STATUS_SLICE_READY_INT) {
+		process_vcd_bus_err_irq(dev, obj, hwregs, irq);
+	} else if (irq & VCD_STATUS_SLICE_READY_INT) {
 		/* slice rdy irq */
-		process_vcd_slice_irq(vcmd_mgr, dev, obj, irq);
+		if (obj)
+			process_vcd_slice_irq(vcmd_mgr, dev, obj, irq);
+	} else if (!(irq & VCD_STATUS_LINE_CNT_INT)) {
+		/* Unknown/residual abnormal VCD IRQ: gate 0x64 to prevent level storm. */
+		if (dev->hwregs) {
+			vcmd_write_reg((const void *)dev->hwregs,
+				       VCMD_REGISTER_EXT_INT_GATE_OFFSET,
+				       dev->intr_gate_mask | dev->abn_irq_mask);
+		}
+		vcmd_klog(LOGLVL_WARNING,
+			  "VCD unhandled abnormal irq=0x%x, gated ext_int_gate.\n", irq);
 	}
 	spin_unlock_irqrestore(&dev->abn_irq_lock, flags);
 

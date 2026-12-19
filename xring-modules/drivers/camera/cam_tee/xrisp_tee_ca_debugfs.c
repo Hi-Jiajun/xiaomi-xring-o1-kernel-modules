@@ -32,7 +32,7 @@ static int xrisp_ca_dump_buffer_open(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static int xrisp_ca_dump_buffer_relase(struct inode *inode, struct file *filp)
+static int xrisp_ca_dump_buffer_release(struct inode *inode, struct file *filp)
 {
 	filp->private_data = NULL;
 	return 0;
@@ -162,7 +162,7 @@ mem_iounmap:
 static const struct file_operations xrisp_ca_dump_buffer_fops = {
 	.owner = THIS_MODULE,
 	.open = xrisp_ca_dump_buffer_open,
-	.release = xrisp_ca_dump_buffer_relase,
+	.release = xrisp_ca_dump_buffer_release,
 	.write = xrisp_ca_dump_buffer_write,
 	.llseek = generic_file_llseek,
 };

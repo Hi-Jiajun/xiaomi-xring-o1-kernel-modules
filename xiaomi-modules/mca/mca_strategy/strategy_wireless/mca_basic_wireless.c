@@ -959,9 +959,21 @@ static int strategy_wireless_get_max_power(struct strategy_wireless_dev *info)
 		max_power = WLS_SSDEV_POWER_MAX_20W;
 		break;
 	default:
-		max_power = WLS_SSDEV_POWER_MAX_INVALID;
+		if (!info->online) {
+			max_power = WLS_SSDEV_POWER_MAX_INVALID;
+		} else if (info->proc_data.epp && info->proc_data.tx_max_power > 0) {
+			max_power = info->proc_data.tx_max_power;
+		} else if (info->proc_data.fc_flag &&
+			   (info->proc_data.adapter_type == ADAPTER_PD ||
+			    info->proc_data.adapter_type == ADAPTER_QC3)) {
+			max_power = 10;
+		} else {
+			max_power = 5;
+		}
 		break;
 	}
+	if (info->max_power > 0 && max_power > info->max_power)
+		max_power = info->max_power;
 	if (max_power >= WLS_SSDEV_POWER_MAX_INVALID && max_power <= WLS_SSDEV_POWER_MAX_80W)
 		return max_power;
 	else
@@ -1045,6 +1057,7 @@ static int strategy_wireless_adapter_handle(struct strategy_wireless_dev *info)
 			info->proc_data.qc_enable = true;
 			info->proc_data.wireless_power.max_fcc = 4000;
 			info->proc_data.qc_type = ADP_ICON_TYPE_FLASH;
+			WRITE_ONCE(info->published_qc_type, ADP_ICON_TYPE_FLASH);
 			mca_log_info("[xiaomi]20W adapter set fcc as requested\n");
 			break;
 		case ADAPTER_XIAOMI_PD_40W:
@@ -1054,6 +1067,7 @@ static int strategy_wireless_adapter_handle(struct strategy_wireless_dev *info)
 			info->proc_data.qc_enable = true;
 			info->proc_data.wireless_power.max_fcc = 6000;
 			info->proc_data.qc_type = ADP_ICON_TYPE_SUPER;
+			WRITE_ONCE(info->published_qc_type, ADP_ICON_TYPE_SUPER);
 			mca_log_info("[xiaomi]30W adapter set fcc as requested\n");
 			break;
 		case ADAPTER_XIAOMI_PD_60W:
@@ -1068,6 +1082,7 @@ static int strategy_wireless_adapter_handle(struct strategy_wireless_dev *info)
 				info->proc_data.wireless_power.max_fcc = 9200;
 			}
 			info->proc_data.qc_type = ADP_ICON_TYPE_SUPER;
+			WRITE_ONCE(info->published_qc_type, ADP_ICON_TYPE_SUPER);
 			mca_log_info("[xiaomi]60W adapter set fcc as requested\n");
 			break;
 		case ADAPTER_XIAOMI_PD_50W:
@@ -1075,6 +1090,7 @@ static int strategy_wireless_adapter_handle(struct strategy_wireless_dev *info)
 			strategy_wireless_fcc_setting(info, true, 9200);
 			info->proc_data.wireless_power.max_fcc = 9200;
 			info->proc_data.qc_type = ADP_ICON_TYPE_SUPER;
+			WRITE_ONCE(info->published_qc_type, ADP_ICON_TYPE_SUPER);
 			mca_log_info("[xiaomi]40~50W adapter set fcc as requested\n");
 			info->proc_data.qc_enable = true;
 			break;
@@ -1944,27 +1960,74 @@ static int strategy_wireless_phone_sts_change(struct strategy_wireless_dev *info
 
 static void strategy_wireless_update_quick_charge_type(struct strategy_wireless_dev *info)
 {
+	int max_w = strategy_wireless_get_max_power(info);
+	int qc_type;
+
+	info->proc_data.wireless_power.max_power = max_w;
+	WRITE_ONCE(info->published_max_power, max_w);
 	if (info->batt_cold || info->batt_overhot) {
 		info->proc_data.qc_type = ADP_ICON_TYPE_NORMAL;
+		WRITE_ONCE(info->published_qc_type, ADP_ICON_TYPE_NORMAL);
 		return;
 	}
 
-	info->proc_data.wireless_power.max_power = strategy_wireless_get_max_power(info);
-	if (info->proc_data.wireless_power.max_power >= MCA_WLS_CHG_SUPER_CHG_POWER)
-		info->proc_data.qc_type = ADP_ICON_TYPE_SUPER;
-	else if (info->proc_data.wireless_power.max_power >= MCA_WLS_CHG_FLASH_CHG_POWER)
-		info->proc_data.qc_type = ADP_ICON_TYPE_FLASH;
+	if (max_w >= MCA_WLS_CHG_SUPER_CHG_POWER)
+		qc_type = ADP_ICON_TYPE_SUPER;
+	else if (max_w >= MCA_WLS_CHG_FLASH_CHG_POWER)
+		qc_type = ADP_ICON_TYPE_FLASH;
+	else if (max_w >= 10)
+		qc_type = ADP_ICON_TYPE_FAST;
 	else
-		info->proc_data.qc_type = ADP_ICON_TYPE_NORMAL;
+		qc_type = ADP_ICON_TYPE_NORMAL;
+	info->proc_data.qc_type = qc_type;
+	WRITE_ONCE(info->published_qc_type, qc_type);
 }
 
-static void strategy_wireless_pre_authen_process(struct strategy_wireless_dev *info)
+static void strategy_wireless_notify_power_changed(struct strategy_wireless_dev *info,
+	int prev_max_w, int prev_qc_type, bool force_qc_uevent)
+{
+	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
+	struct mca_event_notify_data event_data = { 0 };
+	int cur_max_w = info->proc_data.wireless_power.max_power;
+	int cur_qc_type = info->proc_data.qc_type;
+
+	if (force_qc_uevent || cur_qc_type != prev_qc_type) {
+		event_data.event = event;
+		event_data.event_len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+			"POWER_SUPPLY_QUICK_CHARGE_TYPE=%d", cur_qc_type);
+		mca_event_report_uevent(&event_data);
+	}
+	if (cur_max_w != prev_max_w) {
+		event_data.event = event;
+		event_data.event_len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+			"POWER_SUPPLY_WLS_MAX_POWER=%d", cur_max_w);
+		mca_event_report_uevent(&event_data);
+	}
+	if (cur_max_w != prev_max_w || cur_qc_type != prev_qc_type) {
+		struct power_supply *wls_psy = power_supply_get_by_name("wireless");
+
+		if (wls_psy) {
+			power_supply_changed(wls_psy);
+			power_supply_put(wls_psy);
+		}
+	}
+}
+
+#define MCA_WLS_AUTH_SYNC_MAX_RETRIES 5
+
+/* Caller must hold info->auth_lock. */
+static void strategy_wireless_pre_authen_process_locked(struct strategy_wireless_dev *info)
 {
 	int ret = 0;
 	int len = 0;
 	int tx_adapter = 0;
+	int prev_max_w;
+	int prev_qc_type;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
-	struct mca_event_notify_data event_data;
+	struct mca_event_notify_data event_data = { 0 };
+
+	if (!info->online)
+		return;
 
 	ret = platform_class_wireless_get_tx_adapter_by_i2c(WIRELESS_ROLE_MASTER, &tx_adapter);
 	if (ret) {
@@ -1987,15 +2050,145 @@ static void strategy_wireless_pre_authen_process(struct strategy_wireless_dev *i
 	event_data.event_len = len;
 	mca_event_report_uevent(&event_data);
 
-	if (info->proc_data.adapter_type == ADAPTER_SDP)
-		return;
-
+	prev_max_w = info->proc_data.wireless_power.max_power;
+	prev_qc_type = info->proc_data.qc_type;
 	strategy_wireless_update_quick_charge_type(info);
-	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-		"POWER_SUPPLY_QUICK_CHARGE_TYPE=%d", info->proc_data.qc_type);
-	event_data.event = event;
-	event_data.event_len = len;
-	mca_event_report_uevent(&event_data);
+	strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type,
+		info->proc_data.adapter_type != ADAPTER_SDP);
+}
+
+static void strategy_wireless_pre_authen_process(struct strategy_wireless_dev *info)
+{
+	mutex_lock(&info->auth_lock);
+	strategy_wireless_pre_authen_process_locked(info);
+	mutex_unlock(&info->auth_lock);
+}
+
+/* Caller must hold info->auth_lock and confirm info->online. */
+static void strategy_wireless_apply_authen_result_locked(struct strategy_wireless_dev *info,
+	int auth_val, bool from_sync)
+{
+	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
+	struct mca_event_notify_data event_data = { 0 };
+	WLS_DEBUG_SET_FOD_TYPE type = WLS_DEBUG_SET_FOD_NONE;
+	u8 uuid[4] = { 0 };
+	int tx_adapter = ADAPTER_NONE;
+	int num = info->proc_data.compat_num_valid ? info->proc_data.compat_num : -1;
+	int prev_max_w;
+	int prev_qc_type;
+	int interval;
+	int len;
+	bool adapter_changed;
+
+	info->proc_data.auth_data = auth_val;
+	if (platform_class_wireless_get_tx_uuid(WIRELESS_ROLE_MASTER, uuid) == 0) {
+		memcpy(info->proc_data.uuid, uuid, sizeof(uuid));
+		info->proc_data.uuid_value = ((u32)uuid[0] << 24) |
+					     ((u32)uuid[1] << 16) |
+					     ((u32)uuid[2] << 8) |
+					     (u32)uuid[3];
+	} else if (!from_sync) {
+		memset(info->proc_data.uuid, 0, sizeof(info->proc_data.uuid));
+		info->proc_data.uuid_value = 0;
+	}
+	mca_log_err("uuid_value is 0x%08x\n", info->proc_data.uuid_value);
+
+	(void)platform_class_wireless_get_tx_adapter(WIRELESS_ROLE_MASTER, &tx_adapter);
+	if (from_sync && tx_adapter <= ADAPTER_SDP)
+		(void)platform_class_wireless_get_tx_adapter_by_i2c(WIRELESS_ROLE_MASTER, &tx_adapter);
+	if (!from_sync || tx_adapter > ADAPTER_NONE)
+		info->proc_data.adapter_type = tx_adapter;
+
+	prev_max_w = info->proc_data.wireless_power.max_power;
+	prev_qc_type = info->proc_data.qc_type;
+
+	if (info->proc_data.auth_data != AUTH_STATUS_FAILED) {
+		if (info->proc_data.auth_data >= AUTH_STATUS_UUID_OK) {
+			platform_class_wireless_get_debug_fod_type(WIRELESS_ROLE_MASTER, &type);
+			if (type != WLS_DEBUG_SET_FOD_NONE)
+				platform_class_wireless_set_debug_fod_params(WIRELESS_ROLE_MASTER);
+			else
+				platform_class_wireless_set_fod_params(WIRELESS_ROLE_MASTER, info->proc_data.auth_data);
+		}
+
+		if (!info->proc_data.epp)
+			mca_log_info("bpp tx hw id: 0x%x, 0x%x\n", info->proc_data.uuid[0], info->proc_data.uuid[1]);
+		else {
+			num = strategy_wireless_get_compatible_info(info);
+			info->proc_data.compat_num = num;
+			info->proc_data.compat_num_valid = true;
+		}
+
+		if (info->proc_data.uuid[2] & 0x80)
+			info->proc_data.magnet_tx_flag = true;
+		mca_log_info("uuid2: 0x%x, magnet_tx_flag: %d\n", info->proc_data.uuid[2], info->proc_data.magnet_tx_flag);
+
+		if (num >= 0 && num < EXTERNAL_ADAPTER_DEFAULT) {
+			if (info->uuid_adapter_info[num].compatible_info.car_mounted &&
+			    info->proc_data.adapter_type >= ADAPTER_XIAOMI_QC3) {
+				info->wls_node.wls_car_adapter = 1;
+				len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+					"POWER_SUPPLY_WLS_CAR_ADAPTER=%d", info->wls_node.wls_car_adapter);
+				event_data.event = event;
+				event_data.event_len = len;
+				mca_event_report_uevent(&event_data);
+			}
+
+			if (info->uuid_adapter_info[num].compatible_info.musical_box)
+				info->proc_data.adapter_type = ADAPTER_VOICE_BOX;
+
+			if (info->project_vendor == WLS_CHIP_VENDOR_FUDA1665 &&
+			    info->uuid_adapter_info[num].compatible_info.low_inductance_50w_tx)
+				info->wls_node.low_inductance_offset =
+					info->uuid_adapter_info[num].compatible_info.low_inductance_50w_tx;
+
+			if ((info->uuid_adapter_info[num].compatible_info.low_inductance_50w_tx ||
+			     info->uuid_adapter_info[num].compatible_info.low_inductance_80w_tx) &&
+			    info->support_q_value) {
+				mca_log_info("send_tx_q_value_request\n");
+				strategy_wireless_add_trans_task_to_queue(info, TRANS_DATA_FLAG_QVALUE, 0);
+			}
+		}
+
+		adapter_changed = (info->proc_data.adapter_type_first != info->proc_data.adapter_type);
+		strategy_wireless_update_quick_charge_type(info);
+		if (adapter_changed) {
+			info->proc_data.adapter_type_first = info->proc_data.adapter_type;
+			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+				"POWER_SUPPLY_TX_ADAPTER=%d", info->proc_data.adapter_type);
+			event_data.event = event;
+			event_data.event_len = len;
+			mca_event_report_uevent(&event_data);
+		}
+		strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type,
+			adapter_changed);
+		if (adapter_changed)
+			schedule_delayed_work(&info->report_soc_decimal_work, msecs_to_jiffies(0));
+
+		if (info->proc_data.adapter_type >= ADAPTER_XIAOMI_QC3)
+			strategy_wireless_add_trans_task_to_queue(info, TRANS_DATA_FLAG_SOC, 0);
+
+		strategy_wireless_add_trans_task_to_queue(info, TRANS_DATA_FLAG_FAN_SPEED, 0);
+
+		if (!info->proc_data.fc_flag && !info->proc_data.fc_done) {
+			interval = info->head_cnt > 0 ? info->head_cnt * 500 : 500;
+			if (info->proc_data.adapter_type >= ADAPTER_XIAOMI_PD_50W)
+				schedule_delayed_work(&info->renegociation_work, msecs_to_jiffies(interval));
+			else {
+				strategy_wireless_adapter_handle(info);
+				schedule_delayed_work(&info->rx_fastcharge_work, msecs_to_jiffies(interval));
+			}
+		}
+	} else {
+		mca_log_info("authen failed!\n");
+		strategy_wireless_update_quick_charge_type(info);
+		strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type, false);
+		strategy_wireless_adapter_handle(info);
+		schedule_delayed_work(&info->update_wireless_thermal_work, msecs_to_jiffies(0));
+		info->proc_data.fc_done = true;
+		if (info->support_hall && info->proc_data.magnetic_case_flag)
+			strategy_wireless_phone_sts_change(info);
+	}
 }
 
 static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
@@ -2034,7 +2227,10 @@ static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
 	}
 
 	strategy_wireless_icl_setting(info, true, 0);
-	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(150));
+	mutex_lock(&info->auth_lock);
+	if (info->online)
+		schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(150));
+	mutex_unlock(&info->auth_lock);
 	schedule_delayed_work(&info->trans_data_work, msecs_to_jiffies(0));
 
 	cancel_delayed_work_sync(&info->renegociation_work);
@@ -2069,9 +2265,13 @@ static void strategy_wireless_power_good_on(struct strategy_wireless_dev *info)
 static void  strategy_wireless_reset_charge_para(struct strategy_wireless_dev *info)
 {
 	mca_log_info("stop charging\n");
+	mutex_lock(&info->auth_lock);
 	info->sw_cv_running = false;
+	WRITE_ONCE(info->published_max_power, 0);
+	WRITE_ONCE(info->published_qc_type, 0);
 	memset(&info->proc_data, 0, sizeof(info->proc_data));
 	memset(&info->wls_node, 0, sizeof(info->wls_node));
+	mutex_unlock(&info->auth_lock);
 
 	if (info->use_sc_buck) {
 		mca_vote(info->chg_enable_voter, "online", true, 1);
@@ -2141,10 +2341,12 @@ static void strategy_wireless_power_good_off(struct strategy_wireless_dev *info)
 
 static void strategy_wireless_process_online_change(int value, struct strategy_wireless_dev *info)
 {
-	if (value == info->online)
+	if (value == READ_ONCE(info->online))
 		return;
 
-	info->online = value;
+	mutex_lock(&info->auth_lock);
+	WRITE_ONCE(info->online, value);
+	mutex_unlock(&info->auth_lock);
 	if (value)
 		strategy_wireless_power_good_on(info);
 	else
@@ -2158,14 +2360,9 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 	u8 rcv_val = 0;
 	u8 err_code = 0;
 	int ret = 0;
-	static int num = 10;
+	int num = info->proc_data.compat_num_valid ? info->proc_data.compat_num : -1;
 	int tx_q2 = 0;
-	int len = 0;
 	int dfx_data[2] = { 0 };
-	int interval = 500;
-	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
-	struct mca_event_notify_data event_data;
-	WLS_DEBUG_SET_FOD_TYPE type = WLS_DEBUG_SET_FOD_NONE;
 
 	mca_log_info("wireless chg handler, int_index = %d\n", info->proc_data.int_flag);
 	switch (info->proc_data.int_flag) {
@@ -2194,6 +2391,16 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 		if (ret)
 			mca_log_info("get tx max power failed\n");
 
+		mutex_lock(&info->auth_lock);
+		if (info->online) {
+			int prev_max_w = info->proc_data.wireless_power.max_power;
+			int prev_qc_type = info->proc_data.qc_type;
+
+			strategy_wireless_update_quick_charge_type(info);
+			strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type, false);
+		}
+		mutex_unlock(&info->auth_lock);
+
 		if (info->proc_data.epp) {
 			strategy_wireless_icl_setting(info, true, 200);
 			schedule_delayed_work(&info->wls_drawload_work, msecs_to_jiffies(300));
@@ -2208,103 +2415,55 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 				strategy_wireless_stepper_pmic_icl(info, 250, 750, 100, 20);
 		}
 		break;
+	case RX_INT_FIRST_AUTHEN:
+		mca_log_info("RX_INT_FIRST_AUTHEN\n");
+		mutex_lock(&info->auth_lock);
+		if (info->online && info->proc_data.auth_data == AUTH_STATUS_FAILED &&
+		    info->proc_data.adapter_type <= ADAPTER_SDP)
+			strategy_wireless_pre_authen_process_locked(info);
+		mutex_unlock(&info->auth_lock);
+		break;
 	case RX_INT_AUTHEN_FINISH:
 		mca_log_err("RX_INT_AUTHEN_FINISH\n");
-		platform_class_wireless_get_auth_value(WIRELESS_ROLE_MASTER, &info->proc_data.auth_data);
-		platform_class_wireless_get_tx_uuid(WIRELESS_ROLE_MASTER, info->proc_data.uuid);
-		info->proc_data.uuid_value |= (info->proc_data.uuid[0] << 24 | info->proc_data.uuid[1] << 16 |
-										info->proc_data.uuid[2] << 8 | info->proc_data.uuid[3]);
-		mca_log_err("uuid_value is 0x%08x\n", info->proc_data.uuid_value);
-		platform_class_wireless_get_tx_adapter(WIRELESS_ROLE_MASTER, &info->proc_data.adapter_type);
+		{
+			int auth_val = AUTH_STATUS_FAILED;
 
-		if (info->proc_data.auth_data != AUTH_STATUS_FAILED) {
-			if (info->proc_data.auth_data >= AUTH_STATUS_UUID_OK) {
-				platform_class_wireless_get_debug_fod_type(WIRELESS_ROLE_MASTER, &type);
-				if (type != WLS_DEBUG_SET_FOD_NONE)
-					platform_class_wireless_set_debug_fod_params(WIRELESS_ROLE_MASTER);
-				else
-					platform_class_wireless_set_fod_params(WIRELESS_ROLE_MASTER, info->proc_data.auth_data);
+			mutex_lock(&info->auth_lock);
+			if (!info->online) {
+				mutex_unlock(&info->auth_lock);
+				break;
 			}
-
-			if (!info->proc_data.epp)
-				mca_log_info("bpp tx hw id: 0x%x, 0x%x\n", info->proc_data.uuid[0], info->proc_data.uuid[1]);
-			else
-				num = strategy_wireless_get_compatible_info(info);
-
-			if (info->proc_data.uuid[2] & 0x80)
-				info->proc_data.magnet_tx_flag = true;
-			mca_log_info("uuid2: 0x%x, magnet_tx_flag: %d\n", info->proc_data.uuid[2], info->proc_data.magnet_tx_flag);
-
-			if (num >= 0 && num < EXTERNAL_ADAPTER_DEFAULT) {
-				if (info->uuid_adapter_info[num].compatible_info.car_mounted && (info->proc_data.adapter_type >= ADAPTER_XIAOMI_QC3)) {
-					info->wls_node.wls_car_adapter = 1;
-					len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-						"POWER_SUPPLY_WLS_CAR_ADAPTER=%d", info->wls_node.wls_car_adapter);
-					event_data.event = event;
-					event_data.event_len = len;
-					mca_event_report_uevent(&event_data);
-				}
-
-				if (info->uuid_adapter_info[num].compatible_info.musical_box)
-					info->proc_data.adapter_type = ADAPTER_VOICE_BOX;
-
-				if (info->project_vendor == WLS_CHIP_VENDOR_FUDA1665 &&
-				info->uuid_adapter_info[num].compatible_info.low_inductance_50w_tx)
-					info->wls_node.low_inductance_offset = info->uuid_adapter_info[num].compatible_info.low_inductance_50w_tx;
-					//battmngr_plat_xiaomi_update_xm_properties_from_adsp(XM_POWER_SUPPLY_PROP_LOW_INDUCTANCE_OFFSET, 1);
-
+			ret = platform_class_wireless_get_auth_value(WIRELESS_ROLE_MASTER, &auth_val);
+			if (ret < 0) {
+				mca_log_err("get auth_value failed (%d), defer sync\n", ret);
+				info->proc_data.auth_finish_pending = true;
+				if (info->proc_data.auth_sync_cnt == 0)
+					info->proc_data.auth_sync_cnt = 1;
+				else if (info->proc_data.auth_sync_cnt >= MCA_WLS_AUTH_SYNC_MAX_RETRIES)
+					info->proc_data.auth_sync_cnt = MCA_WLS_AUTH_SYNC_MAX_RETRIES - 1;
+				mod_delayed_work(system_percpu_wq, &info->monitor_work, msecs_to_jiffies(300));
+				mutex_unlock(&info->auth_lock);
+				break;
 			}
-
-			if (num >= 0 && num < EXTERNAL_ADAPTER_DEFAULT) {
-				if ((info->uuid_adapter_info[num].compatible_info.low_inductance_50w_tx ||
-				info->uuid_adapter_info[num].compatible_info.low_inductance_80w_tx) && info->support_q_value) {
-					mca_log_info("send_tx_q_value_request\n");
-					strategy_wireless_add_trans_task_to_queue(info, TRANS_DATA_FLAG_QVALUE, 0);
-				}
+			info->proc_data.auth_finish_pending = false;
+			if (info->proc_data.fc_done ||
+			    (info->proc_data.auth_data != AUTH_STATUS_FAILED &&
+			     auth_val <= info->proc_data.auth_data)) {
+				mca_log_info("auth already finalized (auth=%d fc_done=%d), skip %d\n",
+					info->proc_data.auth_data, info->proc_data.fc_done, auth_val);
+				mutex_unlock(&info->auth_lock);
+				break;
 			}
-
-			strategy_wireless_update_quick_charge_type(info);
-			if (info->proc_data.adapter_type_first != info->proc_data.adapter_type) {
-				len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-					"POWER_SUPPLY_TX_ADAPTER=%d", info->proc_data.adapter_type);
-				event_data.event = event;
-				event_data.event_len = len;
-				mca_event_report_uevent(&event_data);
-
-				len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-					"POWER_SUPPLY_QUICK_CHARGE_TYPE=%d", info->proc_data.qc_type);
-				event_data.event = event;
-				event_data.event_len = len;
-				mca_event_report_uevent(&event_data);
-
-				schedule_delayed_work(&info->report_soc_decimal_work, msecs_to_jiffies(0));
-			}
-
-			if (info->proc_data.adapter_type >= ADAPTER_XIAOMI_QC3)
-				strategy_wireless_add_trans_task_to_queue(info, TRANS_DATA_FLAG_SOC, 0);
-
-			strategy_wireless_add_trans_task_to_queue(info, TRANS_DATA_FLAG_FAN_SPEED, 0);
-
-			interval = info->head_cnt > 0 ? info->head_cnt * 500 : 500;
-			if (info->proc_data.adapter_type >= ADAPTER_XIAOMI_PD_50W)
-				schedule_delayed_work(&info->renegociation_work, msecs_to_jiffies(interval));
-			else {
-				strategy_wireless_adapter_handle(info);
-				schedule_delayed_work(&info->rx_fastcharge_work, msecs_to_jiffies(interval));
-			}
-		} else {
-			mca_log_info("authen failed!\n");
-			strategy_wireless_adapter_handle(info);
-			schedule_delayed_work(&info->update_wireless_thermal_work, msecs_to_jiffies(0));
-			info->proc_data.fc_done = true;
-			if (info->support_hall && info->proc_data.magnetic_case_flag)
-				strategy_wireless_phone_sts_change(info);
+			strategy_wireless_apply_authen_result_locked(info, auth_val, false);
+			mutex_unlock(&info->auth_lock);
 		}
 		break;
 	case RX_INT_RENEGO_DONE:
 		mca_log_info("RX_INT_RENEGO_DONE\n");
 		cancel_delayed_work_sync(&info->renegociation_work);
-		strategy_wireless_rx_fastcharge_work(&info->rx_fastcharge_work.work);
+		if (READ_ONCE(info->online) && !READ_ONCE(info->proc_data.fc_flag) &&
+		    !READ_ONCE(info->proc_data.fc_done))
+			strategy_wireless_rx_fastcharge_work(&info->rx_fastcharge_work.work);
 		break;
 	case RX_INT_RENEGO_FAIL:
 		mca_log_info("RX_INT_RENEGO_FAIL\n");
@@ -2356,8 +2515,20 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *info)
 		}
 
 		if (info->proc_data.fc_flag || info->proc_data.set_fastcharge_vout_cnt >= FAST_CHARGE_RETRY_MAX_CNT) {
-			info->proc_data.fc_done = true;
-			if (info->support_hall && info->proc_data.magnetic_case_flag)
+			bool run_phone_sts = false;
+
+			mutex_lock(&info->auth_lock);
+			if (info->online) {
+				int prev_max_w = info->proc_data.wireless_power.max_power;
+				int prev_qc_type = info->proc_data.qc_type;
+
+				strategy_wireless_update_quick_charge_type(info);
+				strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type, false);
+				info->proc_data.fc_done = true;
+				run_phone_sts = info->support_hall && info->proc_data.magnetic_case_flag;
+			}
+			mutex_unlock(&info->auth_lock);
+			if (run_phone_sts)
 				strategy_wireless_phone_sts_change(info);
 		}
 		break;
@@ -2596,8 +2767,10 @@ static int strategy_wireless_process_event(int event, int value, void *data)
 	case MCA_EVENT_BATT_AUTH_PASS:
 		mca_log_info("receive batt_auth event, value %d\n", value);
 		mca_vote(info->charge_limit_voter, "batt_auth", false, 0);
+		mutex_lock(&info->auth_lock);
 		if (info->online)
 			mod_delayed_work(system_percpu_wq, &info->monitor_work, 0);
+		mutex_unlock(&info->auth_lock);
 		break;
 	case MCA_EVENT_CHARGE_ABNORMAL:
 		mca_log_info("adsp crash, stop charging\n");
@@ -2832,6 +3005,76 @@ static void strategy_wireless_sw_cv_stop(struct strategy_wireless_dev *info)
 	info->sw_cv_running = false;
 }
 
+static void strategy_wireless_try_sync_auth(struct strategy_wireless_dev *info)
+{
+	int auth_val = AUTH_STATUS_FAILED;
+	int tx_adapter = ADAPTER_NONE;
+	int prev_max_w;
+	int prev_qc_type;
+	u8 epp = 0;
+	u8 tx_max_p = 0;
+	bool pending;
+	bool ready;
+	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
+	struct mca_event_notify_data event_data = { 0 };
+
+	mutex_lock(&info->auth_lock);
+	if (!info->online || info->proc_data.fc_done ||
+	    info->proc_data.auth_data != AUTH_STATUS_FAILED ||
+	    info->proc_data.auth_sync_cnt >= MCA_WLS_AUTH_SYNC_MAX_RETRIES)
+		goto out_unlock;
+
+	pending = info->proc_data.auth_finish_pending;
+	/* Skip the initial +150 ms tick when no AUTHEN_FINISH retry is pending. */
+	if (info->proc_data.auth_sync_cnt++ == 0 && !pending)
+		goto out_unlock;
+
+	prev_max_w = info->proc_data.wireless_power.max_power;
+	prev_qc_type = info->proc_data.qc_type;
+
+	if (!info->proc_data.epp &&
+	    platform_class_wireless_get_rx_power_mode(WIRELESS_ROLE_MASTER, &epp) == 0 && epp)
+		info->proc_data.epp = epp;
+	if (!info->proc_data.tx_max_power &&
+	    platform_class_wireless_get_tx_max_power(WIRELESS_ROLE_MASTER, &tx_max_p) == 0 && tx_max_p)
+		info->proc_data.tx_max_power = tx_max_p;
+
+	if (platform_class_wireless_get_auth_value(WIRELESS_ROLE_MASTER, &auth_val) == 0) {
+		ready = pending || auth_val > AUTH_STATUS_UUID_OK ||
+			(auth_val == AUTH_STATUS_UUID_OK && info->proc_data.auth_sync_cnt >= 3);
+		if (ready) {
+			info->proc_data.auth_finish_pending = false;
+			strategy_wireless_apply_authen_result_locked(info, auth_val, true);
+			mca_log_info("auth sync recovered: auth=%d adapter=%d max_w=%d (try=%u pending=%d)\n",
+				auth_val, info->proc_data.adapter_type,
+				info->proc_data.wireless_power.max_power,
+				info->proc_data.auth_sync_cnt, pending);
+			goto out_unlock;
+		}
+	}
+
+	if (platform_class_wireless_get_tx_adapter_by_i2c(WIRELESS_ROLE_MASTER, &tx_adapter) == 0 &&
+	    tx_adapter > ADAPTER_SDP && tx_adapter != info->proc_data.adapter_type) {
+		info->proc_data.adapter_type_first = tx_adapter;
+		info->proc_data.adapter_type = tx_adapter;
+		strategy_wireless_update_quick_charge_type(info);
+		event_data.event = event;
+		event_data.event_len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+			"POWER_SUPPLY_TX_ADAPTER=%d", info->proc_data.adapter_type);
+		mca_event_report_uevent(&event_data);
+		strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type, true);
+		goto out_unlock;
+	}
+
+	if (info->proc_data.epp && info->proc_data.tx_max_power > 0) {
+		strategy_wireless_update_quick_charge_type(info);
+		strategy_wireless_notify_power_changed(info, prev_max_w, prev_qc_type, false);
+	}
+
+out_unlock:
+	mutex_unlock(&info->auth_lock);
+}
+
 static void strategy_wireless_monitor_work(struct work_struct *work)
 {
 	struct strategy_wireless_dev *info = container_of(work,
@@ -2844,12 +3087,16 @@ static void strategy_wireless_monitor_work(struct work_struct *work)
 	int jeita_hot_result = 1;
 	int chgr_stat;
 
+	if (!READ_ONCE(info->online))
+		return;
+
 	if (!info->thermal_phone_flag)
 		(void)mca_vote(info->input_limit_voter, "thermal_phone", false, 0);
 
 	jeita_hot_result = mca_get_client_vote(info->chg_enable_voter, "jeita-hot");
 	mca_log_info("jeita_hot vote value: %d\n", jeita_hot_result);
 
+	strategy_wireless_try_sync_auth(info);
 	strategy_wireless_get_qc_enable(info, &if_qc_enable);
 	if (jeita_hot_result == 1)
 		mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
@@ -2886,11 +3133,20 @@ static void strategy_wireless_monitor_work(struct work_struct *work)
 		strategy_wireless_sw_cv_stop(info);
 	}
 
-	if (quick_charge_status != MCA_QUICK_CHG_STS_CHARGING)
-		interval = MCA_WLS_CHG_MONITOR_WORK_FAST_INTERVAL;
-
 out:
-	schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(interval));
+	mutex_lock(&info->auth_lock);
+	if (info->online) {
+		if (quick_charge_status != MCA_QUICK_CHG_STS_CHARGING) {
+			if (info->proc_data.auth_sync_cnt < MCA_WLS_AUTH_SYNC_MAX_RETRIES &&
+			    !info->proc_data.fc_done &&
+			    info->proc_data.auth_data == AUTH_STATUS_FAILED)
+				interval = 1000;
+			else
+				interval = MCA_WLS_CHG_MONITOR_WORK_FAST_INTERVAL;
+		}
+		schedule_delayed_work(&info->monitor_work, msecs_to_jiffies(interval));
+	}
+	mutex_unlock(&info->auth_lock);
 }
 
 #define FCC_STEP 50
@@ -3051,7 +3307,8 @@ static void strategy_wireless_drawload_work(struct work_struct *work)
 		(void)platform_class_wireless_get_iout(WIRELESS_ROLE_MASTER, &rx_iout);
 		(void)platform_class_buckchg_ops_get_chg_status(MAIN_BUCK_CHARGER, &chgr_stat);
 		mca_log_info("BPP drawload, iwls:%d, chgr_sts:%d, iout:%d, vout:%d\n", iwls, chgr_stat, rx_iout, rx_vout);
-		if (chgr_stat == CHARGER_STATUS_FULLON || chgr_stat == CHARGER_STATUS_TAPER)
+		if (chgr_stat == CHARGER_STATUS_FULLON || chgr_stat == CHARGER_STATUS_TAPER ||
+		    chgr_stat == CHARGER_STATUS_TERMINATION)
 			break;
 		if (strategy_wireless_msleep(50, info))
 			return;
@@ -3448,14 +3705,14 @@ static int strategy_wireless_get_status(int status, void *value, void *data)
 		platform_class_wireless_is_present(WIRELESS_ROLE_MASTER, cur_val);
 		break;
 	case STRATEGY_STATUS_TYPE_QC_TYPE:
-		*cur_val = info->proc_data.qc_type;
+		*cur_val = READ_ONCE(info->published_qc_type);
 		break;
 	case STRATEGY_STATUS_TYPE_QC_ENABLE:
 		strategy_wireless_get_qc_enable(info, &enable);
 		*cur_val = (int)enable;
 		break;
 	case STRATEGY_STATUS_TYPE_POWER_MAX:
-		*cur_val = info->proc_data.wireless_power.max_power;
+		*cur_val = READ_ONCE(info->published_max_power);
 		break;
 	case STRATEGY_STATUS_TYPE_REV_TEST:
 		*cur_val = info->wait_for_reverse_test;
@@ -3974,6 +4231,7 @@ static int basic_wireless_class_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&info->header);
 	spin_lock_init(&info->list_lock);
+	mutex_init(&info->auth_lock);
 	init_waitqueue_head(&info->wait_que);
 	strategy_wireless_init_work(info);
 
@@ -3985,6 +4243,7 @@ static int basic_wireless_class_probe(struct platform_device *pdev)
 		mca_log_err("init voter err\n");
 		(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 			NULL, NULL, NULL, NULL);
+		mutex_destroy(&info->auth_lock);
 		device_init_wakeup(info->dev, false);
 		if (info->batt_psy) {
 			power_supply_put(info->batt_psy);
@@ -4026,6 +4285,9 @@ static void basic_wireless_class_remove(struct platform_device *pdev)
 	(void)mca_smartchg_if_ops_register(&g_basic_smartchg_if_ops);
 	strategy_wireless_remove_group(&pdev->dev);
 	if (info) {
+		mutex_lock(&info->auth_lock);
+		WRITE_ONCE(info->online, 0);
+		mutex_unlock(&info->auth_lock);
 		cancel_delayed_work_sync(&info->sw_cv_work);
 		cancel_delayed_work_sync(&info->mutex_unlock_work);
 		cancel_delayed_work_sync(&info->update_wireless_thermal_work);
@@ -4043,6 +4305,7 @@ static void basic_wireless_class_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&info->monitor_work);
 		cancel_delayed_work_sync(&info->trans_data_work);
 		strategy_wireless_destroy_voter(info);
+		mutex_destroy(&info->auth_lock);
 		if (info->batt_psy) {
 			power_supply_put(info->batt_psy);
 			info->batt_psy = NULL;

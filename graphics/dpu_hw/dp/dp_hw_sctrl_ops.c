@@ -57,6 +57,22 @@ void dp_hw_sctrl_powerdown_rate_sync_bypass(struct dpu_hw_blk *hw)
 	DP_REG_WRITE(hw, CFG_POWERDOWN_RATE_SYNC_BYPASS, 0x1);
 }
 
+void _dp_hw_sctrl_reset_module(struct dpu_hw_blk *hw)
+{
+	/* enter reset state for DPTX PHY, wait, then clear reset state */
+	DP_REG_WRITE(hw, EXT_SDP_TX_VG_SOFT_RESET_OFFSET + 0x4,
+			BIT(IP_RST_DPTX_PHY_N_SHIFT));
+	usleep_range(10, 20);
+	DP_REG_WRITE(hw, EXT_SDP_TX_VG_SOFT_RESET_OFFSET,
+			BIT(IP_RST_DPTX_PHY_N_SHIFT));
+}
+
+void _dp_hw_sctrl_set_ipi_src(struct dpu_hw_blk *hw)
+{
+	DP_BIT_WRITE(hw, DP_MUX_SEL_CFG_OFFSET, DPTX_IPI_INPUT_DPU,
+			CFG_DPTX_IPI_MUX_SEL_SHIFT, CFG_DPTX_IPI_MUX_SEL_LEN);
+}
+
 void dp_hw_sctrl_clear_reset(struct dpu_hw_blk *hw)
 {
 	usleep_range(10, 20);
@@ -176,7 +192,7 @@ void dp_hw_sctrl_hpd_trigger(struct dpu_hw_blk *hw, bool high)
 void dp_hw_sctrl_aux_enable(struct dpu_hw_blk *hw, bool enable)
 {
 	/* aux hys tune */
-	DP_BIT_WRITE(hw, DPTX_AUX_CFG_OFFSET, 0x1,
+	DP_BIT_WRITE(hw, DPTX_AUX_CFG_OFFSET, 0x2,
 			DP_AUX_HYS_TUNE_SHIFT, DP_AUX_HYS_TUNE_LEN);
 	/* aux vod tune */
 	DP_BIT_WRITE(hw, DPTX_AUX_CFG_OFFSET, 0x1,

@@ -16,7 +16,9 @@ int mpam_set_mbw_part_config(struct mpam_msc *msc, const u32 val);
 int mpam_get_mbw_part_config(struct mpam_msc *msc, u32 *reg);
 
 int mpam_set_partid_cpor_config(struct mpam_msc *msc, u16 partid, u32 val);
+int mpam_get_partid_cpor_config(struct mpam_msc *msc, u16 partid, u32 *reg);
 int mpam_set_partid_mbw_config(struct mpam_msc *msc, u16 partid, u32 val);
+int mpam_get_partid_mbw_config(struct mpam_msc *msc, u16 partid, u32 *reg);
 int mpam_apply_tier_profiles(struct mpam_msc *msc);
 int mpam_apply_telemetry_hint(struct mpam_msc *msc, u64 l3_access, u64 l3_refill,
 			      u64 amu_cycles, u64 amu_inst,

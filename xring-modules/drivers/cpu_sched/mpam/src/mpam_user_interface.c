@@ -6,6 +6,7 @@
 #include "mpam_user_interface.h"
 #include "mpam_partid_map_mgr.h"
 #include <linux/cpu.h>
+#include <linux/slab.h>
 
 #define TAG "xring-mpam-interface: "
 
@@ -125,6 +126,51 @@ static ssize_t mpam_partid_max_show(struct kobject *kobj, struct kobj_attribute 
 	if (max_pid < 0)
 		return max_pid;
 	return sprintf_s(buf, PAGE_SIZE - 1, "%u\n", (unsigned int)max_pid);
+}
+
+static ssize_t mpam_qos_enable_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	return sprintf_s(buf, PAGE_SIZE - 1, "%u\n",
+			 mpam_get_qos_enable() ? 1U : 0U);
+}
+
+static ssize_t mpam_qos_enable_store(struct kobject *kobj,
+				     struct kobj_attribute *attr,
+				     const char *buf, size_t count)
+{
+	bool enable = false;
+	int err;
+
+	err = kstrtobool(buf, &enable);
+	if (err)
+		return err;
+
+	err = mpam_set_qos_enable(enable);
+	return err ? err : (ssize_t)count;
+}
+
+static ssize_t mpam_high_qos_partid_show(struct kobject *kobj,
+					 struct kobj_attribute *attr,
+					 char *buf)
+{
+	return sprintf_s(buf, PAGE_SIZE - 1, "%u\n",
+			 (unsigned int)mpam_get_high_qos_partid());
+}
+
+static ssize_t mpam_high_qos_partid_store(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  const char *buf, size_t count)
+{
+	u16 partid = 0;
+	int err;
+
+	err = kstrtou16(buf, 0, &partid);
+	if (err)
+		return err;
+
+	err = mpam_set_high_qos_partid(partid);
+	return err ? err : (ssize_t)count;
 }
 
 static ssize_t mpam_partid_select_show(struct device *dev,
@@ -274,6 +320,31 @@ static ssize_t mpam_msc_lock_store(struct device *dev, struct device_attribute *
 }
 
 
+static ssize_t mpam_msc_partid_cpbm_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	struct mpam_msc *msc = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	u32 partid;
+
+	if (IS_ERR_OR_NULL(msc))
+		return -ENODEV;
+
+	for (partid = 0; partid <= msc->partid_max; partid++) {
+		u32 reg = 0U;
+		int ret = mpam_get_partid_cpor_config(msc, (u16)partid, &reg);
+
+		if (ret)
+			return ret;
+		if ((size_t)len + 24U >= PAGE_SIZE)
+			break;
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%u: 0x%x\n",
+				 partid, reg);
+	}
+	return len;
+}
+
 static ssize_t mpam_msc_partid_cpbm_store(struct device *dev,
 					  struct device_attribute *attr,
 					  const char *buf, size_t count)
@@ -288,6 +359,31 @@ static ssize_t mpam_msc_partid_cpbm_store(struct device *dev,
 	return ret ? ret : (ssize_t)count;
 }
 
+static ssize_t mpam_msc_partid_mbw_prop_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct mpam_msc *msc = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	u32 partid;
+
+	if (IS_ERR_OR_NULL(msc))
+		return -ENODEV;
+
+	for (partid = 0; partid <= msc->partid_max; partid++) {
+		u32 reg = 0U;
+		int ret = mpam_get_partid_mbw_config(msc, (u16)partid, &reg);
+
+		if (ret)
+			return ret;
+		if ((size_t)len + 24U >= PAGE_SIZE)
+			break;
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%u: 0x%x\n",
+				 partid, reg);
+	}
+	return len;
+}
+
 static ssize_t mpam_msc_partid_mbw_prop_store(struct device *dev,
 					      struct device_attribute *attr,
 					      const char *buf, size_t count)
@@ -300,6 +396,222 @@ static ssize_t mpam_msc_partid_mbw_prop_store(struct device *dev,
 		return -EINVAL;
 	ret = mpam_set_partid_mbw_config(msc, (u16)partid_u, mbw_u);
 	return ret ? ret : (ssize_t)count;
+}
+
+static ssize_t mpam_partids_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct mpam_msc *msc = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	u32 partid;
+
+	if (IS_ERR_OR_NULL(msc))
+		return -ENODEV;
+
+	for (partid = 0; partid <= msc->partid_max; partid++) {
+		u32 cpbm = 0U;
+		u32 mbw = 0U;
+
+		if (mpam_has_feature(mpam_feat_cpor_part, &msc->prop))
+			(void)mpam_get_partid_cpor_config(msc, (u16)partid, &cpbm);
+		if (mpam_has_feature(mpam_feat_mbw_prop, &msc->prop))
+			(void)mpam_get_partid_mbw_config(msc, (u16)partid, &mbw);
+		if ((size_t)len + 48U >= PAGE_SIZE)
+			break;
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "%u: cpbm=0x%x mbw=0x%x\n", partid, cpbm, mbw);
+	}
+	return len;
+}
+
+struct mpam_partid_kobj {
+	struct kobject kobj;
+	struct mpam_msc *msc;
+	u16 partid;
+};
+
+struct mpam_partid_attr {
+	struct attribute attr;
+	ssize_t (*show)(struct mpam_partid_kobj *pk, char *buf);
+	ssize_t (*store)(struct mpam_partid_kobj *pk, const char *buf,
+			 size_t count);
+};
+
+static ssize_t mpam_partid_kobj_cpbm_show(struct mpam_partid_kobj *pk, char *buf)
+{
+	u32 reg = 0U;
+	int ret;
+
+	ret = mpam_get_partid_cpor_config(pk->msc, pk->partid, &reg);
+	if (ret)
+		return ret;
+	return sprintf_s(buf, PAGE_SIZE - 1, "0x%x\n", reg);
+}
+
+static ssize_t mpam_partid_kobj_cpbm_store(struct mpam_partid_kobj *pk,
+					   const char *buf, size_t count)
+{
+	u32 reg = 0U;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &reg);
+	if (ret)
+		return ret;
+	ret = mpam_set_partid_cpor_config(pk->msc, pk->partid, reg);
+	return ret ? ret : (ssize_t)count;
+}
+
+static ssize_t mpam_partid_kobj_mbw_show(struct mpam_partid_kobj *pk, char *buf)
+{
+	u32 reg = 0U;
+	int ret;
+
+	ret = mpam_get_partid_mbw_config(pk->msc, pk->partid, &reg);
+	if (ret)
+		return ret;
+	return sprintf_s(buf, PAGE_SIZE - 1, "0x%x\n", reg);
+}
+
+static ssize_t mpam_partid_kobj_mbw_store(struct mpam_partid_kobj *pk,
+					  const char *buf, size_t count)
+{
+	u32 reg = 0U;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &reg);
+	if (ret)
+		return ret;
+	ret = mpam_set_partid_mbw_config(pk->msc, pk->partid, reg);
+	return ret ? ret : (ssize_t)count;
+}
+
+static struct mpam_partid_attr mpam_partid_attr_cpbm = {
+	.attr = { .name = "cpbm", .mode = MODE_RW },
+	.show = mpam_partid_kobj_cpbm_show,
+	.store = mpam_partid_kobj_cpbm_store,
+};
+
+static struct mpam_partid_attr mpam_partid_attr_mbw = {
+	.attr = { .name = "mbw", .mode = MODE_RW },
+	.show = mpam_partid_kobj_mbw_show,
+	.store = mpam_partid_kobj_mbw_store,
+};
+
+static ssize_t mpam_partid_attr_show(struct kobject *kobj,
+				     struct attribute *attr, char *buf)
+{
+	struct mpam_partid_kobj *pk =
+		container_of(kobj, struct mpam_partid_kobj, kobj);
+	struct mpam_partid_attr *pa =
+		container_of(attr, struct mpam_partid_attr, attr);
+
+	if (!pa->show)
+		return -EIO;
+	return pa->show(pk, buf);
+}
+
+static ssize_t mpam_partid_attr_store(struct kobject *kobj,
+				      struct attribute *attr, const char *buf,
+				      size_t count)
+{
+	struct mpam_partid_kobj *pk =
+		container_of(kobj, struct mpam_partid_kobj, kobj);
+	struct mpam_partid_attr *pa =
+		container_of(attr, struct mpam_partid_attr, attr);
+
+	if (!pa->store)
+		return -EIO;
+	return pa->store(pk, buf, count);
+}
+
+static const struct sysfs_ops mpam_partid_sysfs_ops = {
+	.show = mpam_partid_attr_show,
+	.store = mpam_partid_attr_store,
+};
+
+static void mpam_partid_kobj_release(struct kobject *kobj)
+{
+	struct mpam_partid_kobj *pk =
+		container_of(kobj, struct mpam_partid_kobj, kobj);
+
+	kfree(pk);
+}
+
+static const struct kobj_type mpam_partid_cfg_ktype = {
+	.sysfs_ops = &mpam_partid_sysfs_ops,
+	.release = mpam_partid_kobj_release,
+};
+
+static void mpam_msc_partid_kobjs_destroy(struct mpam_msc *msc)
+{
+	u32 i;
+
+	if (!msc->partid_kobjs)
+		return;
+
+	for (i = 0; i < msc->partid_kobj_cnt; i++) {
+		struct mpam_partid_kobj *pk = msc->partid_kobjs[i];
+
+		if (!pk)
+			continue;
+		if (mpam_has_feature(mpam_feat_mbw_prop, &msc->prop))
+			sysfs_remove_file(&pk->kobj, &mpam_partid_attr_mbw.attr);
+		if (mpam_has_feature(mpam_feat_cpor_part, &msc->prop))
+			sysfs_remove_file(&pk->kobj, &mpam_partid_attr_cpbm.attr);
+		kobject_put(&pk->kobj);
+		msc->partid_kobjs[i] = NULL;
+	}
+	kfree(msc->partid_kobjs);
+	msc->partid_kobjs = NULL;
+	msc->partid_kobj_cnt = 0;
+}
+
+static int mpam_msc_partid_kobjs_create(struct mpam_msc *msc)
+{
+	u32 cnt = (u32)msc->partid_max + 1U;
+	u32 i;
+	int ret;
+
+	msc->partid_kobjs = kcalloc(cnt, sizeof(*msc->partid_kobjs), GFP_KERNEL);
+	if (!msc->partid_kobjs)
+		return -ENOMEM;
+	msc->partid_kobj_cnt = cnt;
+
+	for (i = 0; i < cnt; i++) {
+		struct mpam_partid_kobj *pk = kzalloc(sizeof(*pk), GFP_KERNEL);
+
+		if (!pk) {
+			ret = -ENOMEM;
+			goto err_cleanup;
+		}
+		pk->msc = msc;
+		pk->partid = (u16)i;
+		ret = kobject_init_and_add(&pk->kobj, &mpam_partid_cfg_ktype,
+					   &msc->pdev->dev.kobj, "p%u", i);
+		if (ret) {
+			kobject_put(&pk->kobj);
+			goto err_cleanup;
+		}
+		msc->partid_kobjs[i] = pk;
+
+		if (mpam_has_feature(mpam_feat_cpor_part, &msc->prop)) {
+			ret = sysfs_create_file(&pk->kobj,
+						&mpam_partid_attr_cpbm.attr);
+			if (ret)
+				goto err_cleanup;
+		}
+		if (mpam_has_feature(mpam_feat_mbw_prop, &msc->prop)) {
+			ret = sysfs_create_file(&pk->kobj,
+						&mpam_partid_attr_mbw.attr);
+			if (ret)
+				goto err_cleanup;
+		}
+	}
+	return 0;
+
+err_cleanup:
+	mpam_msc_partid_kobjs_destroy(msc);
+	return ret;
 }
 
 static ssize_t mpam_tier_apply_store(struct device *dev,
@@ -339,8 +651,11 @@ static ssize_t mpam_telemetry_tune_store(struct device *dev,
 static DEVICE_ATTR(mpam_cpbm, MODE_RW, mpam_cpbm_show, mpam_cpbm_store);
 static DEVICE_ATTR(mpam_mbw_prop, MODE_RW, mpam_mbw_prop_show,
 		   mpam_mbw_prop_store);
-static DEVICE_ATTR(mpam_partid_cpbm, 0220, NULL, mpam_msc_partid_cpbm_store);
-static DEVICE_ATTR(mpam_partid_mbw_prop, 0220, NULL, mpam_msc_partid_mbw_prop_store);
+static DEVICE_ATTR(mpam_partid_cpbm, MODE_RW, mpam_msc_partid_cpbm_show,
+		   mpam_msc_partid_cpbm_store);
+static DEVICE_ATTR(mpam_partid_mbw_prop, MODE_RW, mpam_msc_partid_mbw_prop_show,
+		   mpam_msc_partid_mbw_prop_store);
+static DEVICE_ATTR(partids, MODE_RO, mpam_partids_show, NULL);
 static DEVICE_ATTR(mpam_tier_apply, 0220, NULL, mpam_tier_apply_store);
 static DEVICE_ATTR(mpam_telemetry_tune, 0220, NULL, mpam_telemetry_tune_store);
 static DEVICE_ATTR(mpam_partid_select, MODE_RW, mpam_partid_select_show,
@@ -351,6 +666,7 @@ static DEVICE_ATTR(mpam_msc_lock, MODE_RW, mpam_msc_lock_show,
 static struct attribute *mpam_msc_attrs[] = {
 	&dev_attr_mpam_partid_select.attr,
 	&dev_attr_mpam_msc_lock.attr,
+	&dev_attr_partids.attr,
 	&dev_attr_mpam_tier_apply.attr,
 	&dev_attr_mpam_telemetry_tune.attr,
 	NULL
@@ -368,6 +684,11 @@ static struct kobj_attribute mpam_partid_map_cgroup_attr =
 static struct kobj_attribute mpam_partid_map_task_attr =
 	__ATTR_WO(mpam_partid_map_task);
 static struct kobj_attribute mpam_enable = __ATTR_RW_MODE(mpam_enable, MODE_RW);
+static struct kobj_attribute qos_enable_attr =
+	__ATTR(qos_enable, MODE_RW, mpam_qos_enable_show, mpam_qos_enable_store);
+static struct kobj_attribute high_qos_partid_attr =
+	__ATTR(high_qos_partid, MODE_RW, mpam_high_qos_partid_show,
+	       mpam_high_qos_partid_store);
 
 static struct attribute *mpam_partid_map_attrs[] = {
 	&mpam_partid_max_attr.attr,
@@ -375,6 +696,8 @@ static struct attribute *mpam_partid_map_attrs[] = {
 	&mpam_partid_map_cgroup_attr.attr,
 	&mpam_partid_map_task_attr.attr,
 	&mpam_enable.attr,
+	&qos_enable_attr.attr,
+	&high_qos_partid_attr.attr,
 	NULL
 };
 
@@ -426,7 +749,16 @@ int mpam_msc_sysfs_interface_init(struct mpam_msc *msc)
 			goto prop_err;
 		}
 	}
+
+	ret = mpam_msc_partid_kobjs_create(msc);
+	if (ret)
+		goto kobj_err;
 	return 0;
+kobj_err:
+	if (mpam_has_feature(mpam_feat_mbw_prop, &msc->prop)) {
+		device_remove_file(dev, &dev_attr_mpam_partid_mbw_prop);
+		device_remove_file(dev, &dev_attr_mpam_mbw_prop);
+	}
 prop_err:
 	if (mpam_has_feature(mpam_feat_cpor_part, &msc->prop)) {
 		device_remove_file(dev, &dev_attr_mpam_partid_cpbm);
@@ -445,6 +777,7 @@ void mpam_msc_sysfs_interface_exit(struct mpam_msc *msc)
 	if (IS_ERR_OR_NULL(msc) || !msc->pdev)
 		return;
 	dev = &msc->pdev->dev;
+	mpam_msc_partid_kobjs_destroy(msc);
 	if (mpam_has_feature(mpam_feat_mbw_prop, &msc->prop)) {
 		device_remove_file(dev, &dev_attr_mpam_partid_mbw_prop);
 		device_remove_file(dev, &dev_attr_mpam_mbw_prop);

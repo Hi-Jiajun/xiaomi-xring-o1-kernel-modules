@@ -215,8 +215,11 @@ void venc_clk_rate_config(venc_power_mgr* power_mgr, unsigned long rate) {
 
 	if (clk && __clk_is_enabled(clk)) {
 		const char *clk_name = _venc_get_clk_name(power_mgr->venc_clk);
-		if (low_temp_state && rate > VENC_CLK_MAX_RATE_LOW_TEMP) {		
-			todo_rate = VENC_CLK_MAX_RATE_LOW_TEMP;
+		unsigned long low_temp_cap = power_mgr->dvfs_cfg.low_temp_rate ?
+					     power_mgr->dvfs_cfg.low_temp_rate :
+					     VENC_CLK_MAX_RATE_LOW_TEMP;
+		if (low_temp_state && rate > low_temp_cap) {
+			todo_rate = low_temp_cap;
 			venc_pm_klog(LOGLVL_INFO, "clk low temp protection!");
 		}
 		ret = clk_set_rate(clk, todo_rate);

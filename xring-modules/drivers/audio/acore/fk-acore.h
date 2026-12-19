@@ -145,6 +145,8 @@ struct acore_stream {
 	 */
 	uint32_t chan_map_info0;
 	uint32_t chan_map_info1;
+	/* Align with OS4.0.5.0 xring_audio_hw_soc.ko struct acore_stream ABI (state @ 0x104) */
+	uint32_t _abi_rsv_0x100;
 
 	enum acore_stream_state state;
 	enum stream_dir strm_dir;
@@ -163,9 +165,11 @@ struct acore_stream {
 
 	/* share memory info */
 	struct share_mem smem;
-	/* audif path info */
-	struct adsp_io_buffer adsIOBuffer;
-	struct audif_reg_devpath audifRegDevpath;
+	/*
+	 * Legacy unused adsIOBuffer / audifRegDevpath fields removed so
+	 * strm_data_list (0x198) and cur_buf (0x1a8) match OS4.0.5.0
+	 * xring_audio_hw_soc.ko ABI byte-for-byte.
+	 */
 
 	/* operation flag */
 	atomic_t write_flag;
@@ -276,6 +280,7 @@ struct acore_stream *fk_acore_stream_get(uint16_t session_id);
 struct acore_stream *fk_acore_stream_get_by_scene(uint8_t scene_id, uint8_t ins_id);
 struct acore_stream *fk_acore_stream_alloc(uint16_t session_id);
 int fk_acore_stream_prepare(struct acore_stream *ac_strm);
+int fk_acore_stream_prepare_cb(struct acore_stream *ac_strm, fk_acore_cb cb, void *priv);
 void fk_acore_stream_idle(struct acore_stream *ac_strm);
 int fk_acore_stream_free(struct acore_stream *ac_strm);
 

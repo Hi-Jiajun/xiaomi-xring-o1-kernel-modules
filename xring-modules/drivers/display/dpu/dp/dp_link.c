@@ -288,11 +288,26 @@ void dp_link_get_numerical_rate_and_clk(int rate_code,
 
 static int dp_link_update_link_status(struct dp_link *link)
 {
-	if (drm_dp_dpcd_read_link_status(&link->aux->base, link->link_status) <
-			DP_LINK_STATUS_SIZE) {
-		DP_DEBUG("failed to read link status\n");
-		return -EPROTO;
+	int ret;
+
+	ret = drm_dp_dpcd_read_link_status(&link->aux->base, link->link_status);
+	/*
+	 * Linux 6.18 drm_dp_dpcd_read_link_status() uses drm_dp_dpcd_read_data()
+	 * (verified in local 6.18.32 and 6.18.67 trees): returns 0 on success
+	 * and a negative errno (-EPROTO on short read); older kernels (e.g. 6.6)
+	 * return DP_LINK_STATUS_SIZE (6) on success.
+	 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	if (ret < 0) {
+		DP_WARN("failed to read link status, ret %d\n", ret);
+		return ret;
 	}
+#else
+	if (ret < DP_LINK_STATUS_SIZE) {
+		DP_WARN("failed to read link status, ret %d\n", ret);
+		return (ret < 0) ? ret : -EPROTO;
+	}
+#endif
 
 	return 0;
 }
@@ -310,12 +325,20 @@ static void __maybe_unused dp_link_dump_link_status(struct dp_link *link)
 bool dp_link_check_link_status(struct dp_link *link)
 {
 	struct dp_link_phy_status *phy_status = &link->phy_status;
+	int ret;
 
-	if (drm_dp_dpcd_read_link_status(&link->aux->base, link->link_status) <
-			DP_LINK_STATUS_SIZE) {
-		DP_WARN("failed to read link status\n");
+	ret = drm_dp_dpcd_read_link_status(&link->aux->base, link->link_status);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	if (ret < 0) {
+		DP_WARN("failed to read link status, ret %d\n", ret);
 		return false;
 	}
+#else
+	if (ret < DP_LINK_STATUS_SIZE) {
+		DP_WARN("failed to read link status, ret %d\n", ret);
+		return false;
+	}
+#endif
 
 	if (!drm_dp_clock_recovery_ok(link->link_status, phy_status->lane_count)) {
 		DP_WARN("clock_recovery is not done\n");
@@ -392,12 +415,22 @@ static int dp_link_training_init(struct dp_link *link)
 	struct dp_link_phy_param *phy_param = &link->phy_param;
 	struct dp_link_phy_status *phy_status = &link->phy_status;
 	struct dp_hw_ctrl *hw_ctrl = link->hw_ctrl;
+	struct dp_hw_sctrl *hw_sctrl = link->hw_sctrl;
 	struct drm_dp_aux *aux = &link->aux->base;
+	int ret;
+
+	DP_INFO("link training init: lanes=%d rate=%s ssc=%d ef=%d fec=%d\n",
+			phy_param->init_lane_count,
+			to_link_rate_str(phy_param->init_link_rate),
+			phy_param->ssc_en, phy_param->enhance_frame_en,
+			phy_param->fec_en);
 
 	if (drm_dp_read_dpcd_caps(aux, link->dpcd_caps)) {
 		DP_ERROR("failed to read dpcd caps\n");
 		goto link_conn_err;
 	}
+
+	hw_ctrl->ops->enable_enhance_framing(&hw_ctrl->hw, phy_param->enhance_frame_en);
 
 	if (phy_param->fec_en) {
 		hw_ctrl->ops->enable_enhance_frame_with_fec(&hw_ctrl->hw, true);
@@ -405,6 +438,8 @@ static int dp_link_training_init(struct dp_link *link)
 			DP_ERROR("failed to set dpcd fec_ready\n");
 			goto link_conn_err;
 		}
+	} else {
+		hw_ctrl->ops->enable_enhance_frame_with_fec(&hw_ctrl->hw, false);
 	}
 
 	hw_ctrl->ops->disable_ssc(&hw_ctrl->hw, !phy_param->ssc_en);
@@ -420,6 +455,13 @@ static int dp_link_training_init(struct dp_link *link)
 			DP_SET_ANSI_8B10B) < 1) {
 		DP_ERROR("failed to set dpcd link channel coding\n");
 		goto link_conn_err;
+	}
+
+	ret = hw_ctrl->ops->set_per_lane_power_mode(&hw_ctrl->hw, &hw_sctrl->hw,
+			PHY_POWERDOWN_STATE_POWER_ON);
+	if (ret) {
+		DP_ERROR("failed to power on dp phy lanes, ret %d\n", ret);
+		return ret;
 	}
 
 	/* link training initial lane count and link rate */
@@ -600,7 +642,7 @@ static void dp_link_get_adjusted_vswing_preemp(struct dp_link *link,
 			preemp_level[i] = MAX_PRE_EMPHASIS_LEVEL;
 		}
 
-		if (preemp_level[i] != phy_status->swing_level[i] ||
+		if (swing_level[i] != phy_status->swing_level[i] ||
 				preemp_level[i] != phy_status->preemp_level[i])
 			*is_updated = true;
 	}
@@ -720,6 +762,11 @@ static int dp_link_training_cr(struct dp_link *link)
 	} while (retry < DP_LINK_TRAINING_CR_RETRY_CNT &&
 			not_updated < DP_LINK_TRAINING_CR_NOT_UPDATED_CNT);
 
+	DP_WARN("CR failed: lanes=%d rate=%s retry=%u not_upd=%u st=%02x %02x %02x\n",
+			phy_status->lane_count, to_link_rate_str(phy_status->link_rate),
+			retry, not_updated, link->link_status[0],
+			link->link_status[1], link->link_status[2]);
+
 	ret = dp_link_reduce_link_rate(link);
 	if (ret == 0)
 		goto again;
@@ -766,6 +813,11 @@ static int dp_link_training_eq(struct dp_link *link)
 
 		retry++;
 	} while (retry < DP_LINK_TRAINING_EQ_RETRY_CNT);
+
+	DP_WARN("EQ failed: lanes=%d rate=%s retry=%u pat=%d st=%02x %02x %02x\n",
+			phy_status->lane_count, to_link_rate_str(phy_status->link_rate),
+			retry, phy_param->eq_pattern, link->link_status[0],
+			link->link_status[1], link->link_status[2]);
 
 	ret = dp_link_reduce_link_rate(link);
 	if (ret == 0)

@@ -15,9 +15,58 @@
 #ifndef _DSI_INTERNAL_H_
 #define _DSI_INTERNAL_H_
 
+#include <linux/errno.h>
+#include <linux/types.h>
 #include "drm/drm_mipi_dsi.h"
 
-#define MEM_DPU_BASE_ADDR 0xE7000000
+#define MEM_DPU_BASE_ADDR       0xE7000000U
+/* DPU MMIO aperture [0xE7000000, 0xE7200000) before VEU at 0xE7200000 */
+#define MEM_DPU_MAX_WINDOW_SIZE 0x00200000U
+
+/*
+ * Normalize DPU-relative DSI hardware block resources (tmg, dctrl, dsctrl)
+ * across OS4 relative-offset DT (< MEM_DPU_BASE_ADDR, e.g. 0x51200) and
+ * legacy OS3 absolute-PA DT (>= MEM_DPU_BASE_ADDR, e.g. 0xE7051200).
+ * Reject zero-size, out-of-window, or overflowing ranges fail-closed instead
+ * of wrapping u32 offset to +0x19xxxxxx (+400 MiB OOB).
+ */
+static inline int dsi_resolve_dpu_blk_offset(resource_size_t start,
+		resource_size_t size, u32 *blk_offset)
+{
+	u64 offset;
+
+	if (!blk_offset || size == 0 || (u64)size > MEM_DPU_MAX_WINDOW_SIZE)
+		return -EINVAL;
+
+	if ((u64)start >= (u64)MEM_DPU_BASE_ADDR)
+		offset = (u64)start - (u64)MEM_DPU_BASE_ADDR;
+	else
+		offset = (u64)start;
+
+	if (offset >= (u64)MEM_DPU_MAX_WINDOW_SIZE ||
+	    (u64)size > (u64)MEM_DPU_MAX_WINDOW_SIZE - offset)
+		return -ERANGE;
+
+	*blk_offset = (u32)offset;
+	return 0;
+}
+
+/*
+ * Validate a normalized DPU-relative DSI hardware block against the actual
+ * mapped DPU MMIO aperture (e.g. 0x5A000 on XRING O1) before binding
+ * hw_blk->iomem_base.
+ */
+static inline int dsi_validate_dpu_blk_range(u32 blk_offset, u32 blk_len,
+		u32 aperture_len)
+{
+	if (blk_len == 0 || aperture_len == 0)
+		return -EINVAL;
+
+	if (blk_offset >= aperture_len || blk_len > aperture_len - blk_offset)
+		return -ERANGE;
+
+	return 0;
+}
 #define MIPI_DCS_SET_TE_SCANLINE         0x44
 #define MIPI_DCS_SET_COLUMN_ADDRESS      0x2A
 #define MIPI_DCS_SET_PAGE_ADDRESS        0x2B

@@ -24,7 +24,7 @@
 #define STATUS_TOF_NO_OBJECT 255
 
 #define XRISP_TOF_FIRMWARE_NUM 8192
-#define XRISP_TOF_FIRMWARE_NAME "com.xring.cam_tof.vi5301_v3_20241108.bin"
+#define XRISP_TOF_FIRMWARE_NAME "com.xring.cam_tof.vi5301_v4_20250523.bin"
 
 union inte_data {
 	uint32_t intecnts;
@@ -35,12 +35,18 @@ static int load_firmware(struct xrisp_tof_data *dev, uint8_t *fw_buf)
 {
 	int ret = 0;
 	int fw_size;
-	const struct firmware *vi5301_firmware;
+	const struct firmware *vi5301_firmware = NULL;
 
 	ret = request_firmware(&vi5301_firmware, XRISP_TOF_FIRMWARE_NAME, &dev->client->dev);
 	if (ret || !vi5301_firmware) {
-		XRISP_PR_ERROR("Firmware request failed!");
-		return ret;
+		XRISP_PR_ERROR("Firmware request failed, ret=%d!", ret);
+		return ret ? ret : -EINVAL;
+	}
+	if (vi5301_firmware->size == 0 || vi5301_firmware->size > XRISP_TOF_FIRMWARE_NUM) {
+		XRISP_PR_ERROR("Invalid firmware size %zu (limit 1..%d)!",
+			       vi5301_firmware->size, XRISP_TOF_FIRMWARE_NUM);
+		release_firmware(vi5301_firmware);
+		return -EINVAL;
 	}
 	fw_size = (int)vi5301_firmware->size;
 	XRISP_PR_INFO("vi5301_firmware size: %d bytes", fw_size);
@@ -88,7 +94,7 @@ static int read_chip_version(struct xrisp_tof_data *dev)
 int debug_dump_reg(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
-	uint8_t buff[0x4B];
+	uint8_t buff[0x4B] = {0};
 
 	ret = xrisp_tof_read_multibytes(dev, 0x00, buff, 0x4B);
 	if (ret)
@@ -119,16 +125,15 @@ static int wait_for_cpu_ready(struct xrisp_tof_data *dev)
 	} while ((retry++ < XRISP_TOF_MAX_WAIT_RETRY) && (cpu_status & 0x01));
 
 	if (retry >= XRISP_TOF_MAX_WAIT_RETRY) {
-		XRISP_PR_ERROR("CPU is busy, cpu_status = %d", cpu_status);
+		XRISP_PR_ERROR("CPU is busy, cpu_status = %d, stop when cpu is busy", cpu_status);
 		(void)debug_dump_reg(dev);
-		ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_PW_CTRL, 0x0E);
-		if (ret)
+		ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_CMD, XRISP_TOF_STOP_RANGE_CMD);
+		if (ret) {
+			XRISP_PR_ERROR("Stop failed when cpu is busy, ret=%d.", ret);
 			return ret;
-		mdelay(2);
-		ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_PW_CTRL, 0x0F);
-		if (ret)
-			return ret;
-		mdelay(2);
+		}
+		mdelay(5);
+		(void)debug_dump_reg(dev);
 
 		retry = 0;
 		do {
@@ -166,8 +171,8 @@ static int init_firmware(struct xrisp_tof_data *dev)
 
 	fw_size = load_firmware(dev, fw_buf);
 	if (fw_size <= 0) {
-		XRISP_PR_ERROR("Firmware load failed!");
-		ret = -1;
+		XRISP_PR_ERROR("Firmware load failed, ret=%d!", fw_size);
+		ret = fw_size < 0 ? fw_size : -EINVAL;
 		goto exit;
 	}
 
@@ -515,6 +520,9 @@ static uint32_t calculate_confidence(struct xrisp_tof_data *dev, uint32_t peak,
 			1338, 1828, 2116, 2499, 3442, 3686, 4480, 5050, 6871};
 	const int32_t *ylower, *yupper;
 
+	if (integral_times == 0)
+		return 0;
+
 	len = ARRAY_SIZE(xth);
 
 	if (noise > 8000) {
@@ -548,6 +556,8 @@ static uint32_t calculate_confidence(struct xrisp_tof_data *dev, uint32_t peak,
 		confidence = 0;
 	else if (peak_r > upper)
 		confidence = 100;
+	else if (upper == lower)
+		confidence = 0;
 	else
 		confidence = 100 * (peak_r - lower) / (upper - lower);
 
@@ -645,69 +655,105 @@ error:
 	return ret;
 }
 
+static int check_sum(struct xrisp_tof_data *dev)
+{
+	int ret;
+	uint8_t buf[32] = {0};
+
+	mdelay(5);
+	ret = xrisp_tof_read_multibytes(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE, buf, sizeof(buf));
+	if (ret)
+		return ret;
+	if (buf[2] == 0x44 || buf[2] == 0x33) {
+		XRISP_PR_ERROR("check sum error, checksum_flag=%d.", buf[2]);
+		(void)debug_dump_reg(dev);
+		return -EFAULT;
+	}
+	return 0;
+}
+
 int xrisp_tof_single_measure(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
 
-	ret = wait_for_cpu_ready(dev);
-	if (ret) {
-		XRISP_PR_ERROR("CPU status is busy, ret=%d.", ret);
+	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE, 0x00);
+	if (ret)
 		return ret;
-	}
-
+	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE + 1, 0xF2);
+	if (ret)
+		return ret;
 	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_CMD, XRISP_TOF_SINGLE_RANGE_CMD);
 	if (ret) {
 		XRISP_PR_ERROR("Single measure failed, ret=%d", ret);
 		return ret;
 	}
+	mdelay(5);
 
-	return ret;
+	return 0;
 }
 
 int xrisp_tof_start_continuous_measure(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
+	int flag = 0;
 
-	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_CMD, XRISP_TOF_STOP_RANGE_CMD);
-	if (ret) {
-		XRISP_PR_ERROR("Stop range before start failed, ret=%d.", ret);
-		return ret;
-	}
-
-	ret = wait_for_cpu_ready(dev);
-	if (ret) {
-		XRISP_PR_ERROR("CPU status is busy, ret=%d.", ret);
-		return ret;
-	}
-
+	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE, 0x00);
+	if (ret)
+		goto err;
+	flag = 1;
+	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE + 1, 0xF1);
+	if (ret)
+		goto err;
+	flag = 2;
 	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_CMD, XRISP_TOF_CONTINOUS_RANGE_CMD);
-	if (ret) {
-		XRISP_PR_ERROR("Start continuous measure failed, ret=%d.", ret);
-		return ret;
-	}
+	if (ret)
+		goto err;
+	flag = 3;
+	ret = check_sum(dev);
+	if (ret)
+		goto err;
 	XRISP_PR_INFO("Start Ranging.");
 
+	return 0;
+
+err:
+	XRISP_PR_ERROR("Start continuous measure failed, flag = %d, ret=%d.", flag, ret);
 	return ret;
 }
 
 int xrisp_tof_stop_continuous_measure(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
+	int flag = 0;
 
+	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE, 0x00);
+	if (ret)
+		goto err;
+	flag = 1;
+	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_SCRATCH_PAD_BASE + 1, 0xE1);
+	if (ret)
+		goto err;
+	flag = 2;
 	ret = xrisp_tof_write_byte(dev, XRISP_TOF_REG_CMD, XRISP_TOF_STOP_RANGE_CMD);
-	if (ret) {
-		XRISP_PR_ERROR("Stop continuous measure failed, ret=%d.", ret);
-		return ret;
-	}
+	if (ret)
+		goto err;
+	flag = 3;
+	ret = check_sum(dev);
+	if (ret)
+		goto err;
 	XRISP_PR_INFO("Stop Ranging.");
 
+	return 0;
+
+err:
+	XRISP_PR_ERROR("Stop continuous measure failed, flag = %d, ret=%d.", flag, ret);
 	return ret;
 }
 
 int xrisp_tof_get_measure_data(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
-	uint8_t buf[32];
+	uint8_t buf[32] = {0};
 	int16_t millimeter = 0;
 	uint32_t noise = 0;
 	uint32_t ambient_rate = 0;
@@ -729,11 +775,16 @@ int xrisp_tof_get_measure_data(struct xrisp_tof_data *dev)
 		return ret;
 	}
 
+	ret = xrisp_tof_read_byte(dev, XRISP_TOF_REG_REFTOF_BIN, &reftof_bin);
+	if (ret) {
+		XRISP_PR_ERROR("Get reftof_bin failed, ret=%d.", ret);
+		return ret;
+	}
+
 	tof1_bin = buf[17];
-	tof2_bin = buf[0];
-	reftof_bin = buf[6];
-	tof2 = ((int16_t)buf[2] << 8) | ((int16_t)buf[1]);   // *((int16_t *)(buf + 1));
-	tof1 = ((int16_t)buf[13] << 8) | ((int16_t)buf[12]); // *((int16_t *)(buf + 12));
+	tof2_bin = buf[5];
+	tof2 = (int16_t)(((uint16_t)buf[7] << 8) | (uint16_t)buf[6]);
+	tof1 = (int16_t)(((uint16_t)buf[13] << 8) | (uint16_t)buf[12]);
 	integral_times = (((uint32_t)buf[24]) << 16) | (((uint32_t)buf[23]) << 8) |
 		((uint32_t)buf[22]);
 	peak2 = (((uint32_t)buf[11]) << 24) | (((uint32_t)buf[10]) << 16) |
@@ -744,8 +795,7 @@ int xrisp_tof_get_measure_data(struct xrisp_tof_data *dev)
 	noise = (((uint32_t)buf[27]) << 16) | (((uint32_t)buf[26]) << 8) |
 		((uint32_t)buf[25]); // *((uint32_t *)(buf + 25));
 	noise = noise & 0x00ffffff;
-	ambient_rate = (((uint32_t)buf[16]) << 16) | (((uint32_t)buf[15]) << 8) |
-		((uint32_t)buf[14]);
+	ambient_rate = (((uint32_t)buf[15]) << 11) | (((uint32_t)buf[14]) << 3);
 
 	xtalk_bin = (int8_t)reftof_bin + dev->calib_data.xtalk_cal;
 	if (tof1_bin <= xtalk_bin + 2) {
@@ -772,9 +822,13 @@ int xrisp_tof_get_measure_data(struct xrisp_tof_data *dev)
 
 	if (tof1 > 3500)
 		confidence = 0;
-	ratio = 100 * noise * dev->ma_sum / peak;
-	if (noise > 90000 && buf[3] <= 50 && ratio < 850)
+	if (peak == 0) {
 		confidence = 0;
+	} else {
+		ratio = 100U * noise * dev->ma_sum / peak;
+		if (noise > 90000 && buf[16] <= 50 && ratio < 850)
+			confidence = 0;
+	}
 
 	millimeter = millimeter + (int16_t)bias;
 	millimeter = millimeter - (int16_t)dev->calib_data.offset_cal;
@@ -893,7 +947,7 @@ int xrisp_tof_xtalk_calibration(struct xrisp_tof_data *dev)
 int xrisp_tof_offset_calibration(struct xrisp_tof_data *dev)
 {
 	int ret = 0;
-	uint8_t buf[32];
+	uint8_t buf[32] = {0};
 	uint32_t noise = 0;
 	uint32_t peak1 = 0, peak2 = 0;
 	uint32_t peak = 0;
@@ -929,8 +983,8 @@ int xrisp_tof_offset_calibration(struct xrisp_tof_data *dev)
 					goto exit;
 				}
 
-				tof2 = ((int16_t)buf[2] << 8) | ((int16_t)buf[1]);
-				tof1 = ((int16_t)buf[13] << 8) | ((int16_t)buf[12]);
+				tof2 = (int16_t)(((uint16_t)buf[7] << 8) | (uint16_t)buf[6]);
+				tof1 = (int16_t)(((uint16_t)buf[13] << 8) | (uint16_t)buf[12]);
 				integral_times = (((uint32_t)buf[24]) << 16) |
 						(((uint32_t)buf[23]) << 8) | ((uint32_t)buf[22]);
 				peak2 = (((uint32_t)buf[11]) << 24) | (((uint32_t)buf[10]) << 16) |

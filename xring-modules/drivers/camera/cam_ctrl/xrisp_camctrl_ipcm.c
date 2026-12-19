@@ -9,6 +9,8 @@
 #include <linux/debugfs.h>
 #include <linux/slab.h>
 #include <linux/mempool.h>
+#include <linux/unaligned.h>
+#include <soc/xring/xr_timestamp.h>
 #include <soc/xring/ipc/xr_rproc.h>
 #include <soc/xring/sensorhub/ipc/shub_ipc_drv.h>
 #include <dt-bindings/xring/platform-specific/ipc_tags_sh_ap.h>
@@ -252,7 +254,8 @@ static void xrisp_ipcm_recv_handle_wq_post(void *data, int len, enum xrisp_ipc_t
 	ipc_w->cb = hdl->cb;
 	ipc_w->start_time = start;
 	INIT_WORK(&ipc_w->workq, xrisp_ipcm_msg_worker);
-	queue_work(wq, &ipc_w->workq);
+	if (!queue_work(wq, &ipc_w->workq))
+		XRISP_PR_KEY("queue work failed, topic=0x%02x", topic);
 }
 
 static int xrisp_ipcm_recv_handle(void *data, uint32_t len, enum xrisp_ipc_type ipc_type)
@@ -608,33 +611,42 @@ static int xrisp_rpmsg_recv_handle(void *data, uint32_t len, enum xrisp_ipc_type
 	void *msg_data;
 	int msg_len;
 	uint8_t topic;
+	u64 fw_ts_us;
+	u64 now_us;
+	u64 delta_us;
+	u64 msg_id;
 	int ret = 0;
 
-	if (IS_ERR_OR_NULL(data) || len > RPMSG_BUF_MAXLEN) {
+	if (IS_ERR_OR_NULL(data) || len < XRISP_RPMSG_HDR_LEN || len > RPMSG_BUF_MAXLEN) {
 		XRISP_PR_ERROR("msg is invalid, cnt[%llu]", cnt);
 		return -EINVAL;
 	}
 
-	msg_data = (void *)data + 1;
-	msg_len = len - 1;
-
 	topic = *(uint8_t *)data;
+	fw_ts_us = get_unaligned((const u64 *)((const u8 *)data + 1));
+	msg_data = (u8 *)data + XRISP_RPMSG_HDR_LEN;
+	msg_len = len - XRISP_RPMSG_HDR_LEN;
+	msg_id = (msg_len >= sizeof(uint64_t)) ? xrisp_get_msg_id(msg_data) : 0;
+
 	topic_hdl = xrisp_ipcm_get_topic_handle(topic);
 	if (unlikely(!topic_hdl)) {
 		XRISP_PR_ERROR("topic 0x%02x handle not find, msg_id=%llu cnt[%llu]", topic,
-			       xrisp_get_msg_id(msg_data), cnt);
+			       msg_id, cnt);
 		return -ENODEV;
 	}
 
 	ret = topic_hdl->cb(msg_data, msg_len);
 
 	use_time = ktime_us_delta(ktime_get(), start_time);
+	now_us = (u64)(xr_timestamp_gettime() / 1000);
+	delta_us = (now_us >= fw_ts_us) ? (now_us - fw_ts_us) : 0;
+	if (delta_us > XRISP_RPMSG_TIMEOUT_US) {
+		XRISP_PR_WARN(
+			"ipc trace: fw2ap rpmsg long time, delta_time=%lluus, hd_time=%lluus,topic=0x%02x msg_id=%llu cnt=%llu",
+			delta_us, (u64)use_time, topic, msg_id, cnt);
+	}
 
-	ipc_trace_print(false, ipc_type, ret, use_time, cnt,
-			"topic=0x%02x msg_id=%llu len=%d,  usetime[%llu]us, cnt[%llu]", topic,
-			xrisp_get_msg_id(msg_data), len, use_time, cnt);
-
-	return 0;
+	return ret;
 }
 
 void xrisp_ipcm_rpmsg_recv_cb(void *priv, void *data, int len)
@@ -656,12 +668,22 @@ int xrisp_msg_send_core(void *data, uint32_t len, uint8_t topic, bool data_from_
 	ktime_t start = ktime_get();
 	u64 usetime;
 	uint8_t ipc_type;
+	uint32_t hdr_len;
 	u64 cnt = ipc_trace_send_add();
 	int ret = 0;
 
-	if (len == 0 | len >= RPMSG_BUF_MAXLEN) {
+	if (len == 0 || len >= RPMSG_BUF_MAXLEN) {
 		XRISP_PR_ERROR("input msg len over limit, len=%d", len);
 		return -EFAULT;
+	}
+
+	if (len < MBOX_BUF_MAXLEN) {
+		hdr_len = 1;
+	} else {
+		u64 ts_us = xr_timestamp_gettime() / 1000;
+
+		hdr_len = XRISP_RPMSG_HDR_LEN;
+		put_unaligned(ts_us, (u64 *)(buffer + 1));
 	}
 
 	if (data_from_user == true) {
@@ -670,7 +692,7 @@ int xrisp_msg_send_core(void *data, uint32_t len, uint8_t topic, bool data_from_
 			return -EFAULT;
 		}
 
-		if (copy_from_user((buffer + 1), data, len)) {
+		if (copy_from_user((buffer + hdr_len), data, len)) {
 			XRISP_PR_ERROR("failed to copying from user");
 			return -EFAULT;
 		}
@@ -680,7 +702,7 @@ int xrisp_msg_send_core(void *data, uint32_t len, uint8_t topic, bool data_from_
 			return -EINVAL;
 		}
 
-		memcpy((buffer + 1), data, len);
+		memcpy((buffer + hdr_len), data, len);
 	}
 	buffer[0] = topic;
 
@@ -689,14 +711,16 @@ int xrisp_msg_send_core(void *data, uint32_t len, uint8_t topic, bool data_from_
 		ret = xrisp_ctrl_mbox_send((void *)buffer, len + 1, CTRL_MBOX_CH);
 	} else {
 		ipc_type = IPC_RPMSG;
-		ret = xrisp_rpmsg_send(buffer, len + 1);
+		ret = xrisp_rpmsg_send(buffer, len + hdr_len);
 	}
 
 	usetime = ktime_us_delta(ktime_get(), start);
 
 	ipc_trace_print(true, ipc_type, ret, usetime, cnt,
-			"topic=0x%02x msg_id=%llu len=%d, usetime[%llu]us, cnt[%llu]", topic,
-			xrisp_get_msg_id(&buffer[1]), len + 1, usetime, cnt);
+			"topic=0x%02x msg_id=%llu len=%u, usetime[%llu]us, cnt[%llu]", topic,
+			(len >= sizeof(uint64_t)) ?
+				get_unaligned((const u64 *)(buffer + hdr_len)) : 0ULL,
+			len + hdr_len, usetime, cnt);
 
 	return ret;
 }

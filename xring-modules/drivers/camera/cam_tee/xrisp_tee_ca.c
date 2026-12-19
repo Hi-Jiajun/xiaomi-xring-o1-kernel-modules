@@ -71,26 +71,54 @@ static int to_sec_dmabuf_smmu_attrs(uint32_t flags)
 	return -EINVAL;
 }
 
-static inline void *kzalloc_page_align(size_t size, gfp_t flags)
+static void *get_zeroed_page_retry(void)
 {
-	uint32_t num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
 	int retry_cnt = 0;
-	void *ptr;
+	unsigned long page_addr = 0;
 
 	while (retry_cnt++ < CA_KMALLOC_RETRY_TIMES) {
-		ptr = kzalloc(num_pages * PAGE_SIZE, flags);
-		if (ptr)
-			return ptr;
+		page_addr = get_zeroed_page(GFP_KERNEL);
+		if (page_addr)
+			return (void *)page_addr;
 
-		XRISP_PR_WARN("no free memory, alloc pages %d retrying (%d/%d)", num_pages,
+		XRISP_PR_WARN("no free memory, retrying (%d/%d)",
 			      retry_cnt, CA_KMALLOC_RETRY_TIMES);
 		msleep(CA_KMALLOC_RETRY_DELAY_MS);
 	}
 
-	if (!ptr)
-		XRISP_PR_ERROR("no free memory, alloc pages %d failed", num_pages);
+	XRISP_PR_ERROR("no free memory, alloc page failed");
+	return NULL;
+}
 
-	return ptr;
+int xrisp_ca_shm_reserve(struct xrisp_ca_private *xrisp_pvt)
+{
+	int retry_cnt = 0;
+	unsigned long addr = 0;
+
+	if (!xrisp_pvt)
+		return -EINVAL;
+
+	while (retry_cnt++ < CA_KMALLOC_RETRY_TIMES) {
+		addr = __get_free_pages(GFP_KERNEL | __GFP_ZERO | __GFP_COMP,
+					XRISP_CA_SHM_ORDER);
+		if (addr) {
+			xrisp_pvt->ca_shm = (struct sg_table_pa *)addr;
+			return 0;
+		}
+		msleep(CA_KMALLOC_RETRY_DELAY_MS);
+	}
+
+	XRISP_PR_ERROR("ca_shm reserve failed");
+	return -ENOMEM;
+}
+
+void xrisp_ca_shm_free(struct xrisp_ca_private *xrisp_pvt)
+{
+	if (!xrisp_pvt || !xrisp_pvt->ca_shm)
+		return;
+
+	free_pages((unsigned long)xrisp_pvt->ca_shm, XRISP_CA_SHM_ORDER);
+	xrisp_pvt->ca_shm = NULL;
 }
 
 static int xrisp_ca_send_single_msg(struct xrisp_ca_private *xrisp_pvt, enum ta_cmd_id id,
@@ -239,8 +267,7 @@ int xrisp_sec_fw_load(void)
 		return -EINVAL;
 	}
 	xr_dmabuf_kernel_account(dma_buf, XR_DMABUF_KERNEL_ISP_CA);
-	fw_ram_info = (struct ta_xrisp_load_info *)kzalloc_page_align(
-		sizeof(struct ta_xrisp_load_info), GFP_KERNEL);
+	fw_ram_info = (struct ta_xrisp_load_info *)get_zeroed_page_retry();
 	if (!fw_ram_info) {
 		XRISP_PR_ERROR("failed to alloc fw load_buf");
 		ret = -ENOMEM;
@@ -259,8 +286,9 @@ int xrisp_sec_fw_load(void)
 	fw_ram_info->iova = FIRMWARE_BOOT_ADDR;
 	fw_ram_info->fs_load = false;
 
+	XRISP_PR_INFO("fw load shm register\n");
 	meminfo_shm = tee_shm_register(xrisp_pvt->ctx, (unsigned long)fw_ram_info,
-				       sizeof(struct ta_xrisp_load_info),
+				       PAGE_SIZE,
 				       TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
 	if (IS_ERR(meminfo_shm)) {
 		XRISP_PR_ERROR("failed to register shm meminfo");
@@ -295,7 +323,7 @@ int xrisp_sec_fw_load(void)
 free_meminfo_shm:
 	tee_shm_free(meminfo_shm);
 kfree_mem:
-	kfree(fw_ram_info);
+	free_page((unsigned long)fw_ram_info);
 free_load_buf:
 	if (ret) {
 		xr_dmabuf_kernel_unaccount(dma_buf, XR_DMABUF_KERNEL_ISP_CA);
@@ -478,31 +506,6 @@ int xrisp_secbuf_unmap(uint32_t sfd, uint32_t size)
 	return 0;
 }
 
-static struct sg_table_pa *xrisp_sgt_to_sgt_pa(struct sg_table *sgt)
-{
-	struct scatterlist *sg = NULL;
-	struct sg_table_pa *sgt_pa = NULL;
-	int i = 0;
-
-	if (!sgt) {
-		XRISP_PR_ERROR("Invalid input param");
-		return NULL;
-	}
-
-	sgt_pa = kzalloc_page_align(sizeof(struct sg_table_pa) * sgt->nents, GFP_KERNEL);
-	if (!sgt_pa) {
-		XRISP_PR_ERROR("sgt_pa alloc failed, sg_num=%d", sgt->nents);
-		return NULL;
-	}
-
-	for_each_sg((sgt)->sgl, sg, (sgt)->nents, i) {
-		sgt_pa[i].paddr = sg_phys(sg);
-		sgt_pa[i].len = sg->length;
-	}
-
-	return sgt_pa;
-}
-
 /*
  * INPUT:
  * params[0].memref.size
@@ -520,7 +523,8 @@ static int xrisp_nsbuf_ssmmu_map_core(struct sg_table_pa sg_palist[], uint32_t s
 	struct ta_dma_buf_nonsec_info *nsmap_info = NULL;
 	struct tee_shm *shm_sg_info = NULL;
 	struct tee_shm *shm_mmap_info = NULL;
-	size_t sg_palist_size = sizeof(struct sg_table_pa) * sg_num;
+	size_t sg_palist_size;
+	size_t shm_size;
 	void *sg_palist_info = sg_palist;
 	int ret = 0;
 
@@ -544,18 +548,29 @@ static int xrisp_nsbuf_ssmmu_map_core(struct sg_table_pa sg_palist[], uint32_t s
 		return -EINVAL;
 	}
 
-	mutex_lock(&xrisp_pvt->nsbuf_map_mtx);
-
-	shm_sg_info = tee_shm_register(xrisp_pvt->ctx, (unsigned long)sg_palist_info,
-				       sg_palist_size, TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
-	if (IS_ERR_OR_NULL(shm_sg_info)) {
-		XRISP_PR_ERROR("shm_sg_info register failed");
-		ret = -EINVAL;
-		goto unlock_map_mtx;
+	if (sg_num > (XRISP_CA_SHM_MAX_SIZE / sizeof(struct sg_table_pa))) {
+		XRISP_PR_ERROR("sg_num %u too large, max entries %zu", sg_num,
+			       (size_t)(XRISP_CA_SHM_MAX_SIZE / sizeof(struct sg_table_pa)));
+		return -ENOMEM;
 	}
 
-	nsmap_info = (struct ta_dma_buf_nonsec_info *)kzalloc_page_align(
-		sizeof(struct ta_dma_buf_nonsec_info), GFP_KERNEL);
+	sg_palist_size = sizeof(struct sg_table_pa) * (size_t)sg_num;
+	shm_size = PAGE_ALIGN(sg_palist_size);
+	if (shm_size > XRISP_CA_SHM_MAX_SIZE) {
+		XRISP_PR_ERROR("sg_palist_size %zu too large, max %zu", sg_palist_size,
+			       (size_t)XRISP_CA_SHM_MAX_SIZE);
+		return -ENOMEM;
+	}
+
+	XRISP_PR_INFO("xrisp sg_info shm register\n");
+	shm_sg_info = tee_shm_register(xrisp_pvt->ctx, (unsigned long)sg_palist_info,
+				       shm_size, TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
+	if (IS_ERR_OR_NULL(shm_sg_info)) {
+		XRISP_PR_ERROR("shm_sg_info register failed");
+		return -EINVAL;
+	}
+
+	nsmap_info = (struct ta_dma_buf_nonsec_info *)get_zeroed_page_retry();
 	if (!nsmap_info) {
 		XRISP_PR_ERROR("nsmap_info alloc failed");
 		ret = -ENOMEM;
@@ -565,8 +580,9 @@ static int xrisp_nsbuf_ssmmu_map_core(struct sg_table_pa sg_palist[], uint32_t s
 	nsmap_info->mmap_type = mmap_type;
 	nsmap_info->iova = *iova;
 
+	XRISP_PR_INFO("xrisp mmap_info shm register\n");
 	shm_mmap_info = tee_shm_register(xrisp_pvt->ctx, (unsigned long)nsmap_info,
-					 sizeof(struct ta_dma_buf_nonsec_info),
+					 PAGE_SIZE,
 					 TEE_SHM_DMA_BUF | TEE_SHM_KERNEL_MAPPED);
 	if (IS_ERR_OR_NULL(shm_mmap_info)) {
 		XRISP_PR_ERROR("shm_mmap_info register failed");
@@ -585,7 +601,7 @@ static int xrisp_nsbuf_ssmmu_map_core(struct sg_table_pa sg_palist[], uint32_t s
 
 	param[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
 	param[0].u.memref.shm = shm_sg_info;
-	param[0].u.memref.size = sizeof(struct sg_table_pa) * sg_num;
+	param[0].u.memref.size = sg_palist_size;
 
 	param[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
 	param[1].u.memref.shm = shm_mmap_info;
@@ -615,43 +631,49 @@ static int xrisp_nsbuf_ssmmu_map_core(struct sg_table_pa sg_palist[], uint32_t s
 
 	tee_shm_free(shm_mmap_info);
 kfree_nsmap_mem:
-	kfree(nsmap_info);
+	free_page((unsigned long)nsmap_info);
 free_shm_sg:
 	tee_shm_free(shm_sg_info);
-unlock_map_mtx:
-	mutex_unlock(&xrisp_pvt->nsbuf_map_mtx);
 	return ret;
 }
 
 static int xrisp_ns_cmabuf_ssmmu_map_core(phys_addr_t paddr, uint32_t size,
 					  uint64_t *fixiova, bool ismap)
 {
+	struct xrisp_ca_private *xrisp_pvt = (struct xrisp_ca_private *)xrisp_ca_get_prvdata();
 	struct sg_table_pa *sg_pa;
 	int ret = 0;
 
-	if (!paddr || !size || !*fixiova) {
+	if (!paddr || !size || !fixiova || !*fixiova) {
 		XRISP_PR_ERROR("input parma invalid");
 		return -EINVAL;
 	}
 
-	sg_pa = kzalloc_page_align(sizeof(struct sg_table_pa), GFP_KERNEL);
+	if (!xrisp_pvt || !xrisp_pvt->session || !isp_in_secmode()) {
+		XRISP_PR_ERROR("session not build");
+		return -EINVAL;
+	}
+
+	sg_pa = (struct sg_table_pa *)get_zeroed_page_retry();
 	if (!sg_pa) {
-		XRISP_PR_ERROR("kzalloc failed, exit");
+		XRISP_PR_ERROR("alloc sg_pa failed, exit");
 		return -ENOMEM;
 	}
 
 	sg_pa->paddr = paddr;
 	sg_pa->len = size;
 
+	mutex_lock(&xrisp_pvt->nsbuf_map_mtx);
 	ret = xrisp_nsbuf_ssmmu_map_core(sg_pa, 1, TA_SMMU_MMAP_TYPE_FIX_IOVA, fixiova,
 					 ismap);
+	mutex_unlock(&xrisp_pvt->nsbuf_map_mtx);
 	if (ret) {
 		XRISP_PR_ERROR("ns_cmabuf ssmmu %s failed", (ismap ? "map" : "unmap"));
 		ret = -EINVAL;
 	} else
 		XRISP_PR_INFO("ns_cmabuf ssmmu %s success", (ismap ? "map" : "unmap"));
 
-	kfree(sg_pa);
+	free_page((unsigned long)sg_pa);
 	sg_pa = NULL;
 	return ret;
 }
@@ -673,9 +695,11 @@ static int xrisp_ns_dmabuf_ssmmu_map_core(struct sg_table *sgt, uint64_t *siova,
 {
 	struct xrisp_ca_private *xrisp_pvt = (struct xrisp_ca_private *)xrisp_ca_get_prvdata();
 	struct sg_table_pa *sgt_pa = NULL;
+	struct scatterlist *sg = NULL;
+	int i = 0;
 	int ret = 0;
 
-	if (!sgt || !siova) {
+	if (!sgt || !siova || sgt->nents == 0) {
 		XRISP_PR_ERROR("input parma invalid");
 		return -EINVAL;
 	}
@@ -685,17 +709,32 @@ static int xrisp_ns_dmabuf_ssmmu_map_core(struct sg_table *sgt, uint64_t *siova,
 		return -EINVAL;
 	}
 
-	sgt_pa = xrisp_sgt_to_sgt_pa(sgt);
-	if (!sgt_pa) {
-		XRISP_PR_ERROR("no free memory, get sg_table_pa err, exit");
+	if (sgt->nents > (XRISP_CA_SHM_MAX_SIZE / sizeof(struct sg_table_pa)) ||
+	    PAGE_ALIGN(sizeof(struct sg_table_pa) * (size_t)sgt->nents) > XRISP_CA_SHM_MAX_SIZE) {
+		XRISP_PR_ERROR("sg_num %u too large, max %zu", sgt->nents,
+			       (size_t)XRISP_CA_SHM_MAX_SIZE);
 		return -ENOMEM;
+	}
+
+	mutex_lock(&xrisp_pvt->nsbuf_map_mtx);
+	sgt_pa = xrisp_pvt->ca_shm;
+	if (!sgt_pa) {
+		XRISP_PR_ERROR("sgt_pa is NULL, sg_num=%d", sgt->nents);
+		mutex_unlock(&xrisp_pvt->nsbuf_map_mtx);
+		return -ENOMEM;
+	}
+
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		sgt_pa[i].paddr = sg_phys(sg);
+		sgt_pa[i].len = sg->length;
 	}
 
 	ret = xrisp_nsbuf_ssmmu_map_core(sgt_pa, sgt->nents, mmap_type, siova, is_map);
 	if (ret)
 		XRISP_PR_ERROR("ns_dmabuf ssmmu map failed");
 
-	kfree(sgt_pa);
+	memset(sgt_pa, 0, sizeof(struct sg_table_pa) * sgt->nents);
+	mutex_unlock(&xrisp_pvt->nsbuf_map_mtx);
 	return ret;
 }
 
@@ -792,10 +831,14 @@ int xrisp_ca_init(void)
 		return -ENOMEM;
 
 	atomic_set(&xrisp_pvt->open_cnt, 0);
+	ret = xrisp_ca_shm_reserve(xrisp_pvt);
+	if (ret)
+		goto free_mem;
+
 	xrisp_pvt->sec_heap = dma_heap_find("xring_isp_faceid");
 	if (IS_ERR_OR_NULL(xrisp_pvt->sec_heap)) {
 		ret = -EINVAL;
-		goto free_mem;
+		goto free_shm;
 	}
 
 	xrisp_ca_debugfs_init(xrisp_pvt);
@@ -806,6 +849,8 @@ int xrisp_ca_init(void)
 	XRISP_PR_INFO("xrisp_ca probe success");
 	return 0;
 
+free_shm:
+	xrisp_ca_shm_free(xrisp_pvt);
 free_mem:
 	kfree(xrisp_pvt);
 	xrisp_pvt = NULL;
@@ -824,6 +869,7 @@ void xrisp_ca_exit(void)
 		dma_heap_put(g_xrisp_pvt->sec_heap);
 
 	xrisp_ca_debugfs_exit(g_xrisp_pvt);
+	xrisp_ca_shm_free(g_xrisp_pvt);
 	kfree(g_xrisp_pvt);
 	g_xrisp_pvt = NULL;
 }

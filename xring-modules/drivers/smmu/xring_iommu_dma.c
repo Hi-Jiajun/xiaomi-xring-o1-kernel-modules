@@ -339,7 +339,18 @@ static void xring_iommu_setup_dma_ops(void *data, struct device *dev)
 	if (!dev)
 		return;
 
-	dev->dma_ops = &xring_iommu_dma_ops;
+	/*
+	 * Publish xring dma_ops before clearing dma_iommu so Linux 6.18
+	 * kernel/dma/mapping.c::dma_supported() never observes the illegal
+	 * split state (dev->dma_iommu == true && dev->dma_ops != NULL),
+	 * matching stock OS4.0.5.0 xring_smmu.ko and the native #else path.
+	 */
+	set_dma_ops(dev, &xring_iommu_dma_ops);
+#ifdef CONFIG_IOMMU_DMA
+	smp_wmb();
+	dev->dma_iommu = false;
+	barrier();
+#endif
 	dev_info(dev, "dev setup dma_map_ops\n");
 }
 
