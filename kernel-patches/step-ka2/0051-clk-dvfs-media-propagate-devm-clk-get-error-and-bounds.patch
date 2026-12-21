@@ -4,6 +4,8 @@ Date: Sun, 13 Dec 2026 07:35:00 +0000
 Subject: [PATCH] clk: dvfs: media: propagate devm_clk_get errors and harden
  probe ordering
 
+SPDX-License-Identifier: GPL-2.0-only
+
 Stock OS4.0.5.0 media-dvfs.ko and the open-source xr-media-hw-dvs.c
 convert any devm_clk_get(dev, "dm%u_clock") failure (including
 ERR_PTR(-EPROBE_DEFER) when probed before xr-clk.ko) unconditionally

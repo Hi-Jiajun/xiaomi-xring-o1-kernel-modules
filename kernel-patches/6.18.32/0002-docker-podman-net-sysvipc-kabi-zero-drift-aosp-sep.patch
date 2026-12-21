@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
 diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
 --- a/include/linux/skbuff.h	2026-11-09 07:04:52.266430346 +0800
 +++ b/include/linux/skbuff.h	2026-12-04 03:22:06.959600659 +0800

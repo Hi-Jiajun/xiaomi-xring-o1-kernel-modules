@@ -5,9 +5,9 @@
 [![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
 > **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
-> **零专有二进制**：本仓仅收录纯文本 Linux 内核驱动源码、零 KMI 漂移补丁与离线门禁脚手架，严禁存放任何 `.ko` / `.bin` / `.img` / `.ta` 闭源制品。
+> **零独立二进制固件**：本仓不包含任何独立二进制固件或闭源制品（`.ko` / `.bin` / `.img` / `.ta`），仅保留经 [`THIRD_PARTY_PROVENANCE.zh-CN.md`](THIRD_PARTY_PROVENANCE.zh-CN.md) 核验的 `MiCode` 上游 `GPL-2.0` MCU 固件 C 十六进制数组头文件与纯文本参数表。
 
-面向小米玄戒 `XRING O1` SoC 平台（`dijun` / `violin`，ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`，兼容 Linux `6.18.32-4k` 基线与 `6.18.67-4k` LTS 演进）的操作系统中立纯源码内核驱动模块、零 KMI 漂移补丁栈与四层离线验证体系。
+面向小米玄戒 `XRING O1` SoC 平台（`dijun` / `violin`，ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`，兼容 Linux `6.18.32-4k` 基线与 `6.18.67-4k` LTS 演进）的操作系统中立内核驱动模块、零 KMI 漂移补丁栈与四层离线验证体系（零独立二进制固件，仅保留经上游核验的 `GPL-2.0` C 数组头文件）。
 
 ---
 
@@ -30,7 +30,7 @@
 
 ## 2. 硬性合规边界与离线门禁
 
-- **四大硬性边界**：零闭源二进制（`.ko`/`.bin`/`.img`/`.ta`）、零超大原厂 UFS 固件数组（`>3 MiB`，如 `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`）、零设备树重复（设备树唯一归口 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)），以及零真实设备隐私标识。
+- **四大硬性边界**：零独立二进制固件文件（`.ko`/`.bin`/`.img`/`.ta`）、零超大原厂 UFS 固件数组（`>3 MiB`，如 `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`）、零设备树重复（设备树唯一归口 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)），以及零真实设备隐私标识；仅保留经 [`THIRD_PARTY_PROVENANCE.zh-CN.md`](THIRD_PARTY_PROVENANCE.zh-CN.md) 逐字节核验的 `MiCode` 上游 `GPL-2.0` MCU 固件 C 数组头文件与纯文本参数表。
 - **软链接与 K7 演进校验**：通过 `scripts/fix_oss_symlinks.py` 与 `scripts/audit_k7_readiness.py` 离线校验零断链，并对厂商子树增量修改强制执行 SPDX 许可证头合规检查。
 - **验证层级分工（PR CI vs 发布前全量门禁）**：PR 必需检查（`.github/workflows/ci-offline-gates.yml`）覆盖软链接自测、`check_repo_hygiene.py --check-dco` 与 `scripts/run_l1_l2_l3_gates.py --l1-only`（CI 离线模式，涵盖 L1 宿主安全与单元测试 + L2 静态 `_Static_assert`/K7 断言 + L3 离线黄金协议向量回放，无需完整内核源码树）；基于已编译 `.ko` 产物的可选 KCFI/ABI 门禁（`--ko-dir` / `--kcfi-gate` / `--abi-gate`）、原生 Linux KUnit 与 4 核 SMP QEMU 压测在发布前于本地开发机全量执行。
 
