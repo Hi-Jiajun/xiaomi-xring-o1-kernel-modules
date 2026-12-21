@@ -2,9 +2,9 @@
 
 # xiaomi-xring-o1-kernel-modules
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.com/zh/devices/xiaomi-dijun)
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨：PaeoniaOS 文档站](https://paeoniaos.com/zh/devices/xiaomi-dijun)  
 > **零独立二进制固件**：本仓不包含任何独立二进制固件或闭源制品（`.ko` / `.bin` / `.img` / `.ta`），仅保留经 [`THIRD_PARTY_PROVENANCE.zh-CN.md`](THIRD_PARTY_PROVENANCE.zh-CN.md) 核验的 `MiCode` 上游 `GPL-2.0` MCU 固件 C 十六进制数组头文件与纯文本参数表。
 
 面向小米玄戒 `XRING O1` SoC 平台（`dijun` / `violin`，ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`，兼容 Linux `6.18.32-4k` 基线与 `6.18.67-4k` LTS 演进）的操作系统中立内核驱动模块、零 KMI 漂移补丁栈与四层离线验证体系（零独立二进制固件，仅保留经上游核验的 `GPL-2.0` C 数组头文件）。
@@ -57,7 +57,7 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 
 ## 4. 相关仓库
 
-- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源驱动专题](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源驱动专题](https://paeoniaos.com/zh/devices/xiaomi-dijun)
 - **基础设备树与 KMI 基线**：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 - **PaeoniaOS 内核与硬件适配仓**：[`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)、[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) 与 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)
 - **配套用户态驱动、固件工具与无线研究**：[`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers)、[`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware) 与 [`Hi-Jiajun/mt6639-wifi7-dijun`](https://github.com/Hi-Jiajun/mt6639-wifi7-dijun)

@@ -2,9 +2,9 @@
 
 # xiaomi-xring-o1-kernel-modules
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/devices/xiaomi-dijun)
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track — PaeoniaOS Docs Portal](https://paeoniaos.com/devices/xiaomi-dijun)  
 > **Zero Standalone Binary Payloads**: Source-only Linux kernel driver modules, zero-KMI-drift patches, and offline verification gates with zero standalone binary firmware files (`.ko`/`.bin`/`.img`/`.ta`); retains only `MiCode` upstream `GPL-2.0` MCU firmware C hex-array headers verified in [`THIRD_PARTY_PROVENANCE.md`](THIRD_PARTY_PROVENANCE.md).
 
 OS-neutral Linux kernel driver modules (with zero standalone binary blobs), zero-KMI-drift kernel patches, and 4-layer offline verification infrastructure for the Xiaomi XRING O1 SoC platform (`dijun` / `violin`, ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`, Linux `6.18.32-4k` baseline and `6.18.67-4k` LTS evolution).
@@ -57,7 +57,7 @@ python3 -B scripts/run_l1_l2_l3_gates.py --out-dir .build_tmp/gate-out
 
 ## 4. Related Repositories
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track](https://paeoniaos.com/devices/xiaomi-dijun)
 - **DeviceTree & KMI Baseline**: [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 - **PaeoniaOS Kernel & BSP Integration**: [`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel), [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp), and [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)
 - **Companion Userspace, Firmware & Wi-Fi 7 Research**: [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers), [`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware), and [`Hi-Jiajun/mt6639-wifi7-dijun`](https://github.com/Hi-Jiajun/mt6639-wifi7-dijun)
