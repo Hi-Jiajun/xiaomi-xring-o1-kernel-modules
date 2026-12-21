@@ -3,6 +3,8 @@ From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 14:14:07 +0800
 Subject: [PATCH] gen4m: enable AP+STA+P2P concurrent iface limit
 
+SPDX-License-Identifier: GPL-2.0-only
+
 Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
 ---
  .../drivers/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c     | 3 ++-

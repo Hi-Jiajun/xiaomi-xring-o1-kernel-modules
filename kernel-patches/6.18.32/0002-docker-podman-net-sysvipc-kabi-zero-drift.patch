@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
 diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
 index 3b5c9bb..94d35ba 100644
 --- a/include/linux/netfilter.h

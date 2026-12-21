@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 index e23acc3..d5f666e 100644
 --- a/arch/arm64/Kconfig

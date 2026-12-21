@@ -4,6 +4,8 @@ Date: Sun, 13 Dec 2026 14:27:13 +0800
 Subject: [PATCH] gen4m: clear XONV/NVRAM callbacks and harden module unload
  cleanup
 
+SPDX-License-Identifier: GPL-2.0-only
+
 In exitWlan(), atomically reject concurrent /dev/wmtWifi file buffer writes, unregister buf_handler[ENUM_BUF_TYPE_XONV] and buf_handler[ENUM_BUF_TYPE_NVRAM] before unregistering plat_connsys_cbs, drain active file-buf handlers, guard g_IsPlatCbsRegistered with g_PlatCbsMutex while dropping the mutex before calling unregister_plat_connsys_cbs() to avoid ABBA deadlock with pwr_on_notify_work, guard p2p handler clearing and wiphy/prGlueInfo dereferences, and roll back file-buf handlers on initWlan() failure.
 
 In glResetUninit(), cancel rst_work/rst_trigger_work, use uninterruptible wait_for_completion for wlan_reset_thread before freeing pending_req, and unlock/destroy g_IntrWakeLock. Also cancel pwr_on_notify_work in unregister_connv3_cbs() and getFwVerQ in fw_log_wifi_inf_deinit().

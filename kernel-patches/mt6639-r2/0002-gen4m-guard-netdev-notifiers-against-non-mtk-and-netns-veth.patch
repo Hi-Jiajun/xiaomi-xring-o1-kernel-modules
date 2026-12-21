@@ -4,6 +4,8 @@ Date: Sun, 13 Dec 2026 14:14:07 +0800
 Subject: [PATCH] gen4m: guard netdev notifiers against non-MTK and
  non-init_net devices
 
+SPDX-License-Identifier: GPL-2.0-only
+
 Container runtimes (e.g. rgm_engine_plugin / LXC) create virtual veth interfaces named "wlan0" inside child network namespaces and configure IPv4 addresses on them. Enforce net_eq(dev_net(prDev), &init_net) and driver net_device_ops ownership via wlanIsOwnedNetdev(), add apucDebugNetdevState bounds checking, and add defensive prGlueInfo/prAdapter NULL guards.
 
 Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>

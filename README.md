@@ -5,9 +5,9 @@
 [![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/actions/workflows/ci-offline-gates.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-kernel-modules?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 
 > **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Hardware Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
-> **Zero Proprietary Binaries**: Pure-source Linux kernel driver modules, zero-KMI-drift patches, and offline verification gates with zero `.ko`/`.bin`/`.img`/`.ta` payloads.
+> **Zero Standalone Binary Payloads**: Source-only Linux kernel driver modules, zero-KMI-drift patches, and offline verification gates with zero standalone binary firmware files (`.ko`/`.bin`/`.img`/`.ta`); retains only `MiCode` upstream `GPL-2.0` MCU firmware C hex-array headers verified in [`THIRD_PARTY_PROVENANCE.md`](THIRD_PARTY_PROVENANCE.md).
 
-OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patches, and 4-layer offline verification infrastructure for the Xiaomi XRING O1 SoC platform (`dijun` / `violin`, ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`, Linux `6.18.32-4k` baseline and `6.18.67-4k` LTS evolution).
+OS-neutral Linux kernel driver modules (with zero standalone binary blobs), zero-KMI-drift kernel patches, and 4-layer offline verification infrastructure for the Xiaomi XRING O1 SoC platform (`dijun` / `violin`, ARMv9.2-A `Cortex-A520` / `Cortex-A725` / `Cortex-X925`, Linux `6.18.32-4k` baseline and `6.18.67-4k` LTS evolution).
 
 ---
 
@@ -30,7 +30,7 @@ OS-neutral, full-source Linux kernel driver modules, zero-KMI-drift kernel patch
 
 ## 2. Hard Boundaries & Verification Gates
 
-- **Hard Boundaries**: Zero proprietary binaries (`.ko`/`.bin`/`.img`/`.ta`), zero oversized vendor UFS firmware payloads (`>3 MiB`, e.g. `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`), zero device tree duplication (device trees live exclusively in `Hi-Jiajun/xiaomi-dijun-devicetree`), and zero device privacy identifiers.
+- **Hard Boundaries**: Zero standalone binary firmware files (`.ko`/`.bin`/`.img`/`.ta`), zero oversized vendor UFS firmware payloads (`>3 MiB`, e.g. `HG_HBL190_1001.h`/`XBSTOR_UFS2_2_0316.h`), zero device tree duplication (device trees live exclusively in `Hi-Jiajun/xiaomi-dijun-devicetree`), and zero device privacy identifiers. Only `MiCode` upstream `GPL-2.0` MCU firmware C hex-array headers and plain-text tables verified in [`THIRD_PARTY_PROVENANCE.md`](THIRD_PARTY_PROVENANCE.md) are retained.
 - **Symlink & K7 Readiness Integrity**: Verified offline via `scripts/fix_oss_symlinks.py` and `scripts/audit_k7_readiness.py` with zero broken relative symlinks and strict upstream SPDX delta enforcement across vendor subtrees.
 - **Verification Scope (PR CI vs Full Pre-Release Gates)**: Pull Request CI (`.github/workflows/ci-offline-gates.yml`) enforces symlink self-tests, `check_repo_hygiene.py --check-dco`, and `scripts/run_l1_l2_l3_gates.py --l1-only` (CI mode running L1 host safety/unit suites + L2 static `_Static_assert`/K7 assertions + L3 offline golden-vector replay without requiring a full kernel source tree). Optional built-`.ko` KCFI/ABI gates (`--ko-dir` / `--kcfi-gate` / `--abi-gate`), native Linux KUnit, and 4-core SMP QEMU stress runs are executed locally as full pre-release verification gates.
 
